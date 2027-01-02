@@ -16,7 +16,7 @@ pub use ferryx_hub_core::{
 // Layer 2: voice & sync (`ferryx-hub-voice`, `ferryx-hub-sync`)
 #[cfg(feature = "hub-voice")]
 pub use ferryx_hub_voice::{codex_speech, realtime_speech};
-pub use ferryx_hub_voice::{discord_surface, live_voice, voice, voice_pcm};
+pub use ferryx_hub_voice::{discord_surface, live_voice, local_stt, voice, voice_pcm};
 
 pub mod sync {
     pub use ferryx_hub_http::sync_api as api;

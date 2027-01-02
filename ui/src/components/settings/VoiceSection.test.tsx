@@ -279,4 +279,355 @@ describe("VoiceSection", () => {
       expect(screen.getByTestId("live-voice-status-badge").textContent).toContain("Turn-by-turn fallback"),
     );
   });
+
+  it("renders Local Dictation (STT) controls, Apple Speech permission grant, Whisper model download/remove, and custom STT URL", async () => {
+    let statusCalls = 0;
+    let localSttState = {
+      appleSpeechSupported: true,
+      appleSpeechAuthorized: false,
+      appleSpeechAuthStatus: "not_determined",
+      whisperCliFound: false,
+      whisperCliPath: null as string | null,
+      whisperModelReady: false,
+      modelsDir: "/Users/test/Library/Application Support/ferryx/whisper-models",
+      models: [
+        {
+          id: "base",
+          label: "Whisper Base",
+          fileName: "ggml-base.bin",
+          sizeMb: 148,
+          url: "https://example.invalid/ggml-base.bin",
+          installed: false,
+          path: null as string | null,
+        },
+        {
+          id: "small-q5_1",
+          label: "Whisper Small (Q5)",
+          fileName: "ggml-small-q5_1.bin",
+          sizeMb: 190,
+          url: "https://example.invalid/ggml-small-q5_1.bin",
+          installed: false,
+          path: null as string | null,
+        },
+        {
+          id: "large-v3-turbo-q5_0",
+          label: "Whisper Large v3 Turbo (Q5)",
+          fileName: "ggml-large-v3-turbo-q5_0.bin",
+          sizeMb: 574,
+          url: "https://example.invalid/ggml-large-v3-turbo-q5_0.bin",
+          installed: false,
+          path: null as string | null,
+        },
+      ],
+      customLocalSttReady: false,
+      settings: {
+        engine: "auto" as "auto" | "apple_speech" | "whisper_cli" | "openai" | "codex",
+        locale: null as string | null,
+        whisperCliPath: null as string | null,
+        whisperModel: "base",
+        customSttBaseUrl: null as string | null,
+      },
+    };
+
+    invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "cmd_voice_call_key_state") return { saved: false, source: null };
+      if (command === "cmd_voice_call_status") {
+        statusCalls += 1;
+        return {
+          available: true,
+          sttSource: localSttState.appleSpeechAuthorized ? "apple_speech" : "codex",
+          sttEngine: localSttState.settings.engine,
+          localSttAvailable: localSttState.appleSpeechAuthorized || localSttState.whisperModelReady,
+          speakAvailable: false,
+          speakReason: "Spoken replies use the realtime voice on your Codex sign-in.",
+        };
+      }
+      if (command === "cmd_voice_stt_local_status") return structuredClone(localSttState);
+      if (command === "cmd_voice_stt_request_apple_permission") {
+        localSttState = {
+          ...localSttState,
+          appleSpeechAuthorized: true,
+          appleSpeechAuthStatus: "authorized",
+        };
+        return structuredClone(localSttState);
+      }
+      if (command === "cmd_voice_stt_set_settings") {
+        localSttState = {
+          ...localSttState,
+          whisperCliFound: Boolean(args?.whisperCliPath),
+          whisperCliPath: (args?.whisperCliPath as string | null) ?? null,
+          customLocalSttReady: Boolean(args?.customSttBaseUrl),
+          settings: {
+            engine: args?.engine as "auto" | "apple_speech" | "whisper_cli" | "openai" | "codex",
+            locale: (args?.locale as string | null) ?? null,
+            whisperCliPath: (args?.whisperCliPath as string | null) ?? null,
+            whisperModel: String(args?.whisperModel ?? "base"),
+            customSttBaseUrl: (args?.customSttBaseUrl as string | null) ?? null,
+          },
+        };
+        return structuredClone(localSttState);
+      }
+      if (command === "cmd_voice_stt_download_whisper_model") {
+        const modelId = String(args?.modelId ?? "");
+        localSttState = {
+          ...localSttState,
+          whisperModelReady: true,
+          models: localSttState.models.map((m) =>
+            m.id === modelId ? { ...m, installed: true, path: `${localSttState.modelsDir}/${m.fileName}` } : m,
+          ),
+        };
+        return structuredClone(localSttState);
+      }
+      if (command === "cmd_voice_stt_remove_whisper_model") {
+        const modelId = String(args?.modelId ?? "");
+        const nextModels = localSttState.models.map((m) =>
+          m.id === modelId ? { ...m, installed: false, path: null } : m,
+        );
+        localSttState = {
+          ...localSttState,
+          whisperModelReady: nextModels.some((m) => m.installed),
+          models: nextModels,
+        };
+        return structuredClone(localSttState);
+      }
+      throw new Error(`unexpected command ${command}`);
+    });
+
+    render(<VoiceSection />);
+
+    // Local Dictation section loads with Apple Speech permission prompt.
+    const engineSelect = (await screen.findByTestId("local-stt-engine-select")) as HTMLSelectElement;
+    expect(Array.from(engineSelect.options).map((o) => o.value)).toEqual([
+      "auto",
+      "apple_speech",
+      "whisper_cli",
+      "openai",
+      "codex",
+    ]);
+    expect(screen.getByTestId("apple-speech-auth-badge").textContent).toBe("Permission required");
+    expect(screen.getByTestId("whisper-cli-status").textContent).toContain("missing");
+
+    // Grant Apple Speech permission refreshes both local status and overall voice status.
+    const callsBeforeGrant = statusCalls;
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("apple-speech-grant-button"));
+    });
+    expect(invoke).toHaveBeenCalledWith("cmd_voice_stt_request_apple_permission");
+    await waitFor(() => expect(screen.getByTestId("apple-speech-auth-badge").textContent).toBe("Authorized"));
+    expect(screen.queryByTestId("apple-speech-grant-button")).toBeNull();
+    expect(statusCalls).toBeGreaterThan(callsBeforeGrant);
+
+    // Change engine and locale.
+    const callsBeforeSettings = statusCalls;
+    await act(async () => {
+      fireEvent.change(engineSelect, { target: { value: "whisper_cli" } });
+    });
+    expect(invoke).toHaveBeenCalledWith("cmd_voice_stt_set_settings", {
+      engine: "whisper_cli",
+      locale: null,
+      whisperCliPath: null,
+      whisperModel: "base",
+      customSttBaseUrl: null,
+    });
+    expect(statusCalls).toBeGreaterThan(callsBeforeSettings);
+
+    const localeSelect = screen.getByTestId("local-stt-locale-select") as HTMLSelectElement;
+    await act(async () => {
+      fireEvent.change(localeSelect, { target: { value: "ko-KR" } });
+    });
+    expect(invoke).toHaveBeenCalledWith("cmd_voice_stt_set_settings", {
+      engine: "whisper_cli",
+      locale: "ko-KR",
+      whisperCliPath: null,
+      whisperModel: "base",
+      customSttBaseUrl: null,
+    });
+
+    // Save custom whisper-cli path.
+    const pathInput = screen.getByTestId("whisper-cli-path-input");
+    await act(async () => {
+      fireEvent.change(pathInput, { target: { value: "/opt/homebrew/bin/whisper-cli" } });
+      fireEvent.submit(pathInput.closest("form") as HTMLFormElement);
+    });
+    expect(invoke).toHaveBeenCalledWith("cmd_voice_stt_set_settings", {
+      engine: "whisper_cli",
+      locale: "ko-KR",
+      whisperCliPath: "/opt/homebrew/bin/whisper-cli",
+      whisperModel: "base",
+      customSttBaseUrl: null,
+    });
+    await waitFor(() => expect(screen.getByTestId("whisper-cli-status").textContent).toContain("ready"));
+
+    // Download, select, then remove a Whisper model.
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("whisper-model-download-small-q5_1"));
+    });
+    expect(invoke).toHaveBeenCalledWith("cmd_voice_stt_download_whisper_model", { modelId: "small-q5_1" });
+    await waitFor(() => expect(screen.getByTestId("whisper-model-remove-small-q5_1")).toBeTruthy());
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("whisper-model-radio-small-q5_1"));
+    });
+    expect(invoke).toHaveBeenCalledWith("cmd_voice_stt_set_settings", {
+      engine: "whisper_cli",
+      locale: "ko-KR",
+      whisperCliPath: "/opt/homebrew/bin/whisper-cli",
+      whisperModel: "small-q5_1",
+      customSttBaseUrl: null,
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByTestId("whisper-model-remove-small-q5_1"));
+    });
+    expect(invoke).toHaveBeenCalledWith("cmd_voice_stt_remove_whisper_model", { modelId: "small-q5_1" });
+    await waitFor(() => expect(screen.getByTestId("whisper-model-download-small-q5_1")).toBeTruthy());
+
+    // Save custom local STT URL.
+    const urlInput = screen.getByTestId("local-stt-custom-url-input");
+    await act(async () => {
+      fireEvent.change(urlInput, { target: { value: "http://127.0.0.1:8080/v1" } });
+      fireEvent.submit(urlInput.closest("form") as HTMLFormElement);
+    });
+    expect(invoke).toHaveBeenCalledWith("cmd_voice_stt_set_settings", {
+      engine: "whisper_cli",
+      locale: "ko-KR",
+      whisperCliPath: "/opt/homebrew/bin/whisper-cli",
+      whisperModel: "small-q5_1",
+      customSttBaseUrl: "http://127.0.0.1:8080/v1",
+    });
+  });
+
+  it("omits Apple Speech controls when appleSpeechSupported is false", async () => {
+    invoke.mockImplementation(async (command: string) => {
+      if (command === "cmd_voice_call_key_state") return { saved: false, source: null };
+      if (command === "cmd_voice_call_status") {
+        return { available: false, sttSource: null, speakAvailable: false, speakReason: "none" };
+      }
+      if (command === "cmd_voice_stt_local_status") {
+        return {
+          appleSpeechSupported: false,
+          appleSpeechAuthorized: false,
+          appleSpeechAuthStatus: "unsupported",
+          whisperCliFound: false,
+          whisperCliPath: null,
+          whisperModelReady: false,
+          modelsDir: "/tmp/models",
+          models: [],
+          customLocalSttReady: false,
+          settings: {
+            engine: "auto",
+            locale: null,
+            whisperCliPath: null,
+            whisperModel: "base",
+            customSttBaseUrl: null,
+          },
+        };
+      }
+      throw new Error(`unexpected command ${command}`);
+    });
+
+    render(<VoiceSection />);
+    const engineSelect = (await screen.findByTestId("local-stt-engine-select")) as HTMLSelectElement;
+    expect(Array.from(engineSelect.options).map((o) => o.value)).toEqual([
+      "auto",
+      "whisper_cli",
+      "openai",
+      "codex",
+    ]);
+    expect(screen.queryByTestId("apple-speech-auth-badge")).toBeNull();
+  });
+
+  it("saves and clears the Live Voice model override via cmd_voice_live_set_settings", async () => {
+    let settings = {
+      provider: "openai" as "auto" | "openai" | "gemini" | "codex",
+      voice: "marin" as string | null,
+      model: null as string | null,
+    };
+
+    const makeCaps = () => ({
+      available: true,
+      defaultProvider: "openai",
+      providers: [
+        {
+          provider: "openai",
+          available: true,
+          source: "file",
+          model: "gpt-realtime",
+          defaultVoice: "marin",
+          voices: ["marin", "alloy"],
+          transports: ["pcm_ws"],
+        },
+        {
+          provider: "gemini",
+          available: true,
+          source: "file",
+          model: "gemini-2.5-flash-native-audio-preview-12-2025",
+          defaultVoice: "Kore",
+          voices: ["Kore", "Puck"],
+          transports: ["pcm_ws"],
+        },
+      ],
+      settings,
+    });
+
+    invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "cmd_voice_call_key_state") return { saved: true, source: "file" };
+      if (command === "cmd_voice_call_status") {
+        return { available: true, sttSource: "key", speakAvailable: true, speakReason: null };
+      }
+      if (command === "cmd_voice_live_capabilities") return makeCaps();
+      if (command === "cmd_voice_live_key_states") {
+        return {
+          openai: { saved: true, source: "file" },
+          gemini: { saved: true, source: "file" },
+          codex: false,
+        };
+      }
+      if (command === "cmd_voice_live_set_settings") {
+        settings = {
+          provider: args?.provider as "auto" | "openai" | "gemini" | "codex",
+          voice: (args?.voice as string | null) ?? null,
+          model: (args?.model as string | null) ?? null,
+        };
+        return settings;
+      }
+      throw new Error(`unexpected command ${command}`);
+    });
+
+    render(<VoiceSection />);
+
+    const modelInput = (await screen.findByTestId("live-voice-model-input")) as HTMLInputElement;
+    expect(modelInput.placeholder).toBe("gpt-realtime");
+
+    await act(async () => {
+      fireEvent.change(modelInput, { target: { value: "gpt-realtime-mini" } });
+      fireEvent.submit(modelInput.closest("form") as HTMLFormElement);
+    });
+    expect(invoke).toHaveBeenCalledWith("cmd_voice_live_set_settings", {
+      provider: "openai",
+      voice: "marin",
+      model: "gpt-realtime-mini",
+    });
+
+    // Clear override back to null.
+    await act(async () => {
+      fireEvent.change(modelInput, { target: { value: "" } });
+      fireEvent.submit(modelInput.closest("form") as HTMLFormElement);
+    });
+    expect(invoke).toHaveBeenCalledWith("cmd_voice_live_set_settings", {
+      provider: "openai",
+      voice: "marin",
+      model: null,
+    });
+
+    // Switching to Gemini updates placeholder to Gemini's default model.
+    await act(async () => {
+      fireEvent.change(screen.getByTestId("live-voice-provider-select"), { target: { value: "gemini" } });
+    });
+    await waitFor(() =>
+      expect((screen.getByTestId("live-voice-model-input") as HTMLInputElement).placeholder).toBe(
+        "gemini-2.5-flash-native-audio-preview-12-2025",
+      ),
+    );
+  });
 });

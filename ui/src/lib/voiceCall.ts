@@ -25,8 +25,10 @@ export type VoiceControl = "pause" | "resume" | "cancel" | "approve";
 export type VoiceCallStatus = {
   available: boolean;
   reason: string | null;
-  /** Which credential pays for dictation: a saved key, or the machine's Codex sign-in. */
-  sttSource: "key" | "codex" | null;
+  /** Which backend or credential handles dictation: local on-device, saved key, or Codex sign-in. */
+  sttSource: "apple_speech" | "whisper_cli" | "local_server" | "key" | "codex" | null;
+  sttEngine?: string;
+  localSttAvailable?: boolean;
   /** Dictation can work while spoken replies cannot: the Codex sign-in has no synthesis. */
   speakAvailable: boolean;
   speakReason: string | null;
@@ -38,6 +40,45 @@ export type VoiceCallStatus = {
   maxUtteranceMs: number;
   minSpeechMs: number;
   silenceMs: number;
+};
+
+/** Optional hints forwarded to dictation backends (e.g. session vocabulary and BCP-47 locale). */
+export type TranscribeOptions = {
+  readonly vocabulary?: readonly string[];
+  readonly locale?: string;
+};
+
+export type SttEnginePreference = "auto" | "apple_speech" | "whisper_cli" | "openai" | "codex";
+
+export type LocalWhisperModelInfo = {
+  readonly id: string;
+  readonly label: string;
+  readonly fileName: string;
+  readonly sizeMb: number;
+  readonly url: string;
+  readonly installed: boolean;
+  readonly path: string | null;
+};
+
+export type LocalSttSettingsSnapshot = {
+  readonly engine: SttEnginePreference;
+  readonly locale: string | null;
+  readonly whisperCliPath: string | null;
+  readonly whisperModel: string;
+  readonly customSttBaseUrl: string | null;
+};
+
+export type LocalSttStatus = {
+  readonly appleSpeechSupported: boolean;
+  readonly appleSpeechAuthorized: boolean;
+  readonly appleSpeechAuthStatus: string;
+  readonly whisperCliFound: boolean;
+  readonly whisperCliPath: string | null;
+  readonly whisperModelReady: boolean;
+  readonly modelsDir: string;
+  readonly models: readonly LocalWhisperModelInfo[];
+  readonly customLocalSttReady: boolean;
+  readonly settings: LocalSttSettingsSnapshot;
 };
 
 /** One spoken reply (`SpokenAudio`); `audioBase64` empty means the text was not speakable. */
@@ -58,7 +99,7 @@ export type VoiceCallPort = {
   readonly record: (take: Pick<VoiceCallStatus, "sampleRate" | "minSpeechMs" | "silenceMs" | "maxUtteranceMs">) => Promise<string>;
   /** Stop the take in progress and make `record` settle with what it has. */
   readonly stopRecording: () => void;
-  readonly transcribe: (wavBase64: string) => Promise<string>;
+  readonly transcribe: (wavBase64: string, options?: TranscribeOptions) => Promise<string>;
   readonly speak: (text: string) => Promise<SpokenAudio>;
   readonly play: (audio: SpokenAudio) => Promise<void>;
   readonly stopPlayback: () => void;

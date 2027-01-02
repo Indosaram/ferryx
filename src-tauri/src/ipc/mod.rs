@@ -9,6 +9,7 @@ pub mod agent_integration;
 #[cfg(feature = "desktop")]
 pub mod agent_prompt;
 pub mod agents;
+pub mod apple_speech;
 #[cfg(feature = "desktop")]
 pub mod browser;
 pub mod browser_cli;

@@ -72,6 +72,8 @@ export interface LiveVoiceSessionStartRequest {
   readonly transport?: LiveVoiceTransport;
   readonly threadId?: string | null;
   readonly threadTitle?: string | null;
+  readonly activeSessionRef?: string | null;
+  readonly activeSessionTitle?: string | null;
   readonly voice?: string | null;
   readonly model?: string | null;
   readonly locale?: string | null;

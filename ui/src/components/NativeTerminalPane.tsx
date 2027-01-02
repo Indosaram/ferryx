@@ -56,6 +56,10 @@ import {
   type CopyModeGridSize,
   type TerminalCopyModeEventDetail,
 } from "./TerminalCopyMode";
+import {
+  TERMINAL_DICTATION_PASTE_EVENT,
+  type TerminalDictationPasteDetail,
+} from "../lib/useTerminalDictation";
 import { openTerminalToken, routeHttpLink } from "../lib/linkRouting";
 import { parseRemoteLoopbackUrl } from "../lib/remoteLoopbackUrl";
 import {
@@ -2597,6 +2601,18 @@ export function NativeTerminalPane({
     if (order?.isPending) order.defer(() => sendNowRef.current?.paste(text));
     else sendPasteNow(text);
   }, [sendPasteNow]);
+
+  useEffect(() => {
+    if (!visible || active === false || !targetSessionId) return;
+    const onDictationPaste = (event: Event) => {
+      const detail = (event as CustomEvent<TerminalDictationPasteDetail>).detail;
+      if (!detail || !detail.text) return;
+      if (detail.sessionId !== targetSessionId && (!paneIdentity || detail.sessionId !== paneIdentity)) return;
+      sendPaste(detail.text);
+    };
+    window.addEventListener(TERMINAL_DICTATION_PASTE_EVENT, onDictationPaste);
+    return () => window.removeEventListener(TERMINAL_DICTATION_PASTE_EVENT, onDictationPaste);
+  }, [active, paneIdentity, sendPaste, targetSessionId, visible]);
   /**
    * Takes the paste's place in the input order now, before its content is known. A pane that was
    * left meanwhile still sends it to the session it was asked for.

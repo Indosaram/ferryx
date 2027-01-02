@@ -9,6 +9,7 @@ import {
   resample,
   toInt16,
   type SpokenAudio,
+  type TranscribeOptions,
   type VoiceCallPort,
   type VoiceCallStatus,
 } from "./voiceCall";
@@ -36,7 +37,7 @@ export type TakeOptions = Pick<VoiceCallStatus, "sampleRate" | "minSpeechMs" | "
 /** The two provider hops, kept apart from capture so a phone can reach them over HTTP. */
 export type VoiceTransport = {
   status: () => Promise<VoiceCallStatus>;
-  transcribe: (wavBase64: string) => Promise<string>;
+  transcribe: (wavBase64: string, options?: TranscribeOptions) => Promise<string>;
   speak: (text: string) => Promise<SpokenAudio>;
 };
 
@@ -164,8 +165,8 @@ function createVoicePort(transport: VoiceTransport): VoiceCallPort {
 
     stopRecording: () => releaseCapture(),
 
-    transcribe: async (wavBase64: string) => {
-      return transport.transcribe(wavBase64);
+    transcribe: async (wavBase64: string, options?: TranscribeOptions) => {
+      return transport.transcribe(wavBase64, options);
     },
 
     speak: (text: string) => transport.speak(text),
@@ -195,8 +196,12 @@ function createVoicePort(transport: VoiceTransport): VoiceCallPort {
 export function desktopVoicePort(): VoiceCallPort {
   return createVoicePort({
     status: () => invoke<VoiceCallStatus>("cmd_voice_call_status"),
-    transcribe: async (wavBase64) => {
-      const answer = await invoke<{ text: string }>("cmd_voice_call_transcribe", { wavBase64 });
+    transcribe: async (wavBase64, options) => {
+      const answer = await invoke<{ text: string }>("cmd_voice_call_transcribe", {
+        wavBase64,
+        ...(options?.vocabulary?.length ? { vocabulary: [...options.vocabulary] } : {}),
+        ...(options?.locale ? { locale: options.locale } : {}),
+      });
       return answer.text;
     },
     speak: (text) => invoke<SpokenAudio>("cmd_voice_call_speak", { text }),
@@ -220,8 +225,13 @@ export function remoteVoicePort(fetchLike: VoiceFetch): VoiceCallPort {
       if (!data || typeof data !== "object") throw new Error("The computer's voice status was not readable.");
       return data as VoiceCallStatus;
     },
-    transcribe: async (wavBase64) => {
-      const data = await call("/api/v1/voice/transcribe", { method: "POST", body: JSON.stringify({ wavBase64 }) });
+    transcribe: async (wavBase64, options) => {
+      const payload = {
+        wavBase64,
+        ...(options?.vocabulary?.length ? { vocabulary: [...options.vocabulary] } : {}),
+        ...(options?.locale ? { locale: options.locale } : {}),
+      };
+      const data = await call("/api/v1/voice/transcribe", { method: "POST", body: JSON.stringify(payload) });
       const text = (data as { text?: unknown } | null)?.text;
       return typeof text === "string" ? text : "";
     },

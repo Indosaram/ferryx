@@ -2656,6 +2656,7 @@ pub fn create_app_with_options<R: tauri::Runtime>(
             }
             // Seeds every window's refresh rate and follows stationary monitor mode switches.
             crate::ipc::display_refresh::install_platform_refresh_observer(app.handle());
+            crate::ipc::apple_speech::install_platform_speech_backend();
             // Bridge-kind changes happen outside any webview callback (Windows upgrades from
             // the async CDP leak probe), so the manager publishes them as browser_state_changed.
             crate::ipc::browser::install_browser_state_emitter(
@@ -3577,6 +3578,11 @@ pub fn create_app_with_options<R: tauri::Runtime>(
                 | "cmd_voice_call_speak"
                 | "cmd_voice_call_key_state"
                 | "cmd_voice_call_set_key"
+                | "cmd_voice_stt_local_status"
+                | "cmd_voice_stt_set_settings"
+                | "cmd_voice_stt_request_apple_permission"
+                | "cmd_voice_stt_download_whisper_model"
+                | "cmd_voice_stt_remove_whisper_model"
                 | "cmd_voice_live_capabilities"
                 | "cmd_voice_live_key_states"
                 | "cmd_voice_live_set_provider_key"
@@ -3590,6 +3596,11 @@ pub fn create_app_with_options<R: tauri::Runtime>(
                 crate::ipc::voice_call::cmd_voice_call_set_key,
                 crate::ipc::voice_call::cmd_voice_call_transcribe,
                 crate::ipc::voice_call::cmd_voice_call_speak,
+                crate::ipc::voice_call::cmd_voice_stt_local_status,
+                crate::ipc::voice_call::cmd_voice_stt_set_settings,
+                crate::ipc::voice_call::cmd_voice_stt_request_apple_permission,
+                crate::ipc::voice_call::cmd_voice_stt_download_whisper_model,
+                crate::ipc::voice_call::cmd_voice_stt_remove_whisper_model,
                 crate::ipc::voice_call::cmd_voice_live_capabilities,
                 crate::ipc::voice_call::cmd_voice_live_key_states,
                 crate::ipc::voice_call::cmd_voice_live_set_provider_key,

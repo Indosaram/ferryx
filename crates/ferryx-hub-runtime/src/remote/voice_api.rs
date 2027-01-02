@@ -16,6 +16,10 @@ pub const VOICE_TRANSCRIBE_BODY_MAX: usize = 12 * 1024 * 1024;
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct TranscribeBody {
     wav_base64: String,
+    #[serde(default)]
+    vocabulary: Vec<String>,
+    #[serde(default)]
+    locale: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -83,7 +87,13 @@ pub async fn http_transcribe(
             "the body must be {wavBase64}",
         );
     };
-    match crate::ipc::voice_call::cmd_voice_call_transcribe(body.wav_base64).await {
+    match crate::ipc::voice_call::cmd_voice_call_transcribe_with_options(
+        body.wav_base64,
+        body.vocabulary,
+        body.locale,
+    )
+    .await
+    {
         Ok(value) => no_store_response(value),
         Err(error) => refusal(error),
     }
@@ -155,6 +165,22 @@ mod tests {
             serde_json::from_str::<TranscribeBody>(r#"{"wavBase64":"AA==","extra":1}"#).is_err()
         );
         assert!(serde_json::from_str::<TranscribeBody>(r#"{"wav_base64":"AA=="}"#).is_err());
+    }
+
+    #[test]
+    fn the_transcribe_body_accepts_optional_vocabulary_and_locale() {
+        let parsed: TranscribeBody = serde_json::from_str(
+            r#"{"wavBase64":"AA==","vocabulary":["Ferryx","tokio"],"locale":"ko-KR"}"#,
+        )
+        .expect("optional vocabulary and locale should deserialize");
+        assert_eq!(parsed.wav_base64, "AA==");
+        assert_eq!(parsed.vocabulary, vec!["Ferryx", "tokio"]);
+        assert_eq!(parsed.locale.as_deref(), Some("ko-KR"));
+
+        assert!(serde_json::from_str::<TranscribeBody>(
+            r#"{"wavBase64":"AA==","vocabulary":["Ferryx"],"locale":"en-US","unknown":true}"#,
+        )
+        .is_err());
     }
 
     #[test]

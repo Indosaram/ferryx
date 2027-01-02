@@ -48,6 +48,7 @@ import { SupervisorReconnecting } from './SupervisorReconnecting';
 import { activeRuleCount, SupervisorRulesList } from './SupervisorRulesList';
 import { SupervisorSidePanel } from './SupervisorSidePanel';
 import { desktopVoicePort } from '../../lib/voiceCallPort';
+import { attachLiveVoicePort, desktopLiveVoicePort, type LiveVoicePort } from '../../lib/liveVoiceClient';
 import type { VoiceCallPort } from '../../lib/voiceCall';
 import { useVoiceConversation } from '../../lib/useVoiceConversation';
 import { desktopProjectMemoryActions } from '../../lib/supervisorSetup';
@@ -91,6 +92,8 @@ export type SupervisorPanelHostProps = {
   chatClient?: SupervisorChatClient;
   /** Voice port test seam; defaults to this computer's desktop voice port. */
   voicePort?: VoiceCallPort | null;
+  /** Optional currently focused terminal/chat session forwarded to Live Voice V2. */
+  activeSession?: { readonly sessionRef: string; readonly title?: string | null } | null;
   /** Whether the supervisor panel is currently shown; defaults to sidebar visibility (true standalone). */
   visible?: boolean;
   /** The hub state of the bot shown; the default follows the bot this daemon hosts. */
@@ -149,6 +152,14 @@ async function adoptResult(call: Promise<SupervisorCallResult>): Promise<LeaseAd
   return result.kind === 'ok' ? { kind: 'ok' } : { kind: 'error', message: result.message, ...(result.code ? { code: result.code } : {}) };
 }
 
+function isDesktopTauriRuntime(): boolean {
+  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) return false;
+  const nav = typeof navigator !== 'undefined' ? navigator : null;
+  const ua = nav?.userAgent ?? '';
+  const platform = nav?.platform ?? '';
+  return !(/iPhone|iPad|iPod|Android/i.test(ua) || /iPhone|iPad|iPod|Android/i.test(platform));
+}
+
 /**
  * The left sidebar's Supervisor: loads the panel snapshot, folds in panel.* events through the
  * shared reducer and composes the shared PanelSurface. While the supervisor does not answer, or
@@ -178,6 +189,7 @@ export function SupervisorPanelHost({
   trafficLightClearancePx = 0,
   chatClient,
   voicePort: voicePortProp,
+  activeSession = null,
 }: SupervisorPanelHostProps) {
   const sidebarVisible = useContext(SidebarSupervisorVisibilityContext);
   const isVisible = visible ?? sidebarVisible;
@@ -389,7 +401,26 @@ export function SupervisorPanelHost({
   const triagePort = useMemo(() => triagePortFor({ onChanged: () => void reload() }), [triagePortFor, reload]);
   const triage = useSessionTriage(triagePort, snapshot?.sessions);
   const { apply: applyTriage } = triage;
-  const [defaultVoicePort] = useState<VoiceCallPort | null>(() => (voicePortProp === undefined ? desktopVoicePort() : null));
+  const activeSessionRefCurrent = useRef(activeSession?.sessionRef ?? null);
+  activeSessionRefCurrent.current = activeSession?.sessionRef ?? null;
+  const activeSessionTitleCurrent = useRef(activeSession?.title ?? null);
+  activeSessionTitleCurrent.current = activeSession?.title ?? null;
+  const [defaultVoicePort] = useState<VoiceCallPort | null>(() => {
+    if (voicePortProp !== undefined) return null;
+    const port = desktopVoicePort();
+    if (!isDesktopTauriRuntime()) return port;
+    const live = desktopLiveVoicePort();
+    const contextualLive: LiveVoicePort = {
+      ...live,
+      startSession: (request = {}) =>
+        live.startSession({
+          ...(activeSessionRefCurrent.current ? { activeSessionRef: activeSessionRefCurrent.current } : {}),
+          ...(activeSessionTitleCurrent.current ? { activeSessionTitle: activeSessionTitleCurrent.current } : {}),
+          ...request,
+        }),
+    };
+    return attachLiveVoicePort(port, contextualLive);
+  });
   const resolvedVoicePort = voicePortProp === undefined ? defaultVoicePort : voicePortProp;
 
   // Legacy lanes are a property of their session: the hub snapshot is read only to find which
@@ -497,6 +528,17 @@ export function SupervisorPanelHost({
     send: (text) =>
       actions.converse(text, []).then((result) => (result.ok && result.reply ? result.reply.text : "")),
   });
+  const contextualVoiceConversation = useMemo(
+    () =>
+      voiceConversation
+        ? {
+            ...voiceConversation,
+            activeSessionRef: activeSession?.sessionRef ?? null,
+            activeSessionTitle: activeSession?.title ?? null,
+          }
+        : undefined,
+    [activeSession?.sessionRef, activeSession?.title, voiceConversation],
+  );
   const sidebarView = useMemo(
     () => (shownSnapshot ? buildPanelView(shownSnapshot, { nowMs: tick }) : null),
     [shownSnapshot, tick],
@@ -536,6 +578,7 @@ export function SupervisorPanelHost({
         messengers={hub.hub.role === 'standby' ? undefined : hub.hub.messengers}
         transcript={transcript}
         voicePort={awayBot ? null : resolvedVoicePort}
+        activeSession={activeSession}
         connection={{ updatedAtMs: heardAtMs, reconnecting, error: reconnectingError }}
         trafficLightClearancePx={trafficLightClearancePx}
         holder={holderShown ? <HolderAdopt lease={lease} adoptable={[]} /> : null}
@@ -669,6 +712,8 @@ export function SupervisorPanelHost({
             view={call?.view ?? null}
             client={call?.client ?? null}
             projectId={call?.projectId ?? null}
+            activeSessionRef={activeSession?.sessionRef ?? null}
+            activeSessionTitle={activeSession?.title ?? null}
           />
         ) : null}
         <Button
@@ -721,6 +766,8 @@ export function SupervisorPanelHost({
           onOpenSession={awayBot ? undefined : onFocusSession}
           supervisorSession={awayBot ? undefined : (verb) => desktopSupervisorSession(verb, sidebarChatClient.botId)}
           voicePort={awayBot || readOnly ? null : resolvedVoicePort}
+          activeSessionRef={activeSession?.sessionRef ?? null}
+          activeSessionTitle={activeSession?.title ?? null}
           active={isVisible}
           readOnly={false}
           reconnecting={reconnecting}
@@ -773,11 +820,17 @@ export function SupervisorPanelHost({
           {call ? (
             <div data-testid="supervisor-call" className="flex min-h-9 items-center gap-2">
               <span className="text-muted-foreground">{tr("Talk to the supervisor", "수퍼바이저와 대화")}</span>
-              <SupervisorCallButton view={call.view} client={call.client} projectId={call.projectId} />
+              <SupervisorCallButton
+                view={call.view}
+                client={call.client}
+                projectId={call.projectId}
+                activeSessionRef={activeSession?.sessionRef ?? null}
+                activeSessionTitle={activeSession?.title ?? null}
+              />
             </div>
           ) : null}
           {/* A read-only view disables every control of the panel at once. */}
-          <PanelSurface snapshot={shownSnapshot} actions={actions} nowMs={tick} goals={goals} computerLabel={bot?.heldBy ?? 'this computer'} transcript={transcript} voiceConversation={awayBot ? undefined : voiceConversation} prLane={prLane} worktrees={worktrees} triage={triage} secretPort={triagePort} readOnly={readOnly} />
+          <PanelSurface snapshot={shownSnapshot} actions={actions} nowMs={tick} goals={goals} computerLabel={bot?.heldBy ?? 'this computer'} transcript={transcript} voiceConversation={awayBot ? undefined : contextualVoiceConversation} prLane={prLane} worktrees={worktrees} triage={triage} secretPort={triagePort} readOnly={readOnly} />
           <fieldset disabled={readOnly} className="m-0 min-w-0 border-0 p-0">
             <ProjectMemorySwitches actions={projectMemory} />
           </fieldset>

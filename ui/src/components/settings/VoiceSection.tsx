@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { CheckCircle2, Mic, Radio, Trash2 } from "lucide-react";
+import { CheckCircle2, Download, Mic, Radio, Trash2 } from "lucide-react";
 
 import { invoke } from "@tauri-apps/api/core";
 
 import {
+  DEFAULT_OPENAI_LIVE_MODEL,
   liveVoiceSettingsProviderLabel,
   type LiveVoiceCapabilities,
   type LiveVoiceKeyStates,
@@ -12,6 +13,12 @@ import {
   type SpeechKeyState,
 } from "../../lib/liveVoiceClient";
 import { plainError, type PlainError } from "../../lib/userFacingError";
+import type {
+  LocalSttSettingsSnapshot,
+  LocalSttStatus,
+  SttEnginePreference,
+  VoiceCallStatus,
+} from "../../lib/voiceCall";
 import { Button } from "../ui/button";
 import { ErrorNote } from "../ui/ErrorNote";
 import { Input } from "../ui/input";
@@ -19,10 +26,19 @@ import { SettingRow, SettingsGroup, SettingsHeading } from "./primitives";
 
 interface VoiceStatus {
   readonly available: boolean;
-  readonly sttSource: "key" | "codex" | null;
+  readonly sttSource: VoiceCallStatus["sttSource"];
+  readonly sttEngine?: string;
+  readonly localSttAvailable?: boolean;
   readonly speakAvailable: boolean;
   readonly speakReason: string | null;
 }
+
+const LOCALE_OPTIONS: ReadonlyArray<{ readonly value: string; readonly label: string }> = [
+  { value: "", label: "Auto" },
+  { value: "ko-KR", label: "한국어 (Korean)" },
+  { value: "en-US", label: "English (US)" },
+  { value: "ja-JP", label: "日本語 (Japanese)" },
+];
 
 type SaveState =
   | { readonly kind: "idle" }
@@ -40,16 +56,35 @@ function resolveActiveLiveProvider(caps: LiveVoiceCapabilities | null): LiveVoic
   return caps.defaultProvider;
 }
 
+function appleSpeechStatusLabel(status: LocalSttStatus): string {
+  if (status.appleSpeechAuthorized || status.appleSpeechAuthStatus === "authorized") {
+    return "Authorized";
+  }
+  if (status.appleSpeechAuthStatus === "not_determined") {
+    return "Permission required";
+  }
+  return "Denied";
+}
+
 export function VoiceSection() {
   const [keyState, setKeyState] = useState<SpeechKeyState | null>(null);
   const [voice, setVoice] = useState<VoiceStatus | null>(null);
   const [draft, setDraft] = useState("");
   const [save, setSave] = useState<SaveState>({ kind: "idle" });
 
+  const [localStt, setLocalStt] = useState<LocalSttStatus | null>(null);
+  const [whisperPathDraft, setWhisperPathDraft] = useState("");
+  const [customSttUrlDraft, setCustomSttUrlDraft] = useState("");
+  const [localSttBusy, setLocalSttBusy] = useState(false);
+  const [downloadingModelId, setDownloadingModelId] = useState<string | null>(null);
+  const [removingModelId, setRemovingModelId] = useState<string | null>(null);
+  const [localSttError, setLocalSttError] = useState<PlainError | null>(null);
+
   const [liveCaps, setLiveCaps] = useState<LiveVoiceCapabilities | null>(null);
   const [liveKeys, setLiveKeys] = useState<LiveVoiceKeyStates | null>(null);
   const [openaiDraft, setOpenaiDraft] = useState("");
   const [geminiDraft, setGeminiDraft] = useState("");
+  const [liveModelDraft, setLiveModelDraft] = useState("");
   const [liveBusy, setLiveBusy] = useState(false);
   const [liveError, setLiveError] = useState<PlainError | null>(null);
 
@@ -69,9 +104,22 @@ export function VoiceSection() {
     }
   }, []);
 
+  const readLocalSttStatus = useCallback(async () => {
+    try {
+      const next = await invoke<LocalSttStatus>("cmd_voice_stt_local_status");
+      setLocalStt(next);
+      setWhisperPathDraft(next.settings.whisperCliPath ?? "");
+      setCustomSttUrlDraft(next.settings.customSttBaseUrl ?? "");
+    } catch {
+      setLocalStt(null);
+    }
+  }, []);
+
   const readLiveCapabilities = useCallback(async () => {
     try {
-      setLiveCaps(await invoke<LiveVoiceCapabilities>("cmd_voice_live_capabilities"));
+      const next = await invoke<LiveVoiceCapabilities>("cmd_voice_live_capabilities");
+      setLiveCaps(next);
+      setLiveModelDraft(next.settings.model ?? "");
     } catch {
       setLiveCaps(null);
     }
@@ -88,9 +136,10 @@ export function VoiceSection() {
   useEffect(() => {
     void readKeyState();
     void readStatus();
+    void readLocalSttStatus();
     void readLiveCapabilities();
     void readLiveKeyStates();
-  }, [readKeyState, readLiveCapabilities, readLiveKeyStates, readStatus]);
+  }, [readKeyState, readLiveCapabilities, readLiveKeyStates, readLocalSttStatus, readStatus]);
 
   const submit = useCallback(
     async (value: string) => {
@@ -114,6 +163,78 @@ export function VoiceSection() {
       }
     },
     [readLiveCapabilities, readLiveKeyStates, readStatus],
+  );
+
+  const saveLocalSttSettings = useCallback(
+    async (patch: Partial<LocalSttSettingsSnapshot>) => {
+      if (!localStt) return;
+      const next: LocalSttSettingsSnapshot = {
+        ...localStt.settings,
+        ...patch,
+      };
+      setLocalSttBusy(true);
+      setLocalSttError(null);
+      try {
+        await invoke("cmd_voice_stt_set_settings", {
+          engine: next.engine,
+          locale: next.locale,
+          whisperCliPath: next.whisperCliPath,
+          whisperModel: next.whisperModel,
+          customSttBaseUrl: next.customSttBaseUrl,
+        });
+        await Promise.all([readLocalSttStatus(), readStatus()]);
+      } catch (error) {
+        setLocalSttError(plainError(error, "Couldn't update local dictation settings."));
+      } finally {
+        setLocalSttBusy(false);
+      }
+    },
+    [localStt, readLocalSttStatus, readStatus],
+  );
+
+  const requestAppleSpeechPermission = useCallback(async () => {
+    setLocalSttBusy(true);
+    setLocalSttError(null);
+    try {
+      await invoke("cmd_voice_stt_request_apple_permission");
+      await Promise.all([readLocalSttStatus(), readStatus()]);
+    } catch (error) {
+      setLocalSttError(plainError(error, "Couldn't request Apple Speech permission."));
+    } finally {
+      setLocalSttBusy(false);
+    }
+  }, [readLocalSttStatus, readStatus]);
+
+  const downloadWhisperModel = useCallback(
+    async (modelId: string) => {
+      setDownloadingModelId(modelId);
+      setLocalSttError(null);
+      try {
+        await invoke("cmd_voice_stt_download_whisper_model", { modelId });
+        await Promise.all([readLocalSttStatus(), readStatus()]);
+      } catch (error) {
+        setLocalSttError(plainError(error, "Couldn't download the Whisper model."));
+      } finally {
+        setDownloadingModelId(null);
+      }
+    },
+    [readLocalSttStatus, readStatus],
+  );
+
+  const removeWhisperModel = useCallback(
+    async (modelId: string) => {
+      setRemovingModelId(modelId);
+      setLocalSttError(null);
+      try {
+        await invoke("cmd_voice_stt_remove_whisper_model", { modelId });
+        await Promise.all([readLocalSttStatus(), readStatus()]);
+      } catch (error) {
+        setLocalSttError(plainError(error, "Couldn't remove the Whisper model."));
+      } finally {
+        setRemovingModelId(null);
+      }
+    },
+    [readLocalSttStatus, readStatus],
   );
 
   const saveProviderKey = useCallback(
@@ -172,6 +293,10 @@ export function VoiceSection() {
 
   const saved = keyState?.saved === true;
   const codex = voice?.sttSource === "codex";
+  const localActive =
+    voice?.sttSource === "apple_speech" ||
+    voice?.sttSource === "whisper_cli" ||
+    voice?.sttSource === "local_server";
 
   const activeLiveProvider = useMemo(() => resolveActiveLiveProvider(liveCaps), [liveCaps]);
   const selectedProvider: LiveVoiceProviderPreference = liveCaps?.settings.provider ?? "auto";
@@ -189,6 +314,9 @@ export function VoiceSection() {
   const availableVoices = voiceProviderCapability?.voices ?? [];
   const selectedVoice =
     liveCaps?.settings.voice && availableVoices.includes(liveCaps.settings.voice) ? liveCaps.settings.voice : "";
+  const savedLiveModel = liveCaps?.settings.model ?? "";
+  const liveModelDirty = liveModelDraft.trim() !== savedLiveModel;
+  const defaultLiveModelPlaceholder = voiceProviderCapability?.model ?? DEFAULT_OPENAI_LIVE_MODEL;
 
   const liveBadgeText = activeLiveProvider ? liveVoiceSettingsProviderLabel(activeLiveProvider) : "Turn-by-turn fallback";
   const showLiveSection = liveCaps !== null || liveKeys !== null;
@@ -215,8 +343,24 @@ export function VoiceSection() {
     });
   };
 
+  const handleLiveModelSave = () => {
+    const trimmed = liveModelDraft.trim();
+    void saveLiveSettings({
+      provider: selectedProvider,
+      voice: liveCaps?.settings.voice ?? null,
+      model: trimmed === "" ? null : trimmed,
+    });
+  };
+
   const openaiLiveKey = liveKeys?.openai ?? null;
   const geminiLiveKey = liveKeys?.gemini ?? null;
+
+  const selectedLocale = localStt?.settings.locale ?? "";
+  const hasCustomLocale =
+    selectedLocale !== "" && !LOCALE_OPTIONS.some((option) => option.value === selectedLocale);
+  const localSttActionsLocked = localSttBusy || downloadingModelId !== null || removingModelId !== null;
+  const whisperPathDirty = whisperPathDraft.trim() !== (localStt?.settings.whisperCliPath ?? "");
+  const customSttUrlDirty = customSttUrlDraft.trim() !== (localStt?.settings.customSttBaseUrl ?? "");
 
   return (
     <>
@@ -235,7 +379,9 @@ export function VoiceSection() {
                 : "Your key is saved on this machine and is never shown again."
               : codex
                 ? "Not needed: your Codex sign-in covers dictation and the realtime voice that speaks replies. A key only replaces the dictation provider."
-                : "Run `codex login` on this machine: dictation and spoken replies (realtime voice) both use that sign-in. A key only replaces the dictation provider."
+                : localActive
+                  ? "Not needed for dictation: local on-device speech recognition is active. A key only replaces cloud dictation."
+                  : "Run `codex login` on this machine: dictation and spoken replies (realtime voice) both use that sign-in. A key only replaces the dictation provider."
           }
         >
           {saved ? (
@@ -291,6 +437,261 @@ export function VoiceSection() {
           <ErrorNote error={save.error} className="px-4 py-2 text-[13px]" />
         ) : null}
       </SettingsGroup>
+
+      {localStt !== null ? (
+        <SettingsGroup
+          title="Local Dictation (STT)"
+          description="Transcribe speech locally without sending audio to the cloud. Works offline with Apple Speech, Whisper CLI, or a local OpenAI-compatible STT server."
+        >
+          <SettingRow
+            label="Dictation engine"
+            description="Auto prefers on-device Apple Speech, local Whisper CLI, or a configured localhost STT server before falling back to cloud dictation."
+          >
+            <select
+              aria-label="Dictation engine"
+              data-testid="local-stt-engine-select"
+              value={localStt.settings.engine}
+              disabled={localSttActionsLocked}
+              onChange={(event) =>
+                void saveLocalSttSettings({ engine: event.target.value as SttEnginePreference })
+              }
+              className="h-8 w-[240px] rounded-md border border-input bg-background px-3 text-[13px] focus:outline-none focus:ring-1 focus:ring-ring"
+            >
+              <option value="auto">Auto (Local first)</option>
+              {localStt.appleSpeechSupported || localStt.settings.engine === "apple_speech" ? (
+                <option value="apple_speech" disabled={!localStt.appleSpeechSupported}>
+                  Apple Speech (On-Device)
+                </option>
+              ) : null}
+              <option value="whisper_cli">Local Whisper CLI</option>
+              <option value="openai">OpenAI / Custom STT</option>
+              <option value="codex">Codex sign-in</option>
+            </select>
+          </SettingRow>
+
+          <SettingRow
+            label="Language"
+            description="Hint the dictation language for faster, more accurate local transcription."
+          >
+            <select
+              aria-label="Dictation language"
+              data-testid="local-stt-locale-select"
+              value={selectedLocale}
+              disabled={localSttActionsLocked}
+              onChange={(event) =>
+                void saveLocalSttSettings({ locale: event.target.value.trim() === "" ? null : event.target.value })
+              }
+              className="h-8 w-[240px] rounded-md border border-input bg-background px-3 text-[13px] focus:outline-none focus:ring-1 focus:ring-ring"
+            >
+              {LOCALE_OPTIONS.map((option) => (
+                <option key={option.value || "auto"} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+              {hasCustomLocale ? <option value={selectedLocale}>{selectedLocale}</option> : null}
+            </select>
+          </SettingRow>
+
+          {localStt.appleSpeechSupported ? (
+            <SettingRow
+              label="Apple Speech"
+              description="Built-in macOS on-device speech recognition with zero extra download."
+            >
+              <div className="flex items-center gap-2">
+                <span
+                  data-testid="apple-speech-auth-badge"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-border bg-background px-2.5 py-0.5 text-[12px] font-medium text-foreground"
+                >
+                  {localStt.appleSpeechAuthorized ? (
+                    <CheckCircle2 className="size-3 text-status-success" aria-hidden />
+                  ) : null}
+                  {appleSpeechStatusLabel(localStt)}
+                </span>
+                {localStt.appleSpeechAuthStatus === "not_determined" ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    data-testid="apple-speech-grant-button"
+                    disabled={localSttActionsLocked}
+                    onClick={() => void requestAppleSpeechPermission()}
+                  >
+                    Grant Apple Speech
+                  </Button>
+                ) : null}
+              </div>
+            </SettingRow>
+          ) : null}
+
+          <SettingRow
+            label="Local Whisper (On-Demand, 0 KB in app bundle)"
+            description={
+              localStt.whisperCliFound
+                ? `Detected whisper-cli at ${localStt.whisperCliPath ?? "PATH"}.`
+                : "whisper-cli not detected. Install via `brew install whisper-cpp` or set a custom binary path."
+            }
+          >
+            <form
+              className="flex items-center gap-2"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void saveLocalSttSettings({
+                  whisperCliPath: whisperPathDraft.trim() === "" ? null : whisperPathDraft.trim(),
+                });
+              }}
+            >
+              <Input
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="/opt/homebrew/bin/whisper-cli"
+                aria-label="Whisper CLI path"
+                data-testid="whisper-cli-path-input"
+                value={whisperPathDraft}
+                onChange={(event) => setWhisperPathDraft(event.target.value)}
+                className="h-8 w-[240px] font-mono text-[13px]"
+              />
+              <Button
+                type="submit"
+                size="sm"
+                data-testid="whisper-cli-path-save"
+                disabled={localSttActionsLocked || !whisperPathDirty}
+              >
+                Save
+              </Button>
+            </form>
+          </SettingRow>
+
+          {localStt.models.length > 0 ? (
+            <div className="border-b border-border/50 px-4 py-3.5 last:border-b-0">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-[14px] font-medium leading-5 text-foreground">Whisper models</div>
+                  <div className="mt-0.5 text-[13px] leading-[19px] text-muted-foreground">
+                    Models are downloaded on demand to{" "}
+                    <span className="font-mono text-[12px]">{localStt.modelsDir}</span>.
+                  </div>
+                </div>
+                <span
+                  data-testid="whisper-cli-status"
+                  className="text-[12px] text-muted-foreground"
+                >
+                  {localStt.whisperCliFound ? "whisper-cli ready" : "whisper-cli missing"}
+                </span>
+              </div>
+              <div className="flex flex-col gap-2">
+                {localStt.models.map((model) => {
+                  const selected = localStt.settings.whisperModel === model.id;
+                  const isDownloading = downloadingModelId === model.id;
+                  const isRemoving = removingModelId === model.id;
+                  return (
+                    <div
+                      key={model.id}
+                      data-testid={`whisper-model-row-${model.id}`}
+                      className="flex items-center justify-between gap-3 rounded-lg border border-border/60 bg-background/60 px-3 py-2"
+                    >
+                      <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5">
+                        <input
+                          type="radio"
+                          name="local-whisper-model"
+                          data-testid={`whisper-model-radio-${model.id}`}
+                          checked={selected}
+                          disabled={localSttActionsLocked}
+                          onChange={() => void saveLocalSttSettings({ whisperModel: model.id })}
+                          className="accent-primary"
+                        />
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 text-[13px] font-medium text-foreground">
+                            <span>{model.label}</span>
+                            <span className="text-[12px] font-normal text-muted-foreground">
+                              {model.sizeMb} MB
+                            </span>
+                            {model.installed ? (
+                              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-status-success">
+                                <CheckCircle2 className="size-3" aria-hidden />
+                                Installed
+                              </span>
+                            ) : null}
+                          </div>
+                          <div className="truncate font-mono text-[11px] text-muted-foreground">
+                            {model.fileName}
+                          </div>
+                        </div>
+                      </label>
+                      <div className="shrink-0">
+                        {model.installed ? (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            data-testid={`whisper-model-remove-${model.id}`}
+                            disabled={localSttActionsLocked}
+                            onClick={() => void removeWhisperModel(model.id)}
+                          >
+                            <Trash2 className="size-3.5" />
+                            {isRemoving ? "Removing…" : "Remove"}
+                          </Button>
+                        ) : (
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            data-testid={`whisper-model-download-${model.id}`}
+                            disabled={localSttActionsLocked}
+                            onClick={() => void downloadWhisperModel(model.id)}
+                          >
+                            <Download className="size-3.5" />
+                            {isDownloading ? "Downloading…" : "Download"}
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+
+          <SettingRow
+            label="Local / Custom STT URL"
+            description="OpenAI-compatible transcription endpoint (e.g. whisper-server or mlx-whisper). Localhost URLs work without an API key."
+          >
+            <form
+              className="flex items-center gap-2"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void saveLocalSttSettings({
+                  customSttBaseUrl: customSttUrlDraft.trim() === "" ? null : customSttUrlDraft.trim(),
+                });
+              }}
+            >
+              <Input
+                type="url"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="http://127.0.0.1:8080/v1"
+                aria-label="Local or custom STT base URL"
+                data-testid="local-stt-custom-url-input"
+                value={customSttUrlDraft}
+                onChange={(event) => setCustomSttUrlDraft(event.target.value)}
+                className="h-8 w-[240px] font-mono text-[13px]"
+              />
+              <Button
+                type="submit"
+                size="sm"
+                data-testid="local-stt-custom-url-save"
+                disabled={localSttActionsLocked || !customSttUrlDirty}
+              >
+                Save
+              </Button>
+            </form>
+          </SettingRow>
+
+          {localSttError ? (
+            <ErrorNote error={localSttError} data-testid="local-stt-error" className="px-4 py-2 text-[13px]" />
+          ) : null}
+        </SettingsGroup>
+      ) : null}
 
       {showLiveSection ? (
         <SettingsGroup
@@ -352,6 +753,40 @@ export function VoiceSection() {
                 </option>
               ))}
             </select>
+          </SettingRow>
+
+          <SettingRow
+            label="Model override"
+            description="Optional realtime model ID override. Leave blank to use the active provider's default model."
+          >
+            <form
+              className="flex items-center gap-2"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (liveModelDirty) handleLiveModelSave();
+              }}
+            >
+              <Input
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder={defaultLiveModelPlaceholder}
+                aria-label="Live voice model override"
+                data-testid="live-voice-model-input"
+                value={liveModelDraft}
+                disabled={liveBusy || !liveCaps}
+                onChange={(event) => setLiveModelDraft(event.target.value)}
+                className="h-8 w-[240px] font-mono text-[13px]"
+              />
+              <Button
+                type="submit"
+                size="sm"
+                data-testid="live-voice-model-save"
+                disabled={liveBusy || !liveCaps || !liveModelDirty}
+              >
+                Save
+              </Button>
+            </form>
           </SettingRow>
 
           <SettingRow

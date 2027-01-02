@@ -6,6 +6,8 @@
 	<string>Websites you open in Ferryx's built-in browser can use the camera after you allow them, for example for video calls.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Ferryx uses the microphone for websites you allow in the built-in browser, for the supervisor voice call, and when you turn on your microphone in a Remote Desktop session so the remote computer can hear you.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Ferryx uses on-device speech recognition to transcribe your voice dictation into chat and terminal prompts.</string>
 	<key>NSCalendarsFullAccessUsageDescription</key>
 	<string>The supervisor reads your calendars to answer schedule questions and brief you, and adds an event only after you approve it.</string>
 	<key>NSCalendarsUsageDescription</key>

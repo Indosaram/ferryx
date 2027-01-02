@@ -25,11 +25,12 @@ use ferryx_hub::live_voice::{
         start_upstream, LiveVoiceDecisionAnswerResult, LiveVoiceSessionConfig,
         LiveVoiceToolExecutor, LiveVoiceUpstream,
     },
-    tools::{build_system_instructions, sort_pending_decisions},
-    LiveVoiceCaptionRole, LiveVoiceClientEvent, LiveVoiceConfigError, LiveVoiceHistoryItem,
-    LiveVoicePendingDecision, LiveVoiceServerEvent, LiveVoiceSessionStartRequest,
-    LiveVoiceSessionStartResponse, LiveVoiceTransport, LIVE_VOICE_IN_SAMPLE_RATE_HZ,
-    LIVE_VOICE_MAX_PCM_FRAME_BYTES, LIVE_VOICE_MAX_TEXT_BYTES, LIVE_VOICE_OUT_SAMPLE_RATE_HZ,
+    tools::{build_system_instructions_with_context, sort_pending_decisions},
+    LiveVoiceActiveSessionContext, LiveVoiceCaptionRole, LiveVoiceClientEvent,
+    LiveVoiceConfigError, LiveVoiceHistoryItem, LiveVoicePendingDecision, LiveVoiceServerEvent,
+    LiveVoiceSessionStartRequest, LiveVoiceSessionStartResponse, LiveVoiceSessionSummary,
+    LiveVoiceTransport, LIVE_VOICE_IN_SAMPLE_RATE_HZ, LIVE_VOICE_MAX_PCM_FRAME_BYTES,
+    LIVE_VOICE_MAX_TEXT_BYTES, LIVE_VOICE_OUT_SAMPLE_RATE_HZ,
 };
 use ferryx_hub::supervisor::panel_contract::PanelSnapshot;
 use serde_json::{json, Value};
@@ -314,6 +315,59 @@ pub(crate) fn extract_pending_decisions(panel: &PanelSnapshot) -> Vec<LiveVoiceP
     sort_pending_decisions(&decisions)
 }
 
+/// Builds an optional active-tab context from a [`LiveVoiceSessionStartRequest`].
+pub(crate) fn active_session_from_request(
+    request: &LiveVoiceSessionStartRequest,
+) -> Option<LiveVoiceActiveSessionContext> {
+    let session_ref = request
+        .active_session_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?
+        .to_owned();
+    let title = request
+        .active_session_title
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    Some(LiveVoiceActiveSessionContext { session_ref, title })
+}
+
+/// Maps fleet sessions from a [`PanelSnapshot`] into concise live-voice session summaries.
+pub(crate) fn extract_session_summaries(panel: &PanelSnapshot) -> Vec<LiveVoiceSessionSummary> {
+    panel
+        .sessions
+        .iter()
+        .map(|session| {
+            let session_ref = session.session_ref.as_str().to_owned();
+            let title = {
+                let trimmed = session.title.trim();
+                if trimmed.is_empty() {
+                    session_ref.clone()
+                } else {
+                    trimmed.to_owned()
+                }
+            };
+            let host_label = {
+                let trimmed = session.host_label.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            };
+            let agent = {
+                let trimmed = session.agent.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            };
+            LiveVoiceSessionSummary {
+                session_ref,
+                title,
+                state: session.state.clone(),
+                host_label,
+                agent,
+            }
+        })
+        .collect()
+}
+
 /// The newest [`MAX_CONTEXT_TURNS`] messages of the app transcript, the conversation a live voice
 /// session continues. `page` is a transcript page read with a negative cursor.
 pub(crate) fn history_from_transcript(page: &Value) -> Vec<LiveVoiceHistoryItem> {
@@ -573,6 +627,72 @@ impl LiveVoiceToolExecutor for GatewayToolExecutor {
             summary: format!("Selected \"{chosen_label}\"."),
         })
     }
+
+    async fn list_sessions(&self) -> Result<Vec<LiveVoiceSessionSummary>, String> {
+        let panel = crate::hub_runtime::supervisor_panel(&self.state).await;
+        Ok(extract_session_summaries(&panel))
+    }
+
+    async fn send_message_to_session(
+        &self,
+        session_ref: String,
+        text: String,
+    ) -> Result<String, String> {
+        let session_ref = session_ref.trim().to_owned();
+        let text = text.trim().to_owned();
+        if session_ref.is_empty() {
+            return Err("session_ref must not be empty.".to_owned());
+        }
+        if text.is_empty() {
+            return Err("text must not be empty.".to_owned());
+        }
+
+        let (host_id, session_id) = agent_control_service::agent_target(
+            &session_ref,
+            &reference_files::reference_host_id(),
+        )
+        .map_err(|err| err.message)?;
+
+        let op = AgentControlOp::Send {
+            session_id,
+            text,
+            request_id: Some(uuid::Uuid::new_v4().to_string()),
+            expected_conversation_id: None,
+        };
+
+        match host_id {
+            None => {
+                agent_control_service::handle_as(&self.state, op, &self.device_id, None)
+                    .await
+                    .map_err(|err| err.message)?;
+            }
+            Some(paired_host_id) => {
+                let hosts = self.state.paired_hosts().ok_or_else(|| {
+                    "Paired host service is not available on this daemon.".to_owned()
+                })?;
+                match agent_control_service::forward_daemon(
+                    &self.state,
+                    &hosts,
+                    paired_host_id,
+                    op,
+                    None,
+                )
+                .await
+                {
+                    crate::daemon::protocol::DaemonResponse::AgentControlOk { .. }
+                    | crate::daemon::protocol::DaemonResponse::SupervisorControlOk { .. } => {}
+                    crate::daemon::protocol::DaemonResponse::Error { message, .. } => {
+                        return Err(message);
+                    }
+                    _ => {
+                        return Err("Unexpected response from paired host.".to_owned());
+                    }
+                }
+            }
+        }
+
+        Ok(format!("Sent message to {session_ref}."))
+    }
 }
 
 /// `GET /api/v1/voice/live/capabilities`
@@ -618,8 +738,13 @@ pub(crate) async fn http_create_session(
         Vec::new()
     };
     let pending_decision_count = pending_decisions.len();
-    let instructions =
-        build_system_instructions(request.locale.as_deref(), &history, &pending_decisions);
+    let active_session = active_session_from_request(&request);
+    let instructions = build_system_instructions_with_context(
+        request.locale.as_deref(),
+        &history,
+        &pending_decisions,
+        active_session.as_ref(),
+    );
 
     let session_id = uuid::Uuid::new_v4().to_string();
 
@@ -1097,5 +1222,94 @@ mod tests {
             "@pro @air status?"
         );
         assert!(spoken_request_id().starts_with("voice:"));
+    }
+
+    #[test]
+    fn extract_session_summaries_maps_panel_sessions_and_handles_blank_fields() {
+        let panel: PanelSnapshot = serde_json::from_value(json!({
+            "decisions": [],
+            "handling": [],
+            "sessions": [
+                {
+                    "sessionRef": "local:pane-1",
+                    "hostId": "local",
+                    "hostLabel": "MacBook Pro",
+                    "title": "  backend api  ",
+                    "cwd": "/repo",
+                    "agent": "codex",
+                    "state": "idle",
+                    "stateSource": "hook",
+                    "stateSinceMs": null,
+                    "screenChangedAtMs": null,
+                    "pendingPrompt": null,
+                    "lastAssistantLine": null,
+                    "updatedAtMs": 1000,
+                    "stale": false
+                },
+                {
+                    "sessionRef": "remote-1:pane-2",
+                    "hostId": "remote-1",
+                    "hostLabel": "   ",
+                    "title": "",
+                    "cwd": "/srv",
+                    "agent": "",
+                    "state": "working",
+                    "stateSource": "screen",
+                    "stateSinceMs": null,
+                    "screenChangedAtMs": null,
+                    "pendingPrompt": null,
+                    "lastAssistantLine": null,
+                    "updatedAtMs": 2000,
+                    "stale": false
+                }
+            ],
+            "log": [],
+            "rules": [],
+            "paused": false,
+            "setupRequired": false
+        }))
+        .expect("panel fixture deserializes");
+
+        let summaries = extract_session_summaries(&panel);
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(
+            summaries[0],
+            LiveVoiceSessionSummary {
+                session_ref: "local:pane-1".to_owned(),
+                title: "backend api".to_owned(),
+                state: "idle".to_owned(),
+                host_label: Some("MacBook Pro".to_owned()),
+                agent: Some("codex".to_owned()),
+            }
+        );
+        assert_eq!(
+            summaries[1],
+            LiveVoiceSessionSummary {
+                session_ref: "remote-1:pane-2".to_owned(),
+                title: "remote-1:pane-2".to_owned(),
+                state: "working".to_owned(),
+                host_label: None,
+                agent: None,
+            }
+        );
+    }
+
+    #[test]
+    fn active_session_from_request_trims_and_ignores_blank_refs() {
+        let empty = LiveVoiceSessionStartRequest::default();
+        assert_eq!(active_session_from_request(&empty), None);
+
+        let populated = LiveVoiceSessionStartRequest {
+            active_session_ref: Some("  local:pane-7  ".to_owned()),
+            active_session_title: Some("  Voice Fix  ".to_owned()),
+            ..Default::default()
+        };
+        assert_eq!(
+            active_session_from_request(&populated),
+            Some(LiveVoiceActiveSessionContext {
+                session_ref: "local:pane-7".to_owned(),
+                title: Some("Voice Fix".to_owned()),
+            })
+        );
     }
 }

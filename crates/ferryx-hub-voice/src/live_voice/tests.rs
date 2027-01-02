@@ -6,15 +6,16 @@ use serde_json::json;
 
 use super::session::{execute_tool_call, LiveVoiceDecisionAnswerResult, LiveVoiceToolExecutor};
 use super::tools::{
-    build_system_instructions, gemini_tool_declarations, openai_tool_declarations, parse_tool_call,
-    sort_pending_decisions, LiveVoiceToolCall, TOOL_ANSWER_DECISION, TOOL_ASK_SUPERVISOR,
-    TOOL_END_CALL, TOOL_LIST_PENDING_DECISIONS,
+    build_system_instructions, build_system_instructions_with_context, gemini_tool_declarations,
+    openai_tool_declarations, parse_tool_call, sort_pending_decisions, tool_status_summary,
+    LiveVoiceToolCall, TOOL_ANSWER_DECISION, TOOL_ASK_SUPERVISOR, TOOL_END_CALL,
+    TOOL_LIST_PENDING_DECISIONS, TOOL_LIST_SESSIONS, TOOL_SEND_MESSAGE_TO_SESSION,
 };
 use super::types::{
-    LiveVoiceCaptionRole, LiveVoiceHistoryItem, LiveVoiceKeySource, LiveVoicePendingDecision,
-    LiveVoiceProvider, LiveVoiceProviderPreference, LiveVoiceServerEvent,
-    LiveVoiceSessionStartRequest, LiveVoiceTransport, DEFAULT_CODEX_LIVE_MODEL,
-    DEFAULT_GEMINI_LIVE_MODEL, DEFAULT_OPENAI_LIVE_MODEL,
+    LiveVoiceActiveSessionContext, LiveVoiceCaptionRole, LiveVoiceHistoryItem, LiveVoiceKeySource,
+    LiveVoicePendingDecision, LiveVoiceProvider, LiveVoiceProviderPreference, LiveVoiceServerEvent,
+    LiveVoiceSessionStartRequest, LiveVoiceSessionSummary, LiveVoiceTransport,
+    DEFAULT_CODEX_LIVE_MODEL, DEFAULT_GEMINI_LIVE_MODEL, DEFAULT_OPENAI_LIVE_MODEL,
 };
 use super::{
     resample_pcm16_16k_to_24k, resolve_capabilities_from, resolve_session_from,
@@ -59,6 +60,8 @@ struct MockExecutor {
     supervisor_calls: Mutex<Vec<(String, Vec<String>)>>,
     answered_calls: Mutex<Vec<(String, String, usize)>>,
     decisions: Mutex<Vec<LiveVoicePendingDecision>>,
+    sessions: Mutex<Vec<LiveVoiceSessionSummary>>,
+    sent_messages: Mutex<Vec<(String, String)>>,
 }
 
 #[async_trait]
@@ -91,6 +94,53 @@ impl LiveVoiceToolExecutor for MockExecutor {
             prompt_id,
             option_index,
             summary: format!("Selected option #{option_index}"),
+        })
+    }
+
+    async fn list_sessions(&self) -> Result<Vec<LiveVoiceSessionSummary>, String> {
+        Ok(self.sessions.lock().unwrap().clone())
+    }
+
+    async fn send_message_to_session(
+        &self,
+        session_ref: String,
+        text: String,
+    ) -> Result<String, String> {
+        self.sent_messages
+            .lock()
+            .unwrap()
+            .push((session_ref.clone(), text.clone()));
+        Ok(format!("Delivered to {session_ref}: {text}"))
+    }
+}
+
+struct DefaultSessionToolsExecutor;
+
+#[async_trait]
+impl LiveVoiceToolExecutor for DefaultSessionToolsExecutor {
+    async fn ask_supervisor(
+        &self,
+        _text: String,
+        _mentions: Vec<String>,
+    ) -> Result<String, String> {
+        Ok(String::new())
+    }
+
+    async fn list_pending_decisions(&self) -> Result<Vec<LiveVoicePendingDecision>, String> {
+        Ok(Vec::new())
+    }
+
+    async fn answer_decision(
+        &self,
+        session_ref: String,
+        prompt_id: String,
+        option_index: usize,
+    ) -> Result<LiveVoiceDecisionAnswerResult, String> {
+        Ok(LiveVoiceDecisionAnswerResult {
+            session_ref,
+            prompt_id,
+            option_index,
+            summary: String::new(),
         })
     }
 }
@@ -239,9 +289,9 @@ fn settings_and_transport_validation_behave_deterministically() {
 }
 
 #[test]
-fn tool_schemas_and_parser_cover_all_four_tools() {
+fn tool_schemas_and_parser_cover_all_six_tools() {
     let openai_tools = openai_tool_declarations();
-    assert_eq!(openai_tools.len(), 4);
+    assert_eq!(openai_tools.len(), 6);
     let openai_names: Vec<&str> = openai_tools
         .iter()
         .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
@@ -252,6 +302,8 @@ fn tool_schemas_and_parser_cover_all_four_tools() {
             TOOL_ASK_SUPERVISOR,
             TOOL_LIST_PENDING_DECISIONS,
             TOOL_ANSWER_DECISION,
+            TOOL_LIST_SESSIONS,
+            TOOL_SEND_MESSAGE_TO_SESSION,
             TOOL_END_CALL
         ]
     );
@@ -260,7 +312,12 @@ fn tool_schemas_and_parser_cover_all_four_tools() {
     let decls = gemini_tools[0]["functionDeclarations"]
         .as_array()
         .expect("gemini functionDeclarations");
-    assert_eq!(decls.len(), 4);
+    assert_eq!(decls.len(), 6);
+    let gemini_names: Vec<&str> = decls
+        .iter()
+        .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
+        .collect();
+    assert_eq!(gemini_names, openai_names);
 
     assert_eq!(
         parse_tool_call(
@@ -294,6 +351,49 @@ fn tool_schemas_and_parser_cover_all_four_tools() {
         &json!({"session_ref":"local:pane-1","prompt_id":"p-9","option_index":-1})
     )
     .is_err());
+    assert_eq!(
+        parse_tool_call(TOOL_LIST_SESSIONS, &json!({})).unwrap(),
+        LiveVoiceToolCall::ListSessions
+    );
+    assert_eq!(
+        parse_tool_call(
+            TOOL_SEND_MESSAGE_TO_SESSION,
+            &json!({"session_ref":"local:pane-2","text":"run tests"})
+        )
+        .unwrap(),
+        LiveVoiceToolCall::SendMessageToSession {
+            session_ref: "local:pane-2".into(),
+            text: "run tests".into()
+        }
+    );
+    assert_eq!(
+        parse_tool_call(
+            TOOL_SEND_MESSAGE_TO_SESSION,
+            &json!({"sessionRef":"local:pane-3","message":"git status"})
+        )
+        .unwrap(),
+        LiveVoiceToolCall::SendMessageToSession {
+            session_ref: "local:pane-3".into(),
+            text: "git status".into()
+        }
+    );
+    assert!(parse_tool_call(
+        TOOL_SEND_MESSAGE_TO_SESSION,
+        &json!({"session_ref":"local:pane-2","text":"   "})
+    )
+    .is_err());
+    assert_eq!(
+        tool_status_summary(&LiveVoiceToolCall::ListSessions).0,
+        TOOL_LIST_SESSIONS
+    );
+    assert_eq!(
+        tool_status_summary(&LiveVoiceToolCall::SendMessageToSession {
+            session_ref: "local:pane-2".into(),
+            text: "run tests".into()
+        })
+        .0,
+        TOOL_SEND_MESSAGE_TO_SESSION
+    );
     assert_eq!(
         parse_tool_call(TOOL_END_CALL, &json!({"reason":"arrived"})).unwrap(),
         LiveVoiceToolCall::EndCall {
@@ -343,6 +443,29 @@ fn system_prompt_injects_sorted_decisions_full_commands_safety_rules_and_history
     let approval_pos = prompt.find("prompt_id=a1").unwrap();
     let question_pos = prompt.find("prompt_id=q1").unwrap();
     assert!(approval_pos < question_pos);
+    assert!(prompt.contains("list_sessions"));
+    assert!(prompt.contains("send_message_to_session"));
+    assert!(!prompt.contains("Currently Focused Terminal/Chat Tab:"));
+
+    let active = LiveVoiceActiveSessionContext {
+        session_ref: "local:pane-7".into(),
+        title: Some("Claude Code · ferryx".into()),
+    };
+    let with_active =
+        build_system_instructions_with_context(Some("ko-KR"), &history, &decisions, Some(&active));
+    assert!(with_active.contains("Currently Focused Terminal/Chat Tab:"));
+    assert!(with_active.contains("session_ref=local:pane-7 | title=Claude Code · ferryx"));
+
+    let req: LiveVoiceSessionStartRequest = serde_json::from_value(json!({
+        "activeSessionRef": "local:pane-7",
+        "activeSessionTitle": "Claude Code · ferryx"
+    }))
+    .unwrap();
+    assert_eq!(req.active_session_ref.as_deref(), Some("local:pane-7"));
+    assert_eq!(
+        req.active_session_title.as_deref(),
+        Some("Claude Code · ferryx")
+    );
 }
 
 #[test]
@@ -424,6 +547,75 @@ async fn execute_tool_call_emits_status_and_decision_resolved_events() {
     .await;
     assert_eq!(end_res["ending"], json!(true));
     assert_eq!(reason.as_deref(), Some("done_driving"));
+}
+
+#[tokio::test]
+async fn execute_tool_call_dispatches_list_sessions_and_send_message_to_session() {
+    let executor = Arc::new(MockExecutor::default());
+    executor
+        .sessions
+        .lock()
+        .unwrap()
+        .push(LiveVoiceSessionSummary {
+            session_ref: "local:pane-4".into(),
+            title: "Rust build".into(),
+            state: "running".into(),
+            host_label: Some("Mac Studio".into()),
+            agent: Some("claude".into()),
+        });
+    let exec_trait: Arc<dyn LiveVoiceToolExecutor> = executor.clone();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+
+    let (list_res, end_reason) =
+        execute_tool_call(TOOL_LIST_SESSIONS, &json!({}), &exec_trait, &tx).await;
+    assert!(end_reason.is_none());
+    assert_eq!(list_res["ok"], json!(true));
+    assert_eq!(list_res["count"], json!(1));
+    assert_eq!(list_res["sessions"][0]["sessionRef"], json!("local:pane-4"));
+    assert_eq!(list_res["sessions"][0]["hostLabel"], json!("Mac Studio"));
+    let ev = rx.recv().await.unwrap();
+    assert!(
+        matches!(ev, LiveVoiceServerEvent::ToolStatus { name, .. } if name == TOOL_LIST_SESSIONS)
+    );
+
+    let (send_res, send_end) = execute_tool_call(
+        TOOL_SEND_MESSAGE_TO_SESSION,
+        &json!({ "session_ref": "local:pane-4", "text": "check clippy" }),
+        &exec_trait,
+        &tx,
+    )
+    .await;
+    assert!(send_end.is_none());
+    assert_eq!(send_res["ok"], json!(true));
+    assert_eq!(send_res["session_ref"], json!("local:pane-4"));
+    assert_eq!(
+        send_res["summary"],
+        json!("Delivered to local:pane-4: check clippy")
+    );
+    assert_eq!(
+        *executor.sent_messages.lock().unwrap(),
+        vec![("local:pane-4".to_owned(), "check clippy".to_owned())]
+    );
+
+    // Default trait implementations return empty sessions and unavailable error.
+    let default_exec: Arc<dyn LiveVoiceToolExecutor> = Arc::new(DefaultSessionToolsExecutor);
+    let (default_list, _) =
+        execute_tool_call(TOOL_LIST_SESSIONS, &json!({}), &default_exec, &tx).await;
+    assert_eq!(default_list["ok"], json!(true));
+    assert_eq!(default_list["count"], json!(0));
+
+    let (default_send, _) = execute_tool_call(
+        TOOL_SEND_MESSAGE_TO_SESSION,
+        &json!({ "session_ref": "local:pane-4", "text": "hi" }),
+        &default_exec,
+        &tx,
+    )
+    .await;
+    assert_eq!(default_send["ok"], json!(false));
+    assert!(default_send["error"]
+        .as_str()
+        .unwrap()
+        .contains("unavailable"));
 }
 
 #[cfg(feature = "hub-voice")]

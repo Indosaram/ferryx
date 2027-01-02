@@ -276,9 +276,18 @@ describe("desktopLiveVoicePort", () => {
     });
 
     await expect(port.capabilities()).resolves.toEqual(sampleCaps);
-    const session = await port.startSession({ threadId: "thread-1" });
+    const session = await port.startSession({
+      threadId: "thread-1",
+      activeSessionRef: "local:sess-9",
+      activeSessionTitle: "Auth refactor",
+    });
     expect(tauriCore.invoke).toHaveBeenCalledWith("cmd_voice_live_start", {
-      request: { includePendingDecisions: true, threadId: "thread-1" },
+      request: {
+        includePendingDecisions: true,
+        threadId: "thread-1",
+        activeSessionRef: "local:sess-9",
+        activeSessionTitle: "Auth refactor",
+      },
     });
 
     const events: LiveVoiceServerEvent[] = [];

@@ -1,7 +1,6 @@
-//! Speech in and out for the Supervisor voice call: the microphone recording becomes text, and
-//! the supervisor's own receipt becomes audio. Spoken replies always go through the OpenAI
-//! Realtime voice on the machine's Codex sign-in (`ferryx_hub::realtime_speech`); no speech key
-//! is used for them.
+//! Speech in and out for the Supervisor voice call: the microphone recording becomes text
+//! (via on-device Apple Speech, local whisper.cpp CLI, a loopback/custom STT server, OpenAI, or
+//! Codex), and the supervisor's own receipt becomes audio (via Codex Realtime or OpenAI TTS).
 //!
 //! Nothing here touches the daemon or Tauri. A transcript goes back to the UI, which sends it
 //! through `cmd_supervisor_request` exactly like a typed message, and the spoken reply is the
@@ -11,6 +10,53 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use ferryx_foundation::blocking::run_blocking;
 use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use serde::Serialize;
+
+/// Platform-native speech recognition hook registered by the desktop shell (for example, macOS
+/// `SFSpeechRecognizer`) so `ferryx-hub-runtime` stays cross-platform and framework-free.
+pub trait PlatformSpeechBackend: Send + Sync {
+    fn supported(&self) -> bool;
+    fn auth_status(&self) -> String;
+    fn request_authorization(&self) -> Result<String, String>;
+    fn transcribe_wav(
+        &self,
+        wav: &[u8],
+        locale: Option<&str>,
+        vocabulary: &[String],
+    ) -> Result<String, String>;
+}
+
+static PLATFORM_SPEECH: std::sync::OnceLock<std::sync::Arc<dyn PlatformSpeechBackend>> =
+    std::sync::OnceLock::new();
+
+/// Registers the host's platform speech recognition backend once at process startup.
+pub fn register_platform_speech_backend(backend: std::sync::Arc<dyn PlatformSpeechBackend>) {
+    let _ = PLATFORM_SPEECH.set(backend);
+}
+
+fn platform_speech_backend() -> Option<std::sync::Arc<dyn PlatformSpeechBackend>> {
+    PLATFORM_SPEECH.get().cloned()
+}
+
+fn platform_speech_info() -> (bool, String) {
+    match PLATFORM_SPEECH.get() {
+        Some(backend) if backend.supported() => (true, backend.auth_status()),
+        _ => (false, "unsupported".to_owned()),
+    }
+}
+
+fn apple_speech_usable(supported: bool, auth_status: &str) -> bool {
+    supported
+        && !auth_status.eq_ignore_ascii_case("denied")
+        && !auth_status.eq_ignore_ascii_case("restricted")
+        && !auth_status.eq_ignore_ascii_case("unsupported")
+}
+
+fn has_usable_tts(settings: &ferryx_hub::voice::VoiceSettings) -> bool {
+    settings.tts().is_some_and(|endpoint| {
+        !endpoint.api_key.trim().is_empty()
+            || ferryx_hub::voice::is_loopback_base_url(&endpoint.base_url)
+    })
+}
 
 /// A recording larger than this is refused before it is decoded.
 const MAX_WAV_BYTES: usize = 8 * 1024 * 1024;
@@ -29,40 +75,45 @@ fn refusal(code: &str, message: impl Into<String>) -> IpcError {
 
 /// Why the call cannot start, in this surface's words. `None` only when speech works.
 ///
-/// Kept as a pure function of the settings' flags so the three reasons are testable without a
+/// Kept as a pure function of the settings' flags so every refusal reason is testable without a
 /// provider, and so the Discord wording in `VoiceSettings::unavailable_reason` is never shown here.
 fn unavailability(
     built: bool,
     enabled: bool,
+    has_local_stt: bool,
+    has_offline_local_stt: bool,
     has_stt: bool,
     has_codex: bool,
 ) -> Option<&'static str> {
-    if !built {
+    if !built && !has_offline_local_stt {
         return Some("This build has no speech support. Type the request instead.");
     }
     if !enabled {
         return Some("Voice is switched off. Set OMON_VOICE_ENABLED=1 to talk to the supervisor.");
     }
-    if !has_stt && !has_codex {
+    if !has_local_stt && !has_stt && !has_codex {
         return Some(
-            "Voice needs a speech key or a Codex sign-in. Set OPENAI_API_KEY, or run `codex login` to dictate free.",
+            "Voice needs local STT, a speech key, or a Codex sign-in. Enable Apple Speech or Whisper, set OPENAI_API_KEY, or run `codex login` to dictate free.",
         );
     }
     None
 }
 
-/// Spoken replies run only on the Realtime voice, which the Codex sign-in pays for.
-fn speak_unavailability(built: bool, enabled: bool, has_codex: bool) -> Option<&'static str> {
+/// Spoken replies run on Codex Realtime or an OpenAI-compatible TTS endpoint (`OPENAI_API_KEY`).
+fn speak_unavailability(
+    built: bool,
+    enabled: bool,
+    has_tts: bool,
+    has_codex: bool,
+) -> Option<&'static str> {
     if !built {
         return Some("This build has no speech support.");
     }
     if !enabled {
         return Some("Voice is switched off. Set OMON_VOICE_ENABLED=1 to talk to the supervisor.");
     }
-    if !has_codex {
-        return Some(
-            "Spoken replies use the realtime voice on your Codex sign-in. Run `codex login`.",
-        );
+    if !has_codex && !has_tts {
+        return Some("Spoken replies need OPENAI_API_KEY or a Codex sign-in (`codex login`).");
     }
     None
 }
@@ -115,13 +166,17 @@ fn decode_wav(wav_base64: &str) -> Result<Vec<u8>, IpcError> {
 pub struct VoiceCallStatus {
     pub available: bool,
     pub reason: Option<&'static str>,
-    /// Which credential pays for dictation, so the surface can say "free" without guessing.
+    /// Which backend or credential handles dictation, so the surface can say "local"/"free".
     pub stt_source: Option<&'static str>,
-    /// Spoken replies need the Codex sign-in for the realtime voice.
+    /// Effective preferred/selected STT engine name.
+    pub stt_engine: String,
+    /// Whether any local STT backend (Apple Speech, Whisper CLI, or loopback server) is ready.
+    pub local_stt_available: bool,
+    /// Spoken replies run on Codex Realtime or OpenAI TTS (`OPENAI_API_KEY`).
     pub speak_available: bool,
     pub speak_reason: Option<&'static str>,
     pub stt_model: Option<String>,
-    /// The realtime model that speaks replies.
+    /// The model that speaks replies (`gpt-realtime-*` for Codex or `tts-1` for OpenAI).
     pub tts_model: Option<String>,
     pub tts_voice: String,
     /// The rate and channel count the surface records and the provider returns.
@@ -189,31 +244,97 @@ mod live {
     }
 }
 
+fn auto_stt_source(
+    apple_ready: bool,
+    whisper_ready: bool,
+    loopback_stt: bool,
+    cloud_stt: bool,
+    codex: bool,
+) -> Option<&'static str> {
+    if apple_ready {
+        Some("apple_speech")
+    } else if whisper_ready {
+        Some("whisper_cli")
+    } else if loopback_stt {
+        Some("local_server")
+    } else if cloud_stt {
+        Some("key")
+    } else if codex {
+        Some("codex")
+    } else {
+        None
+    }
+}
+
 pub fn voice_call_status() -> VoiceCallStatus {
     let settings = settings();
+    let local_settings = ferryx_hub::local_stt::settings_snapshot();
+    let (apple_supported, apple_auth) = platform_speech_info();
+    let apple_ready = apple_speech_usable(apple_supported, &apple_auth);
+    let whisper_ready = ferryx_hub::local_stt::is_whisper_cli_ready(&local_settings);
+    let loopback_stt = cfg!(feature = "hub-voice")
+        && settings
+            .stt()
+            .is_some_and(|endpoint| ferryx_hub::voice::is_loopback_base_url(&endpoint.base_url));
+    let cloud_stt = cfg!(feature = "hub-voice")
+        && settings
+            .stt()
+            .is_some_and(|endpoint| !ferryx_hub::voice::is_loopback_base_url(&endpoint.base_url));
     let codex = codex_dictation_available();
-    let speak_reason =
-        speak_unavailability(cfg!(feature = "hub-voice"), voice_enabled(&settings), codex);
+    let has_tts = has_usable_tts(&settings);
+    let has_offline_local = apple_ready || whisper_ready;
+    let local_stt_available = has_offline_local || loopback_stt;
+    let enabled = voice_enabled(&settings);
+
+    let speak_reason = speak_unavailability(cfg!(feature = "hub-voice"), enabled, has_tts, codex);
     let reason = unavailability(
         cfg!(feature = "hub-voice"),
-        voice_enabled(&settings),
-        settings.stt().is_some(),
+        enabled,
+        local_stt_available,
+        has_offline_local,
+        cloud_stt,
         codex,
     );
+
+    let stt_source = match local_settings.engine {
+        ferryx_hub::local_stt::SttEnginePreference::AppleSpeech if apple_ready => {
+            Some("apple_speech")
+        }
+        ferryx_hub::local_stt::SttEnginePreference::WhisperCli if whisper_ready => {
+            Some("whisper_cli")
+        }
+        ferryx_hub::local_stt::SttEnginePreference::Openai if loopback_stt => Some("local_server"),
+        ferryx_hub::local_stt::SttEnginePreference::Openai if cloud_stt => Some("key"),
+        ferryx_hub::local_stt::SttEnginePreference::Codex if codex => Some("codex"),
+        _ => auto_stt_source(apple_ready, whisper_ready, loopback_stt, cloud_stt, codex),
+    };
+    let stt_engine = match local_settings.engine {
+        ferryx_hub::local_stt::SttEnginePreference::Auto => stt_source.unwrap_or("auto").to_owned(),
+        preferred => preferred.as_str().to_owned(),
+    };
+    let stt_model = match stt_source {
+        Some("whisper_cli") => Some(local_settings.whisper_model.clone()),
+        Some("apple_speech") => Some("apple-speech".to_owned()),
+        _ => settings.stt().map(|endpoint| endpoint.model.clone()),
+    };
+    let tts_model = if codex {
+        Some(realtime_model())
+    } else if let Some(endpoint) = settings.tts() {
+        Some(endpoint.model.clone())
+    } else {
+        Some(realtime_model())
+    };
+
     VoiceCallStatus {
         available: reason.is_none(),
         reason,
-        stt_source: if settings.stt().is_some() {
-            Some("key")
-        } else if codex {
-            Some("codex")
-        } else {
-            None
-        },
+        stt_source,
+        stt_engine,
+        local_stt_available,
         speak_available: speak_reason.is_none(),
         speak_reason,
-        stt_model: settings.stt().map(|endpoint| endpoint.model.clone()),
-        tts_model: Some(realtime_model()),
+        stt_model,
+        tts_model,
         tts_voice: settings.tts_voice().to_owned(),
         sample_rate: ferryx_hub::voice::OPENAI_PCM_RATE,
         channels: ferryx_hub::voice::OPENAI_PCM_CHANNELS,
@@ -290,26 +411,327 @@ pub async fn voice_call_set_key(api_key: String) -> Result<SpeechKeyState, IpcEr
     .await
 }
 
-/// One utterance as text. The caller records at `VoiceCallStatus::sample_rate`.
-pub async fn voice_call_transcribe(wav_base64: String) -> Result<serde_json::Value, IpcError> {
+/// One utterance as text with optional vocabulary hints and locale override.
+pub async fn voice_call_transcribe_with_options(
+    wav_base64: String,
+    vocabulary: Vec<String>,
+    locale: Option<String>,
+) -> Result<serde_json::Value, IpcError> {
     let settings = settings();
+    let local_settings = ferryx_hub::local_stt::settings_snapshot();
+    let (apple_supported, apple_auth) = platform_speech_info();
+    let apple_ready = apple_speech_usable(apple_supported, &apple_auth);
+    let whisper_ready = ferryx_hub::local_stt::is_whisper_cli_ready(&local_settings);
+    let loopback_stt = cfg!(feature = "hub-voice")
+        && settings
+            .stt()
+            .is_some_and(|endpoint| ferryx_hub::voice::is_loopback_base_url(&endpoint.base_url));
+    let cloud_stt = cfg!(feature = "hub-voice")
+        && settings
+            .stt()
+            .is_some_and(|endpoint| !ferryx_hub::voice::is_loopback_base_url(&endpoint.base_url));
+    let codex = codex_dictation_available();
+    let has_offline_local = apple_ready || whisper_ready;
+    let local_stt_available = has_offline_local || loopback_stt;
+
     if let Some(reason) = unavailability(
         cfg!(feature = "hub-voice"),
         voice_enabled(&settings),
-        settings.stt().is_some(),
-        codex_dictation_available(),
+        local_stt_available,
+        has_offline_local,
+        cloud_stt,
+        codex,
     ) {
         return Err(refusal(UNAVAILABLE, reason));
     }
+
     let wav = decode_wav(&wav_base64)?;
-    // A saved key wins: the owner paid for it and expects its model. The Codex sign-in is the
-    // fallback that makes dictation work on a machine with no key at all.
-    let (text, source) = if settings.stt().is_some() {
-        (transcribe_wav(&settings, &wav).await?, "key")
-    } else {
-        (transcribe_with_codex(&wav).await?, "codex")
+    let effective_locale = locale
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| local_settings.locale.clone());
+
+    let (text, source) = match local_settings.engine {
+        ferryx_hub::local_stt::SttEnginePreference::AppleSpeech => (
+            transcribe_with_apple_speech(wav, effective_locale, vocabulary).await?,
+            "apple_speech",
+        ),
+        ferryx_hub::local_stt::SttEnginePreference::WhisperCli => {
+            let text = ferryx_hub::local_stt::transcribe_with_whisper_cli(
+                &wav,
+                &local_settings,
+                &vocabulary,
+                effective_locale.as_deref(),
+            )
+            .await
+            .map_err(|error| {
+                let code = if whisper_ready {
+                    PROVIDER_FAILED
+                } else {
+                    UNAVAILABLE
+                };
+                refusal(code, format!("Whisper CLI failed: {error}"))
+            })?;
+            (text, "whisper_cli")
+        }
+        ferryx_hub::local_stt::SttEnginePreference::Openai => {
+            let endpoint = settings.stt().ok_or_else(|| {
+                refusal(
+                    UNAVAILABLE,
+                    "No OpenAI or custom speech-to-text endpoint is configured.",
+                )
+            })?;
+            let prompt = ferryx_hub::local_stt::format_vocabulary_prompt(&vocabulary);
+            let source = if ferryx_hub::voice::is_loopback_base_url(&endpoint.base_url) {
+                "local_server"
+            } else {
+                "key"
+            };
+            let text = transcribe_wav_with_options(
+                &settings,
+                &wav,
+                prompt.as_deref(),
+                effective_locale.as_deref(),
+            )
+            .await?;
+            (text, source)
+        }
+        ferryx_hub::local_stt::SttEnginePreference::Codex => {
+            if !codex {
+                return Err(refusal(
+                    UNAVAILABLE,
+                    "Codex dictation requires a Codex sign-in (`codex login`).",
+                ));
+            }
+            (transcribe_with_codex(&wav).await?, "codex")
+        }
+        ferryx_hub::local_stt::SttEnginePreference::Auto => {
+            let apple_authorized = if apple_supported {
+                if apple_auth.eq_ignore_ascii_case("authorized") {
+                    true
+                } else if apple_auth.eq_ignore_ascii_case("not_determined") {
+                    if let Some(backend) = platform_speech_backend() {
+                        run_blocking(move || Ok(backend.request_authorization()))
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .is_some_and(|status| status.eq_ignore_ascii_case("authorized"))
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if apple_authorized {
+                (
+                    transcribe_with_apple_speech(wav, effective_locale, vocabulary).await?,
+                    "apple_speech",
+                )
+            } else if whisper_ready {
+                let text = ferryx_hub::local_stt::transcribe_with_whisper_cli(
+                    &wav,
+                    &local_settings,
+                    &vocabulary,
+                    effective_locale.as_deref(),
+                )
+                .await
+                .map_err(|error| {
+                    refusal(PROVIDER_FAILED, format!("Whisper CLI failed: {error}"))
+                })?;
+                (text, "whisper_cli")
+            } else if let Some(endpoint) = settings.stt() {
+                let prompt = ferryx_hub::local_stt::format_vocabulary_prompt(&vocabulary);
+                let source = if ferryx_hub::voice::is_loopback_base_url(&endpoint.base_url) {
+                    "local_server"
+                } else {
+                    "key"
+                };
+                let text = transcribe_wav_with_options(
+                    &settings,
+                    &wav,
+                    prompt.as_deref(),
+                    effective_locale.as_deref(),
+                )
+                .await?;
+                (text, source)
+            } else if codex {
+                (transcribe_with_codex(&wav).await?, "codex")
+            } else {
+                return Err(refusal(
+                    UNAVAILABLE,
+                    "No speech-to-text engine is available. Authorize Apple Speech, install Whisper CLI + a model, set OPENAI_API_KEY, or run `codex login`.",
+                ));
+            }
+        }
     };
+
     Ok(serde_json::json!({ "text": text.trim(), "source": source }))
+}
+
+/// One utterance as text. The caller records at `VoiceCallStatus::sample_rate`.
+pub async fn voice_call_transcribe(wav_base64: String) -> Result<serde_json::Value, IpcError> {
+    voice_call_transcribe_with_options(wav_base64, Vec::new(), None).await
+}
+
+async fn transcribe_with_apple_speech(
+    wav: Vec<u8>,
+    locale: Option<String>,
+    vocabulary: Vec<String>,
+) -> Result<String, IpcError> {
+    let Some(backend) = platform_speech_backend().filter(|backend| backend.supported()) else {
+        return Err(refusal(
+            UNAVAILABLE,
+            "Apple Speech recognition is not available on this platform or app bundle.",
+        ));
+    };
+    run_blocking(move || {
+        backend
+            .transcribe_wav(&wav, locale.as_deref(), &vocabulary)
+            .map_err(|error| refusal(PROVIDER_FAILED, error))
+    })
+    .await
+}
+
+/// Local STT availability, installed whisper.cpp models, and saved preferences.
+pub fn voice_stt_local_status() -> ferryx_hub::local_stt::LocalSttStatus {
+    let (apple_supported, apple_auth) = platform_speech_info();
+    ferryx_hub::local_stt::local_stt_status(apple_supported, &apple_auth)
+}
+
+/// Validates and persists local STT settings in `hub_env`.
+pub async fn voice_stt_set_settings(
+    engine: String,
+    locale: Option<String>,
+    whisper_cli_path: Option<String>,
+    whisper_model: Option<String>,
+    custom_stt_base_url: Option<String>,
+) -> Result<ferryx_hub::local_stt::LocalSttStatus, IpcError> {
+    run_blocking(move || {
+        let parsed_engine =
+            ferryx_hub::local_stt::SttEnginePreference::parse(&engine).ok_or_else(|| {
+                IpcError::new(
+                    IpcErrorCode::InvalidArgument,
+                    format!(
+                        "Invalid STT engine `{engine}`; expected auto, apple_speech, whisper_cli, openai, or codex."
+                    ),
+                )
+            })?;
+
+        let trimmed_url = custom_stt_base_url.unwrap_or_default().trim().to_owned();
+        if !trimmed_url.is_empty() {
+            let parsed = url::Url::parse(&trimmed_url).map_err(|error| {
+                IpcError::new(
+                    IpcErrorCode::InvalidArgument,
+                    format!("Invalid custom STT base URL `{trimmed_url}`: {error}"),
+                )
+            })?;
+            if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
+                return Err(IpcError::new(
+                    IpcErrorCode::InvalidArgument,
+                    format!(
+                        "Invalid custom STT base URL `{trimmed_url}`; expected an http:// or https:// URL with a host."
+                    ),
+                ));
+            }
+        }
+
+        let mut entries = std::collections::BTreeMap::new();
+        entries.insert(
+            ferryx_hub::local_stt::ENV_STT_ENGINE.to_owned(),
+            parsed_engine.as_str().to_owned(),
+        );
+        entries.insert(
+            ferryx_hub::local_stt::ENV_STT_LOCALE.to_owned(),
+            locale.unwrap_or_default().trim().to_owned(),
+        );
+        entries.insert(
+            ferryx_hub::local_stt::ENV_WHISPER_CLI_PATH.to_owned(),
+            whisper_cli_path.unwrap_or_default().trim().to_owned(),
+        );
+        entries.insert(
+            ferryx_hub::local_stt::ENV_WHISPER_MODEL.to_owned(),
+            whisper_model.unwrap_or_default().trim().to_owned(),
+        );
+        entries.insert(
+            ferryx_hub::local_stt::ENV_STT_BASE_URL.to_owned(),
+            trimmed_url,
+        );
+
+        ferryx_hub::hub_env::set_file_entries(&entries)
+            .map_err(|error| IpcError::internal(error.to_string()))?;
+        Ok(voice_stt_local_status())
+    })
+    .await
+}
+
+/// Triggers the OS Apple Speech recognition permission prompt and returns refreshed local status.
+pub async fn voice_stt_request_apple_permission(
+) -> Result<ferryx_hub::local_stt::LocalSttStatus, IpcError> {
+    run_blocking(|| {
+        let Some(backend) = platform_speech_backend().filter(|backend| backend.supported()) else {
+            return Err(refusal(
+                UNAVAILABLE,
+                "Apple Speech recognition is not available on this platform or app bundle.",
+            ));
+        };
+        let status = backend
+            .request_authorization()
+            .map_err(|error| refusal(PROVIDER_FAILED, error))?;
+        Ok(ferryx_hub::local_stt::local_stt_status(true, &status))
+    })
+    .await
+}
+
+/// Downloads a catalog whisper.cpp GGML model into the Ferryx voice models directory.
+pub async fn voice_stt_download_whisper_model(
+    model_id: String,
+) -> Result<ferryx_hub::local_stt::LocalWhisperModelInfo, IpcError> {
+    let trimmed = model_id.trim();
+    if trimmed.is_empty() {
+        return Err(IpcError::new(
+            IpcErrorCode::InvalidArgument,
+            "model_id must not be empty.",
+        ));
+    }
+    ferryx_hub::local_stt::download_whisper_model(trimmed)
+        .await
+        .map_err(|error| {
+            if error.starts_with("unknown whisper model") {
+                IpcError::new(IpcErrorCode::InvalidArgument, error)
+            } else {
+                refusal(PROVIDER_FAILED, error)
+            }
+        })
+}
+
+/// Removes an installed catalog whisper.cpp GGML model and returns refreshed local status.
+pub async fn voice_stt_remove_whisper_model(
+    model_id: String,
+) -> Result<ferryx_hub::local_stt::LocalSttStatus, IpcError> {
+    run_blocking(move || {
+        let trimmed = model_id.trim();
+        if trimmed.is_empty() {
+            return Err(IpcError::new(
+                IpcErrorCode::InvalidArgument,
+                "model_id must not be empty.",
+            ));
+        }
+        ferryx_hub::local_stt::remove_whisper_model(trimmed).map_err(|error| {
+            if error.starts_with("unknown whisper model") {
+                IpcError::new(IpcErrorCode::InvalidArgument, error)
+            } else {
+                IpcError::internal(error)
+            }
+        })?;
+        Ok(voice_stt_local_status())
+    })
+    .await
 }
 
 /// Whether this machine's Codex sign-in can dictate, without reading the token out.
@@ -323,22 +745,23 @@ fn codex_dictation_available() -> bool {
     false
 }
 
-/// Enabled when a key is configured, or when a Codex sign-in can dictate instead. The hub
-/// derives `enabled` from the presence of a key, so a keyless machine with a Codex login would
-/// otherwise be told voice is switched off; an explicit `OMON_VOICE_ENABLED=0` still wins.
+/// Enabled unless `OMON_VOICE_ENABLED` is explicitly switched off (`0`/`false`/`no`/`off`).
+/// Availability of local STT, API keys, or Codex login is checked separately so a keyless machine
+/// with local STT or a Codex login is never misreported as "switched off".
 fn voice_enabled(settings: &ferryx_hub::voice::VoiceSettings) -> bool {
     if settings.enabled() {
         return true;
-    }
-    if !codex_dictation_available() {
-        return false;
     }
     let file = ferryx_hub::hub_env::read_file_env();
     let explicit = std::env::var("OMON_VOICE_ENABLED")
         .ok()
         .or_else(|| file.get("OMON_VOICE_ENABLED").cloned());
     !matches!(
-        explicit.as_deref().map(str::to_ascii_lowercase).as_deref(),
+        explicit
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
         Some("0") | Some("false") | Some("no") | Some("off")
     )
 }
@@ -356,22 +779,26 @@ async fn transcribe_with_codex(_wav: &[u8]) -> Result<String, IpcError> {
 }
 
 #[cfg(feature = "hub-voice")]
-async fn transcribe_wav(
+async fn transcribe_wav_with_options(
     settings: &ferryx_hub::voice::VoiceSettings,
     wav: &[u8],
+    prompt: Option<&str>,
+    language: Option<&str>,
 ) -> Result<String, IpcError> {
     let endpoint = settings
         .stt()
         .ok_or_else(|| refusal(UNAVAILABLE, "No speech-to-text endpoint is configured."))?;
-    ferryx_hub::voice::transcribe(endpoint, wav)
+    ferryx_hub::voice::transcribe_with_options(endpoint, wav, prompt, language)
         .await
         .map_err(|error| refusal(PROVIDER_FAILED, format!("Speech to text failed: {error}")))
 }
 
 #[cfg(not(feature = "hub-voice"))]
-async fn transcribe_wav(
+async fn transcribe_wav_with_options(
     _settings: &ferryx_hub::voice::VoiceSettings,
     _wav: &[u8],
+    _prompt: Option<&str>,
+    _language: Option<&str>,
 ) -> Result<String, IpcError> {
     Err(refusal(UNAVAILABLE, "This build has no speech support."))
 }
@@ -379,10 +806,13 @@ async fn transcribe_wav(
 /// The reply to speak, as a WAV the surface plays from a blob URL.
 pub async fn voice_call_speak(text: String) -> Result<SpokenAudio, IpcError> {
     let settings = settings();
+    let codex = codex_dictation_available();
+    let has_tts = has_usable_tts(&settings);
     if let Some(reason) = speak_unavailability(
         cfg!(feature = "hub-voice"),
         voice_enabled(&settings),
-        codex_dictation_available(),
+        has_tts,
+        codex,
     ) {
         return Err(refusal(UNAVAILABLE, reason));
     }
@@ -419,9 +849,27 @@ async fn speak_pcm(
     settings: &ferryx_hub::voice::VoiceSettings,
     text: &str,
 ) -> Result<Vec<u8>, IpcError> {
-    ferryx_hub::realtime_speech::synthesize_pcm(&realtime_model(), settings.tts_voice(), text)
+    if codex_dictation_available() {
+        return ferryx_hub::realtime_speech::synthesize_pcm(
+            &realtime_model(),
+            settings.tts_voice(),
+            text,
+        )
         .await
-        .map_err(|error| refusal(PROVIDER_FAILED, format!("Realtime voice failed: {error}")))
+        .map_err(|error| refusal(PROVIDER_FAILED, format!("Realtime voice failed: {error}")));
+    }
+    if let Some(endpoint) = settings.tts().filter(|endpoint| {
+        !endpoint.api_key.trim().is_empty()
+            || ferryx_hub::voice::is_loopback_base_url(&endpoint.base_url)
+    }) {
+        return ferryx_hub::voice::synthesize_pcm(endpoint, settings.tts_voice(), text)
+            .await
+            .map_err(|error| refusal(PROVIDER_FAILED, format!("Text to speech failed: {error}")));
+    }
+    Err(refusal(
+        UNAVAILABLE,
+        "Spoken replies need OPENAI_API_KEY or a Codex sign-in (`codex login`).",
+    ))
 }
 
 #[cfg(not(feature = "hub-voice"))]
@@ -449,8 +897,54 @@ pub async fn cmd_voice_call_transcribe(wav_base64: String) -> Result<serde_json:
     voice_call_transcribe(wav_base64).await
 }
 
+pub async fn cmd_voice_call_transcribe_with_options(
+    wav_base64: String,
+    vocabulary: Vec<String>,
+    locale: Option<String>,
+) -> Result<serde_json::Value, IpcError> {
+    voice_call_transcribe_with_options(wav_base64, vocabulary, locale).await
+}
+
 pub async fn cmd_voice_call_speak(text: String) -> Result<SpokenAudio, IpcError> {
     voice_call_speak(text).await
+}
+
+pub fn cmd_voice_stt_local_status() -> ferryx_hub::local_stt::LocalSttStatus {
+    voice_stt_local_status()
+}
+
+pub async fn cmd_voice_stt_set_settings(
+    engine: String,
+    locale: Option<String>,
+    whisper_cli_path: Option<String>,
+    whisper_model: Option<String>,
+    custom_stt_base_url: Option<String>,
+) -> Result<ferryx_hub::local_stt::LocalSttStatus, IpcError> {
+    voice_stt_set_settings(
+        engine,
+        locale,
+        whisper_cli_path,
+        whisper_model,
+        custom_stt_base_url,
+    )
+    .await
+}
+
+pub async fn cmd_voice_stt_request_apple_permission(
+) -> Result<ferryx_hub::local_stt::LocalSttStatus, IpcError> {
+    voice_stt_request_apple_permission().await
+}
+
+pub async fn cmd_voice_stt_download_whisper_model(
+    model_id: String,
+) -> Result<ferryx_hub::local_stt::LocalWhisperModelInfo, IpcError> {
+    voice_stt_download_whisper_model(model_id).await
+}
+
+pub async fn cmd_voice_stt_remove_whisper_model(
+    model_id: String,
+) -> Result<ferryx_hub::local_stt::LocalSttStatus, IpcError> {
+    voice_stt_remove_whisper_model(model_id).await
 }
 
 // ============================================================================
@@ -683,9 +1177,9 @@ struct DesktopDaemonToolExecutor<L: ferryx_daemon_client::daemon::client::Daemon
     daemon_client: Option<std::sync::Arc<ferryx_daemon_client::daemon::client::DaemonClient<L>>>,
 }
 
-async fn daemon_load_pending_decisions<L: ferryx_daemon_client::daemon::client::DaemonLifecycle>(
+async fn daemon_load_panel<L: ferryx_daemon_client::daemon::client::DaemonLifecycle>(
     client: &ferryx_daemon_client::daemon::client::DaemonClient<L>,
-) -> Result<Vec<ferryx_hub::live_voice::LiveVoicePendingDecision>, String> {
+) -> Result<ferryx_hub::supervisor::panel_contract::PanelSnapshot, String> {
     let response = client
         .send_request(crate::daemon::protocol::DaemonRequest::SupervisorReadV1 {
             request: crate::daemon::protocol::SupervisorReadAction::Panel,
@@ -698,8 +1192,13 @@ async fn daemon_load_pending_decisions<L: ferryx_daemon_client::daemon::client::
         crate::daemon::protocol::DaemonResponse::Error { message, .. } => return Err(message),
         _ => return Err("Unexpected daemon supervisor panel response".to_owned()),
     };
-    let panel: ferryx_hub::supervisor::panel_contract::PanelSnapshot =
-        serde_json::from_value(value).map_err(|err| err.to_string())?;
+    serde_json::from_value(value).map_err(|err| err.to_string())
+}
+
+async fn daemon_load_pending_decisions<L: ferryx_daemon_client::daemon::client::DaemonLifecycle>(
+    client: &ferryx_daemon_client::daemon::client::DaemonClient<L>,
+) -> Result<Vec<ferryx_hub::live_voice::LiveVoicePendingDecision>, String> {
+    let panel = daemon_load_panel(client).await?;
     Ok(crate::remote::live_voice_api::extract_pending_decisions(
         &panel,
     ))
@@ -830,6 +1329,67 @@ impl<L: ferryx_daemon_client::daemon::client::DaemonLifecycle + 'static>
             _ => Err("Unexpected daemon agent control response".to_owned()),
         }
     }
+
+    async fn list_sessions(
+        &self,
+    ) -> Result<Vec<ferryx_hub::live_voice::LiveVoiceSessionSummary>, String> {
+        let Some(client) = &self.daemon_client else {
+            return Ok(Vec::new());
+        };
+        let panel = daemon_load_panel(client).await?;
+        Ok(crate::remote::live_voice_api::extract_session_summaries(
+            &panel,
+        ))
+    }
+
+    async fn send_message_to_session(
+        &self,
+        session_ref: String,
+        text: String,
+    ) -> Result<String, String> {
+        let Some(client) = &self.daemon_client else {
+            return Err("Daemon client is unavailable in this process.".to_owned());
+        };
+        let session_ref = session_ref.trim().to_owned();
+        let text = text.trim().to_owned();
+        if session_ref.is_empty() {
+            return Err("session_ref must not be empty.".to_owned());
+        }
+        if text.is_empty() {
+            return Err("text must not be empty.".to_owned());
+        }
+        let (host_id, session_id) = crate::remote::server::agent_control_service::agent_target(
+            &session_ref,
+            &crate::remote::reference_chat::files::reference_host_id(),
+        )
+        .map_err(|err| err.message)?;
+
+        let request = crate::daemon::protocol::DaemonRequest::AgentControl {
+            request: crate::agent_control::AgentControlOp::Send {
+                session_id,
+                text,
+                request_id: Some(uuid::Uuid::new_v4().to_string()),
+                expected_conversation_id: None,
+            },
+            host_id,
+            supervisor_fence: None,
+            supervisor_account: None,
+            supervisor_id: None,
+        };
+
+        match client
+            .send_request(request)
+            .await
+            .map_err(|err| err.message)?
+        {
+            crate::daemon::protocol::DaemonResponse::AgentControlOk { .. }
+            | crate::daemon::protocol::DaemonResponse::SupervisorControlOk { .. } => {
+                Ok(format!("Sent message to {session_ref}."))
+            }
+            crate::daemon::protocol::DaemonResponse::Error { message, .. } => Err(message),
+            _ => Err("Unexpected daemon agent control response".to_owned()),
+        }
+    }
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -913,10 +1473,12 @@ pub async fn start_desktop_live_voice_session<
         Vec::new()
     };
     let pending_decision_count = pending_decisions.len();
-    let instructions = ferryx_hub::live_voice::tools::build_system_instructions(
+    let active_session = crate::remote::live_voice_api::active_session_from_request(&request);
+    let instructions = ferryx_hub::live_voice::tools::build_system_instructions_with_context(
         request.locale.as_deref(),
         &history,
         &pending_decisions,
+        active_session.as_ref(),
     );
 
     let session_id = uuid::Uuid::new_v4().to_string();
@@ -1076,18 +1638,18 @@ mod tests {
 
     #[test]
     fn a_ready_surface_has_no_reason() {
-        assert_eq!(unavailability(true, true, true, true), None);
+        assert_eq!(unavailability(true, true, true, true, true, true), None);
     }
 
     #[test]
     fn each_unready_state_names_its_own_fix() {
-        let missing_build = unavailability(false, true, true, true).unwrap();
+        let missing_build = unavailability(false, true, false, false, true, true).unwrap();
         assert!(missing_build.contains("no speech support"));
 
-        let switched_off = unavailability(true, false, true, true).unwrap();
+        let switched_off = unavailability(true, false, true, true, true, true).unwrap();
         assert!(switched_off.contains("OMON_VOICE_ENABLED"));
 
-        let no_key = unavailability(true, true, false, false).unwrap();
+        let no_key = unavailability(true, true, false, false, false, false).unwrap();
         assert!(no_key.contains("OPENAI_API_KEY"));
 
         // The Discord wording must never reach this surface.
@@ -1098,13 +1660,15 @@ mod tests {
 
     #[test]
     fn a_half_configured_endpoint_still_reports_the_key() {
-        assert!(unavailability(true, true, false, false).is_some());
+        assert!(unavailability(true, true, false, false, false, false).is_some());
     }
 
     #[test]
-    fn a_codex_sign_in_alone_makes_dictation_available() {
-        assert_eq!(unavailability(true, true, false, true), None);
-        assert_eq!(unavailability(true, true, true, false), None);
+    fn a_codex_sign_in_or_local_stt_alone_makes_dictation_available() {
+        assert_eq!(unavailability(true, true, false, false, false, true), None);
+        assert_eq!(unavailability(true, true, false, false, true, false), None);
+        assert_eq!(unavailability(true, true, true, false, false, false), None);
+        assert_eq!(unavailability(false, true, true, true, false, false), None);
     }
 
     /// The env var is a race with any other test that reads the hub env file, so this test only
@@ -1117,19 +1681,52 @@ mod tests {
         });
         assert!(!settings.enabled());
         // With no key and no sign-in the reason is the key, not a stale "switched off" line.
-        assert!(unavailability(true, false, false, false)
+        assert!(unavailability(true, false, false, false, false, false)
             .unwrap()
             .contains("OMON_VOICE_ENABLED"));
     }
 
     #[test]
-    fn spoken_replies_need_only_the_codex_sign_in() {
-        let no_login = speak_unavailability(true, true, false).unwrap();
-        assert!(no_login.contains("codex login"));
-        assert!(!no_login.contains("OPENAI_API_KEY"));
-        assert_eq!(speak_unavailability(true, true, true), None);
-        assert!(speak_unavailability(false, true, true).is_some());
-        assert!(speak_unavailability(true, false, true).is_some());
+    fn spoken_replies_work_with_openai_key_or_codex_sign_in() {
+        let neither = speak_unavailability(true, true, false, false).unwrap();
+        assert!(neither.contains("OPENAI_API_KEY"));
+        assert!(neither.contains("codex login"));
+        assert_eq!(speak_unavailability(true, true, true, false), None);
+        assert_eq!(speak_unavailability(true, true, false, true), None);
+        assert_eq!(speak_unavailability(true, true, true, true), None);
+        assert!(speak_unavailability(false, true, true, true).is_some());
+        assert!(speak_unavailability(true, false, true, true).is_some());
+    }
+
+    #[test]
+    fn apple_speech_usability_and_auto_source_priority() {
+        assert!(apple_speech_usable(true, "authorized"));
+        assert!(apple_speech_usable(true, "not_determined"));
+        assert!(!apple_speech_usable(true, "denied"));
+        assert!(!apple_speech_usable(true, "restricted"));
+        assert!(!apple_speech_usable(false, "authorized"));
+
+        assert_eq!(
+            auto_stt_source(true, true, true, true, true),
+            Some("apple_speech")
+        );
+        assert_eq!(
+            auto_stt_source(false, true, true, true, true),
+            Some("whisper_cli")
+        );
+        assert_eq!(
+            auto_stt_source(false, false, true, true, true),
+            Some("local_server")
+        );
+        assert_eq!(
+            auto_stt_source(false, false, false, true, true),
+            Some("key")
+        );
+        assert_eq!(
+            auto_stt_source(false, false, false, false, true),
+            Some("codex")
+        );
+        assert_eq!(auto_stt_source(false, false, false, false, false), None);
     }
 
     #[test]
@@ -1231,6 +1828,38 @@ mod tests {
     #[tokio::test]
     async fn live_voice_set_settings_rejects_unknown_provider() {
         let err = voice_live_set_settings("bogus".into(), None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn voice_stt_set_settings_rejects_invalid_engine_and_url() {
+        let err = voice_stt_set_settings("bogus".into(), None, None, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::InvalidArgument);
+
+        let err = voice_stt_set_settings(
+            "auto".into(),
+            None,
+            None,
+            None,
+            Some("ftp://example.com".into()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::InvalidArgument);
+
+        let err = voice_stt_set_settings("auto".into(), None, None, None, Some("not-a-url".into()))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn voice_stt_remove_whisper_model_rejects_unknown_model() {
+        let err = voice_stt_remove_whisper_model("nonexistent-model".into())
             .await
             .unwrap_err();
         assert_eq!(err.code, IpcErrorCode::InvalidArgument);

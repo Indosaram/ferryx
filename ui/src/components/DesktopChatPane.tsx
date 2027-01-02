@@ -27,9 +27,13 @@ import type { AnnounceLevel } from "../remote/chat/messages/announcer";
 import { imageActionHandlers } from "../remote/chat/messages/imageActions";
 import type { HostSttOption } from "../remote/chat/useMultiDictation";
 import { usePaneChatPreferences } from "../lib/usePaneChatPreferences";
-import type { VoiceCallPort } from "../lib/voiceCall";
+import type { VoiceCallPort, VoiceCallStatus } from "../lib/voiceCall";
 import { desktopVoicePort } from "../lib/voiceCallPort";
 import { useVoiceConversation } from "../lib/useVoiceConversation";
+import {
+  TOGGLE_CHAT_DICTATION_EVENT,
+  type ToggleChatDictationDetail,
+} from "../lib/useTerminalDictation";
 import type { TerminalActivityState } from "../lib/activity";
 import { listWorktreeCheckpoints, type WorktreeCheckpoint } from "../lib/tauri";
 import type { TerminalSession } from "../lib/types";
@@ -39,6 +43,21 @@ import {
   WorktreeCheckpointsButton,
   type WorktreeCheckpointsApi,
 } from "./WorktreeCheckpointsPopover";
+
+function mergeContextVocabulary(
+  base: readonly string[],
+  extras: readonly (string | null | undefined)[],
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of [...base, ...extras]) {
+    const trimmed = item?.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
 
 function fallbackWorkspaceLabel(session: TerminalSession): string | undefined {
   const cwd = session.cwd?.trim();
@@ -170,6 +189,7 @@ export function DesktopChatPane({
   // The desktop app has no file-save IPC of its own for chat images, so the save is the same
   // anchor download the lightbox falls back to, and the copy is the async clipboard.
   const imageActions = useMemo(() => imageActionHandlers(), []);
+  const paneRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<MobileChatComposerHandle | null>(null);
   const [designElementChips, setDesignElementChips] = useState<readonly DesignElementContextChip[]>([]);
   const [defaultVoicePort] = useState(() => (ownVoicePort === undefined ? desktopVoicePort() : null));
@@ -242,7 +262,31 @@ export function DesktopChatPane({
     </div>
   ) : undefined;
   const voicePort = ownVoicePort === undefined ? defaultVoicePort : ownVoicePort;
-  const voiceConversation = useVoiceConversation({ port: voicePort, send: lane.send, messages: lane.messages });
+  // Regular coding agent tabs (`voicePort` omitted) use draft dictation via `hostStt`, never V1
+  // auto-TTS conversation. Callers that explicitly pass `voicePort` (e.g. SupervisorChatSurface)
+  // keep `voiceConversation`.
+  const conversationPort = ownVoicePort !== undefined ? ownVoicePort : null;
+  const voiceConversation = useVoiceConversation({ port: conversationPort, send: lane.send, messages: lane.messages });
+  const [probedVoiceStatus, setProbedVoiceStatus] = useState<VoiceCallStatus | null>(null);
+  useEffect(() => {
+    if (hostStt !== null || ownVoicePort !== undefined || !voicePort) {
+      setProbedVoiceStatus(null);
+      return;
+    }
+    let alive = true;
+    void voicePort
+      .status()
+      .then((next) => {
+        if (alive) setProbedVoiceStatus(next);
+      })
+      .catch(() => {
+        if (alive) setProbedVoiceStatus(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [hostStt, ownVoicePort, voicePort]);
+
   const worktreeLabel = session.worktree?.slug ?? undefined;
   const managedWorktree = isLocalManagedWorktree(session.workspaceId, session.worktree)
     ? session.worktree
@@ -323,6 +367,31 @@ export function DesktopChatPane({
     headerActions
   );
   const resolvedWorkspaceLabel = workspaceLabel?.trim() || fallbackWorkspaceLabel(session);
+  const effectiveVoiceStatus = ownVoicePort !== undefined ? (voiceConversation?.status ?? null) : probedVoiceStatus;
+  const resolvedHostStt = useMemo<HostSttOption | null>(() => {
+    if (hostStt !== null) return hostStt;
+    if (!voicePort || effectiveVoiceStatus?.available !== true) return null;
+    const contextTerms = [resolvedWorkspaceLabel, worktreeLabel, branchName, title];
+    return {
+      port: voicePort,
+      enabled: true,
+      transcribe: (wav, vocab) =>
+        voicePort.transcribe(wav, {
+          vocabulary: mergeContextVocabulary(vocab, contextTerms),
+        }),
+    };
+  }, [branchName, effectiveVoiceStatus?.available, hostStt, resolvedWorkspaceLabel, title, voicePort, worktreeLabel]);
+
+  useEffect(() => {
+    if (!visible || !paneActive) return;
+    const onToggleDictation = (event: Event) => {
+      const detail = (event as CustomEvent<ToggleChatDictationDetail>).detail;
+      if (!detail || detail.sessionId !== session.id) return;
+      paneRef.current?.querySelector<HTMLButtonElement>('[data-testid="dictation-mic-button"]')?.click();
+    };
+    window.addEventListener(TOGGLE_CHAT_DICTATION_EVENT, onToggleDictation);
+    return () => window.removeEventListener(TOGGLE_CHAT_DICTATION_EVENT, onToggleDictation);
+  }, [paneActive, session.id, visible]);
   // The composer's prompt recall (t3code composerPromptHistory) recalls what THIS lane sent,
   // newest last: the user turns of the transcript, deduplicated in order.
   const sentPrompts = useMemo(() => {
@@ -401,6 +470,7 @@ export function DesktopChatPane({
 
   return (
     <div
+      ref={paneRef}
       data-testid="desktop-chat-pane"
       data-session-id={session.id}
       data-exited={lane.exited ? "true" : "false"}
@@ -451,7 +521,7 @@ export function DesktopChatPane({
             activityState={lane.isRunning && lane.prompt === null ? "thinking" : "idle"}
             onSendMessage={handleSendWithDesignContext}
             composerCardHeader={designChipsHeader}
-            voiceConversation={voiceConversation}
+            voiceConversation={ownVoicePort !== undefined ? voiceConversation : undefined}
             onStopExecution={() => void lane.stop()}
             queuedMessages={lane.queuedMessages}
             onQueueMessage={lane.queueMessage}
@@ -491,7 +561,7 @@ export function DesktopChatPane({
             onCopyImage={onCopyImage ?? imageActions.onCopyImage}
             onOpenFile={onOpenFile}
             onOpenExternal={onOpenExternal}
-            hostStt={hostStt}
+            hostStt={resolvedHostStt}
             disabled={lane.exited || lane.target === null}
             dictationSuspended={!visible}
           />

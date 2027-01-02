@@ -50,9 +50,26 @@ pub(crate) fn shared_http_client_for(endpoint: &str) -> &'static reqwest::Client
     }
 }
 
+/// Returns `true` when `base_url` is an `http` or `https` URL pointing to `localhost` or a
+/// loopback IP address (`127.0.0.1` / `::1`).
+pub fn is_loopback_base_url(base_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    match parsed.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
 #[cfg(feature = "hub-voice")]
 pub(crate) fn is_loopback_http(endpoint: &str) -> bool {
-    endpoint.starts_with("http://127.0.0.1") || endpoint.starts_with("http://localhost")
+    is_loopback_base_url(endpoint)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,28 +104,52 @@ impl VoiceSettings {
         .unwrap_or_else(|| DEFAULT_OPENAI_BASE.to_owned());
         let stt_key = first(lookup, &["OMON_STT_API_KEY"]).or_else(|| speech_key.clone());
         let tts_key = first(lookup, &["OMON_TTS_API_KEY"]).or(speech_key);
-        let stt_base = first(lookup, &["OMON_STT_BASE_URL"]).unwrap_or_else(|| speech_base.clone());
+        let explicit_stt_base = first(lookup, &["OMON_STT_BASE_URL"]);
+        let stt_base = explicit_stt_base
+            .clone()
+            .unwrap_or_else(|| speech_base.clone());
         let tts_base = first(lookup, &["OMON_TTS_BASE_URL"]).unwrap_or(speech_base);
+        let stt_model =
+            first(lookup, &["OMON_STT_MODEL"]).unwrap_or_else(|| DEFAULT_STT_MODEL.to_owned());
+        let stt = match stt_key {
+            Some(api_key) => Some(SpeechEndpoint {
+                api_key,
+                base_url: stt_base,
+                model: stt_model,
+            }),
+            None if explicit_stt_base
+                .as_deref()
+                .is_some_and(is_loopback_base_url) =>
+            {
+                Some(SpeechEndpoint {
+                    api_key: String::new(),
+                    base_url: stt_base,
+                    model: stt_model,
+                })
+            }
+            None => None,
+        };
+        let tts = tts_key.map(|api_key| SpeechEndpoint {
+            api_key,
+            base_url: tts_base,
+            model: first(lookup, &["OMON_TTS_MODEL"])
+                .unwrap_or_else(|| DEFAULT_TTS_MODEL.to_owned()),
+        });
         let explicit = first(lookup, &["OMON_VOICE_ENABLED"]);
         let enabled = match explicit.as_deref().map(|value| value.to_ascii_lowercase()) {
             Some(value) if matches!(value.as_str(), "1" | "true" | "yes" | "on") => true,
             Some(value) if matches!(value.as_str(), "0" | "false" | "no" | "off") => false,
-            _ => stt_key.is_some() && tts_key.is_some(),
+            _ => {
+                (stt.is_some() && tts.is_some())
+                    || stt
+                        .as_ref()
+                        .is_some_and(|endpoint| is_loopback_base_url(&endpoint.base_url))
+            }
         };
         Self {
             enabled,
-            stt: stt_key.map(|api_key| SpeechEndpoint {
-                api_key,
-                base_url: stt_base,
-                model: first(lookup, &["OMON_STT_MODEL"])
-                    .unwrap_or_else(|| DEFAULT_STT_MODEL.to_owned()),
-            }),
-            tts: tts_key.map(|api_key| SpeechEndpoint {
-                api_key,
-                base_url: tts_base,
-                model: first(lookup, &["OMON_TTS_MODEL"])
-                    .unwrap_or_else(|| DEFAULT_TTS_MODEL.to_owned()),
-            }),
+            stt,
+            tts,
             tts_voice: first(lookup, &["OMON_TTS_VOICE"])
                 .unwrap_or_else(|| DEFAULT_TTS_VOICE.to_owned()),
             slack_voice_reply: flag(lookup, "SLACK_VOICE_REPLY"),
@@ -444,28 +485,56 @@ fn duration_ms(lookup: &dyn Fn(&str) -> Option<String>, name: &str, default_ms: 
 }
 
 #[cfg(feature = "hub-voice")]
-pub async fn transcribe(endpoint: &SpeechEndpoint, wav: &[u8]) -> Result<String, String> {
+pub async fn transcribe_with_options(
+    endpoint: &SpeechEndpoint,
+    wav: &[u8],
+    prompt: Option<&str>,
+    language: Option<&str>,
+) -> Result<String, String> {
     let url = stt_url(endpoint);
     let client = shared_http_client_for(&url);
     let part = reqwest::multipart::Part::bytes(wav.to_vec())
         .file_name("audio.wav")
         .mime_str("audio/wav")
         .map_err(|error| error.to_string())?;
-    let form = reqwest::multipart::Form::new()
+    let mut form = reqwest::multipart::Form::new()
         .text("model", endpoint.model.clone())
         .part("file", part);
-    let response = client
-        .post(url)
-        .bearer_auth(&endpoint.api_key)
+    if let Some(prompt) = prompt.map(str::trim).filter(|value| !value.is_empty()) {
+        form = form.text("prompt", prompt.to_owned());
+    }
+    if let Some(primary_lang) = crate::local_stt::language_code_from_locale(language) {
+        form = form.text("language", primary_lang);
+    }
+    let mut request = client.post(url);
+    if !endpoint.api_key.trim().is_empty() {
+        request = request.bearer_auth(&endpoint.api_key);
+    }
+    let response = request
         .multipart(form)
         .send()
         .await
         .map_err(|error| error.to_string())?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        let preview: String = body.trim().chars().take(300).collect();
+        return Err(if preview.is_empty() {
+            format!("stt {status}")
+        } else {
+            format!("stt {status}: {preview}")
+        });
+    }
     let body: serde_json::Value = response.json().await.map_err(|error| error.to_string())?;
     body.get("text")
         .and_then(|value| value.as_str())
         .map(str::to_owned)
         .ok_or_else(|| "stt response has no text".into())
+}
+
+#[cfg(feature = "hub-voice")]
+pub async fn transcribe(endpoint: &SpeechEndpoint, wav: &[u8]) -> Result<String, String> {
+    transcribe_with_options(endpoint, wav, None, None).await
 }
 
 #[cfg(test)]
@@ -595,8 +664,135 @@ mod tests {
 
         assert!(is_loopback_http("http://127.0.0.1:1234/v1"));
         assert!(is_loopback_http("http://localhost/v1"));
+        assert!(is_loopback_http("http://[::1]:8080/v1"));
         assert!(!is_loopback_http("https://api.openai.com/v1"));
         assert!(!is_loopback_http(""));
+    }
+
+    #[test]
+    fn loopback_stt_endpoint_is_allowed_without_api_key() {
+        assert!(is_loopback_base_url("http://127.0.0.1:8178/v1"));
+        assert!(is_loopback_base_url("https://localhost:8443/v1"));
+        assert!(is_loopback_base_url("http://[::1]:8080/v1"));
+        assert!(!is_loopback_base_url("https://api.openai.com/v1"));
+        assert!(!is_loopback_base_url("http://localhost.evil.com/v1"));
+        assert!(!is_loopback_base_url("ftp://127.0.0.1/v1"));
+
+        let loopback = VoiceSettings::from_lookup(&|name| match name {
+            "OMON_STT_BASE_URL" => Some("http://127.0.0.1:8178/v1".into()),
+            "OMON_STT_MODEL" => Some("whisper-small".into()),
+            _ => None,
+        });
+        assert!(loopback.enabled());
+        let stt = loopback.stt().expect("loopback stt endpoint");
+        assert!(stt.api_key.is_empty());
+        assert_eq!(stt.base_url, "http://127.0.0.1:8178/v1");
+        assert_eq!(stt.model, "whisper-small");
+        assert!(loopback.tts().is_none());
+
+        let disabled_loopback = VoiceSettings::from_lookup(&|name| match name {
+            "OMON_STT_BASE_URL" => Some("http://[::1]:8178/v1".into()),
+            "OMON_VOICE_ENABLED" => Some("false".into()),
+            _ => None,
+        });
+        assert!(!disabled_loopback.enabled());
+        assert!(disabled_loopback.stt().is_some());
+
+        let remote_no_key = VoiceSettings::from_lookup(&|name| match name {
+            "OMON_STT_BASE_URL" => Some("https://stt.example.com/v1".into()),
+            _ => None,
+        });
+        assert!(!remote_no_key.enabled());
+        assert!(remote_no_key.stt().is_none());
+    }
+
+    #[cfg(feature = "hub-voice")]
+    #[tokio::test]
+    async fn transcribe_with_options_handles_optional_auth_prompt_language_and_errors() {
+        let recorded_auth = std::sync::Arc::new(tokio::sync::Mutex::new(None::<String>));
+        let recorded_body = std::sync::Arc::new(tokio::sync::Mutex::new(String::new()));
+        let auth_slot = recorded_auth.clone();
+        let body_slot = recorded_body.clone();
+
+        let app = axum::Router::new()
+            .route(
+                "/ok/audio/transcriptions",
+                axum::routing::post(
+                    move |headers: axum::http::HeaderMap, body: axum::body::Bytes| {
+                        let auth_slot = auth_slot.clone();
+                        let body_slot = body_slot.clone();
+                        async move {
+                            *auth_slot.lock().await = headers
+                                .get(axum::http::header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_owned);
+                            *body_slot.lock().await = String::from_utf8_lossy(&body).into_owned();
+                            axum::Json(serde_json::json!({ "text": "hello local whisper" }))
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/err/audio/transcriptions",
+                axum::routing::post(|| async {
+                    (axum::http::StatusCode::BAD_GATEWAY, "backend unavailable")
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let wav = pcm_to_wav(16_000, 1, &[0, 10, -10]).unwrap();
+        let no_key_endpoint = SpeechEndpoint {
+            api_key: String::new(),
+            base_url: format!("http://{addr}/ok"),
+            model: "whisper-1".into(),
+        };
+        let text = transcribe_with_options(
+            &no_key_endpoint,
+            &wav,
+            Some("Vocabulary: Ferryx, CarPlay."),
+            Some("ko-KR"),
+        )
+        .await
+        .expect("transcribe succeeds without bearer token");
+        assert_eq!(text, "hello local whisper");
+        assert_eq!(*recorded_auth.lock().await, None);
+        let body = recorded_body.lock().await.clone();
+        assert!(body.contains("name=\"model\""), "{body}");
+        assert!(body.contains("name=\"prompt\""), "{body}");
+        assert!(body.contains("Vocabulary: Ferryx, CarPlay."), "{body}");
+        assert!(body.contains("name=\"language\""), "{body}");
+        assert!(body.contains("\r\n\r\nko\r\n"), "{body}");
+
+        // With non-empty API key, Authorization Bearer header is sent.
+        let keyed_endpoint = SpeechEndpoint {
+            api_key: "sk-stt-secret".into(),
+            base_url: format!("http://{addr}/ok"),
+            model: "whisper-1".into(),
+        };
+        let _ = transcribe(&keyed_endpoint, &wav).await.unwrap();
+        assert_eq!(
+            recorded_auth.lock().await.as_deref(),
+            Some("Bearer sk-stt-secret")
+        );
+
+        // Non-success status surfaces status code and body preview.
+        let err_endpoint = SpeechEndpoint {
+            api_key: String::new(),
+            base_url: format!("http://{addr}/err"),
+            model: "whisper-1".into(),
+        };
+        let err = transcribe_with_options(&err_endpoint, &wav, None, None)
+            .await
+            .unwrap_err();
+        assert!(err.contains("502"), "err was: {err}");
+        assert!(err.contains("backend unavailable"), "err was: {err}");
+
+        server.abort();
     }
 
     #[cfg(feature = "hub-voice")]
