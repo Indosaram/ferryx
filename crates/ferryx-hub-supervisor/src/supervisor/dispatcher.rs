@@ -478,25 +478,30 @@ impl Dispatcher {
         if let Some(queue) = queue {
             queue.note_queued(&goal.goal_id, detail).await?;
         }
-        let noted = sqlx::query(
-            "UPDATE supervisor_goals SET state_detail = ?, updated_at = ?
-              WHERE goal_id = ? AND run_state = 'ready' AND revision = ?
-                AND instr(COALESCE(state_detail, ''), ?) <> 1",
+        // One `capacity` block, opened when the wait begins: its limit counts from then. A wait
+        // for the same reason is not written again.
+        // Only to write less: nothing is decided on the words.
+        let told: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM work_blocks WHERE goal_id = ? AND kind = 'capacity'
+                AND closed_at_ms IS NULL AND instr(detail, ?) = 1)",
         )
-        .bind(detail)
-        .bind(crate::storage::now_rfc3339())
         .bind(&goal.goal_id)
-        .bind(goal.revision)
         .bind(key)
-        .execute(&self.pool)
-        .await?
-        .rows_affected()
-            == 1;
-        if noted {
-            tracing::info!(goal_id = %goal.goal_id, detail, "a worker launch waits");
-            self.runtime.changes().announce(&goal.goal_id);
+        .fetch_one(&self.pool)
+        .await?;
+        if told {
+            return Ok(());
         }
-        Ok(())
+        let command = Command::OpenBlock {
+            kind: BlockKind::Capacity,
+            reference: None,
+            detail: Some(detail.to_owned()),
+        };
+        tracing::info!(goal_id = %goal.goal_id, detail, "a worker launch waits");
+        match work_apply::apply(&self.pool, &self.runtime, &goal.goal_id, vec![command]).await {
+            Ok(_) | Err(store::StoreError::Refused(_)) => Ok(()),
+            Err(error) => Err(store_error(error)),
+        }
     }
 
     /// Why the target host cannot take another worker now: free memory or disk below its bound,
@@ -837,11 +842,25 @@ impl Dispatcher {
         results.into_iter().flatten().collect()
     }
 
-    /// The ready dispatch of every goal the store can run now, oldest goal first.
+    /// The ready dispatch of every goal the store can run now, oldest goal first, and of every
+    /// goal only a `capacity` block holds: each pass looks again whether the resource is there.
     async fn ready_work(&self) -> Result<Vec<Dispatch>, SupervisorError> {
         let mut conn = self.pool.acquire().await?;
         let now = chrono::Utc::now().timestamp_millis();
-        let goals = store::runnable(&mut conn, now).await.map_err(store_error)?;
+        let mut goals = store::runnable(&mut conn, now).await.map_err(store_error)?;
+        let waiting: Vec<String> = sqlx::query_scalar(
+            "SELECT g.goal_id FROM supervisor_goals g
+              WHERE g.phase = 'queued' AND coalesce(g.retry_not_before_ms, 0) <= ?
+                AND EXISTS(SELECT 1 FROM work_blocks b WHERE b.goal_id = g.goal_id
+                     AND b.closed_at_ms IS NULL AND b.kind = 'capacity')
+                AND NOT EXISTS(SELECT 1 FROM work_blocks b WHERE b.goal_id = g.goal_id
+                     AND b.closed_at_ms IS NULL AND b.kind <> 'capacity')
+              ORDER BY g.updated_at, g.goal_id",
+        )
+        .bind(now)
+        .fetch_all(&mut *conn)
+        .await?;
+        goals.extend(waiting);
         let sql = format!(
             "SELECT {DISPATCH_COLUMNS} FROM supervisor_dispatches
               WHERE goal_id = ? AND state = 'ready' ORDER BY id DESC LIMIT 1"
@@ -1173,13 +1192,9 @@ impl Dispatcher {
             harness_id,
             account_id,
         };
-        let applied = match work_apply::apply(
-            &self.pool,
-            &self.runtime,
-            &goal.goal_id,
-            vec![command],
-        )
-        .await
+        let commands = work_apply::claiming(&self.pool, &goal.goal_id, command).await?;
+        let applied = match work_apply::apply(&self.pool, &self.runtime, &goal.goal_id, commands)
+            .await
         {
             Ok(applied) => applied,
             Err(store::StoreError::Refused(refusal)) => {

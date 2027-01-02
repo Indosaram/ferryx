@@ -176,6 +176,24 @@ pub(super) async fn started(
 /// How old a claim may be when it is typed. A daemon keeps a closed id far longer than this.
 const CLAIM_SENDABLE_MS: i64 = 10 * 60 * 1000;
 
+/// `claim`, with the close of the `capacity` block it ends: one commit, so a claim refused for
+/// anything else leaves the wait and its limit as they were.
+pub(super) async fn claiming(
+    pool: &SqlitePool,
+    goal_id: &str,
+    claim: Command,
+) -> Result<Vec<Command>, SupervisorError> {
+    let mut commands = Vec::with_capacity(2);
+    if load(pool, goal_id).await?.has_block(BlockKind::Capacity) {
+        commands.push(Command::CloseBlock {
+            kind: BlockKind::Capacity,
+            reference: None,
+        });
+    }
+    commands.push(claim);
+    Ok(commands)
+}
+
 /// The failure code of a claim given back for being too old.
 pub(super) const CLAIM_EXPIRED: &str = "CLAIM_EXPIRED";
 const CLAIM_EXPIRIES_BEFORE_ASKING: i64 = 3;

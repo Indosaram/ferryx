@@ -1403,10 +1403,14 @@ mod tests {
         );
 
         draining.mark_published("old").unwrap();
+        // Its last write as it stops: a turn it still owned ends.
+        draining.settle("old", TurnResult::Running).unwrap();
+        drop(draining);
 
         let mut reopened = TurnResultStore::open(path).unwrap();
         assert!(reopened.get("new").is_some(), "the new daemon's record");
-        assert!(reopened.get("old").unwrap().published, "the draining one's");
+        let old = reopened.get("old").unwrap();
+        assert!(old.published && old.settled.is_some(), "the draining one's");
         assert!(matches!(
             reopened.record(turn("never")),
             Err(TurnStoreError::Closed)

@@ -1997,19 +1997,20 @@ mod tests {
     }
 
     /// A later open of the intact file would answer that the message was never received.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_send_with_a_receipt_is_refused_while_the_store_cannot_be_opened() {
-        use std::os::unix::fs::PermissionsExt as _;
         let host = Host::new(vec![user("go")]);
         let dir = host.dir.path();
-        std::fs::create_dir(dir.join(TURN_RESULT_STATE_FILE)).expect("blocker");
-        let writable = std::fs::metadata(dir).expect("dir").permissions();
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).expect("seal");
+        // A file where the directory was: the store can be neither read nor moved aside,
+        // whoever runs the test.
+        let moved = dir.with_extension("moved");
+        std::fs::rename(dir, &moved).expect("move");
+        std::fs::write(dir, "").expect("blocker");
 
         let refused = send_with_receipt(&host, "r-unopened").await;
 
-        std::fs::set_permissions(dir, writable).expect("unseal");
+        std::fs::remove_file(dir).expect("unblock");
+        std::fs::rename(&moved, dir).expect("restore");
         let refused = refused.expect_err("refused");
         assert_eq!(refused.details["refusalCode"], "RECORD_UNAVAILABLE");
         let transcript = std::fs::read_to_string(Host::transcript(dir)).expect("read");

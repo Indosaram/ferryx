@@ -48,6 +48,26 @@ async fn text(db: &Db, sql: &str) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn the_time_asking_first_failed_is_kept_until_an_answer_clears_it() {
+    let db = Db::new().await;
+    let goal = db.admit(1, &Admit::default()).await;
+    running(&db, &goal).await;
+    let run = format!("run-{goal}");
+    let mut conn = db.pool.acquire().await.expect("conn");
+    let mut failed = Vec::new();
+    for now in ["1", "2"] {
+        let first = store::pane::record_ask_failed(&mut conn, &run, now).await;
+        failed.push(first.expect("record"));
+    }
+    store::pane::clear_ask_failed(&mut conn, &run)
+        .await
+        .expect("clear");
+    let later = store::pane::record_ask_failed(&mut conn, &run, "3").await;
+    assert_eq!(failed, ["1", "1"]);
+    assert_eq!(later.expect("record"), "3");
+}
+
+#[tokio::test]
 async fn a_successful_run_leaves_run_dispatch_goal_and_response_in_one_commit() {
     let db = Db::new().await;
     let goal = db.admit(1, &Admit::default()).await;

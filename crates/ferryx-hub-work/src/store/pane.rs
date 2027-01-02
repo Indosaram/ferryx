@@ -254,6 +254,32 @@ pub async fn record_target_run(
     Ok(())
 }
 
+/// Records that asking the daemon about this run's send failed at `now`, and returns when asking
+/// first failed.
+pub async fn record_ask_failed(
+    conn: &mut SqliteConnection,
+    run_id: &str,
+    now: &str,
+) -> Result<String, StoreError> {
+    Ok(sqlx::query_scalar(
+        "UPDATE supervisor_goal_runs SET ask_failed_at = COALESCE(ask_failed_at, ?)
+          WHERE run_id = ? RETURNING ask_failed_at",
+    )
+    .bind(now)
+    .bind(run_id)
+    .fetch_one(conn)
+    .await?)
+}
+
+/// The daemon answered: a later failure starts its own time.
+pub async fn clear_ask_failed(conn: &mut SqliteConnection, run_id: &str) -> Result<(), StoreError> {
+    sqlx::query("UPDATE supervisor_goal_runs SET ask_failed_at = NULL WHERE run_id = ?")
+        .bind(run_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// Keeps the harness and account chosen for a goal until its run is claimed.
 pub async fn queue_choice(
     conn: &mut SqliteConnection,

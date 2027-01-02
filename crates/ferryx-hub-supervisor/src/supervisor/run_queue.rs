@@ -698,7 +698,8 @@ impl RunQueue {
             harness_id,
             account_id: account,
         };
-        let applied = work_apply::apply(&self.pool, &self.runtime, &goal.goal_id, vec![command])
+        let commands = work_apply::claiming(&self.pool, &goal.goal_id, command).await?;
+        let applied = work_apply::apply(&self.pool, &self.runtime, &goal.goal_id, commands)
             .await
             .map_err(work_apply::store_error)?;
         let Some(attempt) = applied.goals.first().and_then(|work| {
@@ -1940,7 +1941,6 @@ impl RunQueue {
                 Ok(_) | Err(store::StoreError::Refused(_)) => {}
                 Err(error) => return Err(work_apply::store_error(error)),
             }
-        }
         Ok(())
     }
 
@@ -1966,22 +1966,17 @@ impl RunQueue {
         };
         sent.host_id = host.as_deref();
         let answer = receipt::ask(control.as_ref(), local_host, sent).await;
+        let mut conn = self.pool.acquire().await?;
         if !matches!(answer, Receipt::Waiting(_)) {
-            sqlx::query("UPDATE supervisor_goal_runs SET ask_failed_at = NULL WHERE run_id = ?")
-                .bind(run_id)
-                .execute(&self.pool)
-                .await?;
+            pane_record::clear_ask_failed(&mut conn, run_id)
+                .await
+                .map_err(work_apply::store_error)?;
             return Ok(answer);
         }
         let now = chrono::Utc::now();
-        let first: String = sqlx::query_scalar(
-            "UPDATE supervisor_goal_runs SET ask_failed_at = COALESCE(ask_failed_at, ?)
-              WHERE run_id = ? RETURNING ask_failed_at",
-        )
-        .bind(now.to_rfc3339())
-        .bind(run_id)
-        .fetch_one(&self.pool)
-        .await?;
+        let first = pane_record::record_ask_failed(&mut conn, run_id, &now.to_rfc3339())
+            .await
+            .map_err(work_apply::store_error)?;
         let failing = chrono::DateTime::parse_from_rfc3339(&first)
             .ok()
             .and_then(|first| now.signed_duration_since(first).to_std().ok());

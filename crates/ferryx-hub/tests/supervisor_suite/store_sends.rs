@@ -1124,6 +1124,39 @@ async fn claims_that_keep_expiring_end_in_a_question_to_the_owner() {
     assert_eq!(w.notices().await, 1);
 }
 
+/// Waiting for something to run on is one visible block whose limit counts from the first wait,
+/// not a text rewritten on every pass.
+#[tokio::test]
+async fn waiting_for_a_pane_opens_one_capacity_block() {
+    let w = World::new(&[]).await;
+    sqlx::query(
+        "UPDATE supervisor_execution_bindings SET provider_session_id = NULL WHERE goal_id = ?",
+    )
+    .bind(&w.goal)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+
+    w.dispatcher.drain().await;
+    let first = w.work().await;
+    w.dispatcher.drain().await;
+
+    let work = w.work().await;
+    assert_eq!(work.phase, Phase::Queued);
+    let kinds: Vec<BlockKind> = work.blocks.iter().map(|block| block.kind).collect();
+    assert_eq!(kinds, [BlockKind::Capacity]);
+    assert_eq!(work.blocks, first.blocks, "the limit is not restarted");
+    assert!(work.blocks[0].escalate_at_ms.is_some());
+    let detail: String =
+        sqlx::query_scalar("SELECT state_detail FROM supervisor_goals WHERE goal_id = ?")
+            .bind(&w.goal)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert!(detail.starts_with("RUN_QUEUED"), "{detail}");
+    assert!(w.typed().is_empty());
+}
+
 /// A correction claimed into a live run, and the hub gone before it recorded the outcome.
 async fn steering_when_the_hub_stopped(receipt: serde_json::Value) -> World {
     let w = steer_claimed(receipt).await;
