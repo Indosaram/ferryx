@@ -25,14 +25,8 @@ export async function readAgentCounts(connection: Pick<LiveConnection, "fetch">)
   const agents = new Set(
     rowsOf(jsonOf(sessions)?.sessions)
       .filter(({ running, agentType }) => running === true && typeof agentType === "string" && agentType !== "")
-      .map(({ sessionId, target }) => recordOf(target)?.sessionId ?? sessionId)
-      .filter((id): id is string => typeof id === "string" && id !== ""),
+      .map(({ sessionId, target }) => recordOf(target)?.sessionId ?? sessionId),
   );
-  const waiting = new Set(
-    rowsOf(state.status === 200 ? jsonOf(state)?.sessionAttention : null)
-      .filter((row) => row.state === "waiting")
-      .map((row) => row.backendSessionId)
-      .filter((id): id is string => typeof id === "string" && agents.has(id)),
-  );
-  return { running: Math.max(0, agents.size - waiting.size), waiting: waiting.size };
+  const waiting = rowsOf(state.status === 200 ? jsonOf(state)?.sessionAttention : null).filter((row) => row.state === "waiting" && agents.has(row.backendSessionId));
+  return { running: agents.size - waiting.length, waiting: waiting.length };
 }
