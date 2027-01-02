@@ -2031,7 +2031,8 @@ mod tests {
             request: RelayPushRequest,
         ) -> Result<RelayPushOutcome, RelayPushError> {
             self.seen.lock().push(request);
-            if let Some(tx) = self.first_started.lock().take() {
+            let started = self.first_started.lock().take();
+            if let Some(tx) = started {
                 let _ = tx.send(());
                 if let Some(rx) = self.first_release.lock().await.take() {
                     let _ = rx.await;
