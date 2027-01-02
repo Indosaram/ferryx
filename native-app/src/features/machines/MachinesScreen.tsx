@@ -40,8 +40,10 @@ export function MachinesScreen({ navigation, notices }: Props) {
   }, [navigation, signedIn, plan, say.add]);
 
   if (plan) return <PlanLimitNotice limit={plan} busy={refreshing} onRetry={() => void roster.refresh()} onSignOut={() => askSignOut(signOut)} />;
-  if (read === "loading") return <Loading label={say.loading} />;
-  if (read === "slow") {
+  // What was listed last is there at once, whatever the service does.
+  const waits = machines.length === 0;
+  if (waits && read === "loading") return <Loading label={say.loading} />;
+  if (waits && read === "slow") {
     return (
       <Screen>
         <View style={styles.slow}>
@@ -72,6 +74,7 @@ export function MachinesScreen({ navigation, notices }: Props) {
             <ErrorNote key={notice} message={notice} />
           ))}
           {keyMissing ? <ErrorNote message={strings.migration.keyMissing} /> : null}
+          {read === "slow" ? <ErrorNote message={say.slow} action={{ label: say.retry, onPress: () => void roster.refresh() }} /> : null}
           {failed ? <ErrorNote message={phoneOnline ? say.failed : say.phoneOffline} action={{ label: say.retry, onPress: () => void roster.refresh() }} /> : null}
           {offline && (phoneOnline || !failed) ? (
             <Text testID="all-offline" variant="secondary" color="textSecondary" style={styles.note}>

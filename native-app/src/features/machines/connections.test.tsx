@@ -77,8 +77,9 @@ test("a start without a network shows the computers that were listed last, and s
   const first = await openPhoneAtComputers({ stored: SIGNED_IN, computers: [computer("studio")] });
   const stored = Object.fromEntries(first.kept);
   await screen.unmount();
-  const phone = await openPhoneAtComputers({ stored, service: { computers: jest.fn(async () => Promise.reject(new TypeError("Network request failed"))) } });
-  expect(screen.getAllByText("studio").length).toBeGreaterThan(0);
+  const phone = await openPhoneAtComputers({ stored, service: { computers: jest.fn(async () => new Promise<never>(() => {})) } });
+  await layOut("machines");
+  expect(screen.getByText("studio")).toBeTruthy();
   await act(() => phone.data.signOut());
   expect([...phone.kept.keys()].filter((key) => key.startsWith("ferryx.native.seen."))).toEqual([]);
 });
