@@ -23,8 +23,6 @@ export interface ReaderPorts {
   /** The card of an invitation, or nothing (todo 25). */
   invite?(detail: Wire.EmailDetail): ReactElement | null;
   assistantSettings?(): void;
-  /** Signs an account in again (todo 21). */
-  signIn?(accountId: string): void;
 }
 
 const Ports = createContext<ReaderPorts>({});

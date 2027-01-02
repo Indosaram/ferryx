@@ -220,11 +220,24 @@ describe("a conversation", () => {
   });
 
   test("names the account that has to sign in again", async () => {
-    const signIn = jest.fn();
-    await open([full(1)], { ports: { signIn }, answers: { GetEmail: () => Promise.reject(new MailError("MAIL_AUTH_REQUIRED", "x")) } });
+    let expired = true;
+    let refused = true;
+    const answers: Answers = {
+      GetEmail: () => (expired ? Promise.reject(new MailError("MAIL_AUTH_REQUIRED", "x")) : Promise.resolve({ email: full(1), attachments: [] })),
+      ReconnectAccount: () => {
+        if (refused) return Promise.reject(new MailError("IO", "no"));
+        expired = false;
+        return Promise.resolve(null);
+      },
+    };
+    const { called } = await open([full(1)], { answers });
     expect(screen.getByText(/me@example.com has to be connected again/)).toBeTruthy();
     await press(screen.getByText("Sign in again"));
-    expect(signIn).toHaveBeenCalledWith("a");
+    expect(screen.getByText(/could not be connected/)).toBeTruthy();
+    refused = false;
+    await press(screen.getByText("Sign in again"));
+    expect(called("ReconnectAccount")).toEqual([["a"], ["a"]]);
+    expect(screen.getByText("Plain 1")).toBeTruthy();
   });
 });
 

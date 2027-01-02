@@ -8,6 +8,7 @@ export const readerWords = {
   failed: "This message could not be loaded.",
   retry: "Try again",
   signIn: {
+    refused: "The account could not be connected. Check its sign-in and try again.",
     title: "Sign in to continue",
     named: (email: string) => `${email} has to be connected again before this message can be loaded.`,
     unnamed: "This mail account has to be connected again before this message can be loaded.",
