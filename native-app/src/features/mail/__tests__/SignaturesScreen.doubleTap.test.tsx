@@ -72,7 +72,10 @@ describe("SignaturesScreen synchronous double-tap guards", () => {
     await fireEvent.changeText(screen.getByTestId("rich-text-surface"), "<p>Regards</p>");
 
     const saveButton = screen.getByTestId("signature-save-button");
-    await Promise.all([fireEvent.press(saveButton), fireEvent.press(saveButton)]);
+    await act(async () => {
+      void fireEvent.press(saveButton);
+      void fireEvent.press(saveButton);
+    });
 
     expect(upsertSignature).toHaveBeenCalledTimes(1);
 
@@ -111,8 +114,11 @@ describe("SignaturesScreen synchronous double-tap guards", () => {
       { wrapper },
     );
 
-    const deleteButton = screen.getByTestId("delete-signature-sig-1");
-    await Promise.all([fireEvent.press(deleteButton), fireEvent.press(deleteButton)]);
+    const deleteButton = await screen.findByTestId("delete-signature-sig-1");
+    await act(async () => {
+      void fireEvent.press(deleteButton);
+      void fireEvent.press(deleteButton);
+    });
 
     expect(confirmDelete).toHaveBeenCalledTimes(1);
 
