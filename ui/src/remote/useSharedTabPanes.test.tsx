@@ -2,6 +2,7 @@ import { act, renderHook, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { inventorySessionsFor, parseSessionsPayload, rememberLayoutPlaces, type RemoteSessionInventory } from "./remoteSessionInventory";
 import type { SharedTabPane } from "./remoteSidebarSource";
 import type { RemoteSidebarMachine } from "./useRemoteSidebarModel";
 import { arrangeBySharedLayout, nameBySharedLayout, useSharedTabPanes } from "./useSharedTabPanes";
@@ -77,6 +78,43 @@ describe("shared tab panes on a phone", () => {
       act(() => emit(JSON.stringify({ type: "workspaceLayoutChanged", workspaceId: "ws" })));
       await waitFor(() => expect(result.current).toEqual([{ sessionId: "one", label: "one", ...(customLabel ? { givenName: customLabel } : {}) }]));
     }
+  });
+});
+
+describe("a session its host lists without a worktree", () => {
+  /** What the host answers, and keeps answering, for a session listed while it started. */
+  const listing = () => {
+    const parsed = parseSessionsPayload("mac", {
+      completeness: "complete",
+      sessions: ["new", "root"].map((sessionId) => ({ workspaceId: "ws-places", worktree: null, sessionId, daemonEpoch: 1, running: true, cwd: "." })),
+    });
+    if (!parsed.ok) throw new Error(parsed.error);
+    return parsed.inventory;
+  };
+  const shownIn = (inventory: RemoteSessionInventory, slug: string | null) =>
+    inventorySessionsFor(inventory, "ws-places", slug).map((entry) => entry.sessionId).sort();
+
+  it("is shown in the worktree whose shared layout has it", async () => {
+    const before = listing();
+    expect([shownIn(before, "fifth"), shownIn(before, null)]).toEqual([[], ["new", "root"]]);
+    const fetchLike = vi.fn(async (_path: string) => ({
+      status: 200, body: new TextEncoder().encode(JSON.stringify({ layout: { tabs: [tab("one", leaf("new"))] } })),
+    }));
+    const machine = {
+      machineId: "mac", connectionId: "1", fetchLike, inventory: before, subscribe: () => () => {},
+    } as unknown as RemoteSidebarMachine;
+    const selection = { workspaceId: "ws-places", worktreeSlug: "fifth" };
+    const onMisplaced = vi.fn();
+    const onPanes = vi.fn();
+    const { unmount } = renderHook(() => useSharedTabPanes(machine, selection, onPanes, onMisplaced));
+    await waitFor(() => expect(onMisplaced).toHaveBeenCalledTimes(1));
+    unmount();
+    const after = listing();
+    expect([shownIn(after, "fifth"), shownIn(after, null)]).toEqual([["new"], ["root"]]);
+
+    // The main checkout's layout has it now.
+    rememberLayoutPlaces("ws-places", null, ["new"]);
+    expect(shownIn(listing(), null)).toEqual(["new", "root"]);
   });
 });
 

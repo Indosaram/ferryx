@@ -271,6 +271,21 @@ export type ParseSessionsResult =
   | { ok: false; error: string };
 
 /**
+ * Worktrees of sessions as the shared layouts place them, by workspace and session. A listing read
+ * while a session starts can name no worktree for it, which alone would file it under the main checkout.
+ */
+const layoutPlaces = new Map<string, string>();
+const placeKey = (workspaceId: string, sessionId: string) => `${workspaceId}\u0000${sessionId}`;
+
+/** Notes that the shared layout of a worktree shows `sessionIds`; every listing parsed from now on follows it. */
+export function rememberLayoutPlaces(workspaceId: string, worktreeSlug: string | null, sessionIds: readonly string[]): void {
+  for (const sessionId of sessionIds) {
+    if (worktreeSlug) layoutPlaces.set(placeKey(workspaceId, sessionId), worktreeSlug);
+    else layoutPlaces.delete(placeKey(workspaceId, sessionId));
+  }
+}
+
+/**
  * Parses a `sessions` object into inventory rows. Never throws and never synthesises a
  * row: a row without a resolvable id, workspace, foreign target machine or boolean
  * `running` is rejected and the answer is downgraded, because a fetch that dropped rows
@@ -322,7 +337,7 @@ export function parseSessionsPayload(
     }
     seen.add(key);
     const worktree = record(row.worktree);
-    const worktreeSlug = text(worktree?.slug);
+    const worktreeSlug = text(worktree?.slug) ?? layoutPlaces.get(placeKey(workspaceId, sessionId)) ?? null;
     const cwd = text(row.cwd);
     const threadTitle = text(row.threadTitle);
     const givenName = text(row.tabName);

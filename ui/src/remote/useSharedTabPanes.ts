@@ -1,6 +1,7 @@
 import { useEffect, useRef, type Dispatch, type SetStateAction } from "react";
 
 import { stripLegacyOrdinal } from "../lib/tabTitle";
+import { rememberLayoutPlaces } from "./remoteSessionInventory";
 import { readSharedTabPanes, type SharedTabPane } from "./remoteSidebarSource";
 import type { RemoteSidebarSelection } from "./remoteSidebarLive";
 import { frameOf, type RemoteSidebarMachine } from "./useRemoteSidebarModel";
@@ -69,12 +70,19 @@ export function nameBySharedLayout<Option extends { sessionId?: string | null; s
   });
 }
 
-/** Tells `onPanes` the panes of the worktree on screen as every device orders them; none until they were read. */
+/**
+ * Tells `onPanes` the panes of the worktree on screen as every device orders them; none until they were read.
+ * `onMisplaced` runs when the layout has a session that the machine's listing names no worktree for:
+ * listings parsed from then on place it, so the list must be read again.
+ */
 export function useSharedTabPanes(
   machine: RemoteSidebarMachine | null,
   selection: RemoteSidebarSelection | null,
   onPanes: Dispatch<SetStateAction<readonly SharedTabPane[]>>,
+  onMisplaced?: () => void,
 ): void {
+  const onMisplacedRef = useRef(onMisplaced);
+  onMisplacedRef.current = onMisplaced;
   const machineRef = useRef(machine);
   machineRef.current = machine;
   const connection = machine?.fetchLike ? `${machine.machineId}\u0000${machine.connectionId ?? ""}` : null;
@@ -106,6 +114,10 @@ export function useSharedTabPanes(
         if (next === "noLayoutRoute") retryDelay = RETRY_FIRST_MS;
         if (Array.isArray(next) && !stopped) {
           retryDelay = RETRY_FIRST_MS;
+          const ids = next.map((pane) => pane.sessionId);
+          rememberLayoutPlaces(workspaceId, worktreeSlug, ids);
+          if (worktreeSlug && machineRef.current?.inventory?.entries.some((entry) =>
+            entry.worktreeSlug === null && entry.workspaceId === workspaceId && ids.includes(entry.sessionId))) onMisplacedRef.current?.();
           onPanes((shown) => (JSON.stringify(shown) === JSON.stringify(next) ? shown : next));
         }
       }

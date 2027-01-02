@@ -9702,6 +9702,7 @@ export const RemoteHostConnection: React.FC<{
     paneScreen ? sidebarMachines.find((machine) => machine.machineId === shownMachineId) ?? null : null,
     withWorktreePath(sidebarSelection, shownSection),
     setSharedTabPanes,
+    inventoryRefresher.trigger,
   );
   useRemotePaneMarks({
     machine: paneScreen ? sidebarMachines.find((machine) => machine.machineId === shownMachineId) ?? null : null,
