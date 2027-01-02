@@ -2,6 +2,7 @@ import { fireEvent, render, waitFor } from "@testing-library/react-native";
 import type { ReactElement } from "react";
 import * as ReactNative from "react-native";
 import { StyleSheet, Text, View } from "react-native";
+import { SafeAreaProvider } from "react-native-safe-area-context";
 
 import { DEFAULT_PALETTES } from "../../../ui/theme/palette";
 import { createMemoryThemeStorage, type ThemeMode } from "../../../ui/theme/storage";
@@ -33,7 +34,11 @@ import type { DraftKeyValueStore, NativeSecretStore, SupervisorFetch } from "../
 function renderWithTheme(ui: ReactElement, mode: ThemeMode = "light") {
   const storage = createMemoryThemeStorage();
   storage.write({ mode, document: null });
-  return render(<ThemeProvider storage={storage}>{ui}</ThemeProvider>);
+  return render(
+    <SafeAreaProvider initialMetrics={{ frame: { x: 0, y: 0, width: 390, height: 844 }, insets: { top: 47, left: 0, right: 0, bottom: 34 } }}>
+      <ThemeProvider storage={storage}>{ui}</ThemeProvider>
+    </SafeAreaProvider>,
+  );
 }
 
 function createMemoryStore(initial?: Record<string, string>): DraftKeyValueStore & { map: Map<string, string> } {
