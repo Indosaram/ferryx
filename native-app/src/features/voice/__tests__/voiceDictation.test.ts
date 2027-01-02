@@ -402,7 +402,7 @@ describe("VoiceDictationController", () => {
   });
 
   it("ignores stale in-flight send after forceClose and reopen without blocking or wiping new draft", async () => {
-    let resolveFirst: ((val: unknown) => void) | null = null;
+    let resolveFirst: (val: unknown) => void = () => {};
     const { controller } = setup({
       submitImpl: () =>
         new Promise((resolve) => {
@@ -430,14 +430,14 @@ describe("VoiceDictationController", () => {
     controller.toggleMic();
     expect(controller.getState().dictating).toBe(true);
 
-    resolveFirst?.({ ok: true, status: "sent" });
+    resolveFirst({ ok: true, status: "sent" });
     expect(await oldSend).toBeNull();
     expect(controller.getState().text).toBe("new draft");
     expect(controller.getState().resultLocked).toBe(false);
   });
 
   it("preserves newly queued offline messages, newer drafts, and unsurfaced retryable failures during flushOfflineQueue", async () => {
-    let releaseFirstFlush: ((val: unknown) => void) | null = null;
+    let releaseFirstFlush: (val: unknown) => void = () => {};
     let calls = 0;
     const { controller, setOnline } = setup({
       online: false,
@@ -480,7 +480,7 @@ describe("VoiceDictationController", () => {
     controller.editText("active draft");
 
     setOnline(true);
-    releaseFirstFlush?.({ ok: true, status: "sent" });
+    releaseFirstFlush({ ok: true, status: "sent" });
     await flushPromise;
 
     expect(controller.getState().text).toBe("active draft");
@@ -495,7 +495,7 @@ describe("VoiceDictationController", () => {
   });
 
   it("ignores trailing dictation partials and finals while sending or resultLocked", async () => {
-    let resolveSend: ((val: unknown) => void) | null = null;
+    let resolveSend: (val: unknown) => void = () => {};
     const { controller, dictationEngine } = setup({
       submitImpl: () =>
         new Promise((resolve) => {
@@ -516,7 +516,7 @@ describe("VoiceDictationController", () => {
     dictationEngine.callbacks?.onFinal("trailing final");
     expect(controller.getState().text).toBe("initial");
 
-    resolveSend?.({ ok: true, status: "sent" });
+    resolveSend({ ok: true, status: "sent" });
     await sendPromise;
     expect(controller.getState().text).toBe("");
 
