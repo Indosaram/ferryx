@@ -371,7 +371,16 @@ async fn a11_joint_fixture(inject_failure: bool) {
             assert_eq!(!boundary["replayGap"].is_null(), gap);
             let Message::Binary(frame) = timeout(LIMIT, replay_socket.next()).await.unwrap().unwrap().unwrap() else { panic!("replay bytes") };
             let decoded = ferryx_lib::remote::terminal_wire::decode_frame(&frame).unwrap();
-            assert!(decoded.terminal_bytes.ends_with(expected.as_bytes()));
+            // Rendered gap replays end with the formatter's closing SGR reset (draws nothing).
+            let tail = if gap {
+                decoded
+                    .terminal_bytes
+                    .strip_suffix(b"\x1b[0m")
+                    .unwrap_or(decoded.terminal_bytes)
+            } else {
+                decoded.terminal_bytes
+            };
+            assert!(tail.ends_with(expected.as_bytes()));
             let before_marker = b"A11_BEFORE";
             let includes_before = decoded.terminal_bytes.windows(before_marker.len()).any(|w| w == before_marker);
             assert_eq!(includes_before, gap, "only a full replay after a gap includes output at the cursor");

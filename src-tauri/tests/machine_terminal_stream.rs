@@ -244,7 +244,12 @@ async fn machine_streams_use_original_owner_and_ignore_mirror_focus() {
         let Message::Binary(bytes) = message(&mut gapped).await else { panic!("gap replay") };
         let decoded = ferryx_lib::remote::terminal_wire::decode_frame(&bytes).unwrap();
         assert!(decoded.terminal_bytes.starts_with(b"\x1bc"));
-        assert!(decoded.terminal_bytes.ends_with(b"A10_AFTER_GAP"));
+        // Rendered replays end with the formatter's closing SGR reset, which draws nothing.
+        let rendered = decoded
+            .terminal_bytes
+            .strip_suffix(b"\x1b[0m")
+            .unwrap_or(decoded.terminal_bytes);
+        assert!(rendered.ends_with(b"A10_AFTER_GAP"));
         let end = hub.session_sequence_range(id).unwrap().1.unwrap();
         let (mut empty, empty_boundary) = attach(&client, &base, "owner-token", target, Some(&end.to_string())).await;
         closed(&mut gapped).await;

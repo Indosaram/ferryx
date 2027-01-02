@@ -738,8 +738,15 @@ mod tests {
         hub.publish("gap-sizes", b"AFTER_GAP".to_vec()).expect("publish after gap");
         let attachment = attach(&hub, "gap-sizes", Some(0));
         assert!(attachment.snapshot.value.gap.is_some());
+        // Rendered replays end with the formatter's closing SGR reset, which draws nothing.
+        let rendered = attachment
+            .snapshot
+            .value
+            .history
+            .strip_suffix(b"\x1b[0m")
+            .unwrap_or(attachment.snapshot.value.history.as_slice());
         assert!(
-            attachment.snapshot.value.history.ends_with(b"AFTER_GAP"),
+            rendered.ends_with(b"AFTER_GAP"),
             "gap replay must end with the newest output"
         );
         let mut client = ScreenMirror::new(101, 31).unwrap();
@@ -770,8 +777,15 @@ mod tests {
         let attachment = attach(&big, "gap-sizes-big", Some(0));
         assert!(attachment.snapshot.value.gap.is_some());
         assert!(attachment.deferred.is_some());
+        // Rendered replays end with the formatter's closing SGR reset, which draws nothing.
+        let rendered = attachment
+            .snapshot
+            .value
+            .history
+            .strip_suffix(b"\x1b[0m")
+            .unwrap_or(attachment.snapshot.value.history.as_slice());
         assert!(
-            attachment.snapshot.value.history.ends_with(b"AFTER_GAP_BIG"),
+            rendered.ends_with(b"AFTER_GAP_BIG"),
             "over-budget gap replay must end with the newest output"
         );
     }
