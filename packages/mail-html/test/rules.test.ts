@@ -41,7 +41,7 @@ describe("styles", () => {
     `p{background-image:image-set("${TRACKER}.png" 1x)}`,
     `p{background-image:-webkit-image-set("${TRACKER}.png" 1x)}`,
   ])("a tracker is removed: %s", (css) => {
-    const found = block(`<style>${css}</style>`);
+    const found = block(`<p>Hello</p><style>${css}</style>`);
     expect(found).toMatchObject({ trackersBlocked: 1, trackerDomains: ["mailchimp.com"] });
     expect(found.html).not.toContain("mailchimp.com");
   });
@@ -53,20 +53,20 @@ describe("styles", () => {
     '@import/**/"https://example.com/a.css";',
     '@\\69mport "https://example.com/a.css";',
   ])("a style sheet is never a picture: %s", (css) => {
-    const { html } = block(`<style>${css} p{color:red}</style>`);
+    const { html } = block(`<p>Hello</p><style>${css} p{color:red}</style>`);
     expect(html).not.toContain("example.com");
     expect(html).toContain("p{color:red}");
   });
 
   test("what only looks like a comment stays", () => {
     const css = 'p{background:url(https://example.com/*a*/b.png)} a::before{content:"/* no */"}';
-    expect(block(`<style>${css}</style>`).html).toContain(css);
+    expect(block(`<p>Hello</p><style>${css}</style>`).html).toContain(css);
   });
 
   test("a style made to keep the page busy is done at once", () => {
     for (const piece of ["@import/*", "url(", 'url("', "\\75", "image-set("]) {
       const started = performance.now();
-      block(`<style>${piece.repeat(40_000)}</style>`);
+      block(`<p>Hello</p><style>${piece.repeat(40_000)}</style>`);
       expect(performance.now() - started).toBeLessThan(2_000);
     }
   });
