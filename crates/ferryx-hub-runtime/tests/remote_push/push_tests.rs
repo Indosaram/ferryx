@@ -1023,12 +1023,8 @@ async fn a_settled_phone_goal_sends_one_report_push_unless_the_panel_is_shown() 
     let state = gateway(dir.path());
     let mut mock = MockApns::start(StatusCode::OK, None).await;
     mock.install(&state);
-    register(
-        &state,
-        &paired_machine_device(&state),
-        &"a".repeat(64),
-        FinishedMode::Off,
-    );
+    let phone = paired_machine_device(&state);
+    register(&state, &phone, &"a".repeat(64), FinishedMode::Off);
     let notice = ReportNotice {
         goal_id: "g1".into(),
         state: ferryx_hub::supervisor::RunState::Completed,
@@ -1044,7 +1040,7 @@ async fn a_settled_phone_goal_sends_one_report_push_unless_the_panel_is_shown() 
         1,
         "exactly one POST"
     );
-    state.set_panel_visible("phone", true);
+    state.set_panel_visible(&phone, true);
     assert_eq!(
         crate::hub_runtime::push_goal_report(&state, &notice, Instant::now()).await,
         0,
@@ -1499,6 +1495,9 @@ async fn push_apns_seal_key_preferences_and_panel_presence_http_routes() {
     let (token, device) = state
         .auth_manager
         .exchange_pairing_code(&code, "iPhone")
+        .unwrap();
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
         .unwrap();
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2134,6 +2133,9 @@ async fn unsubscribe_then_resubscribe_with_same_seal_key_preserves_monotonic_sea
         .auth_manager
         .exchange_pairing_code(&code, "iPhone")
         .unwrap();
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
+        .unwrap();
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -2669,6 +2671,9 @@ async fn push_test_route_uses_push_actor_fifo_queue_with_monotonic_seal_seqs() {
     let (bearer, device) = state
         .auth_manager
         .exchange_pairing_code(&code, "iPhone")
+        .unwrap();
+    state
+        .approve_device_grant(&device.id, Vec::new(), Vec::new())
         .unwrap();
     let seal_key_b64 = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
     state
