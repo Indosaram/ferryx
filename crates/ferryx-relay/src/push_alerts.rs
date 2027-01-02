@@ -97,7 +97,10 @@ impl Bucket {
     fn refilled(self, now_ms: u64) -> Self {
         let elapsed = now_ms.saturating_sub(self.updated_ms);
         Self {
-            millitokens: self.millitokens.saturating_add(elapsed).min(BUCKET_BURST_MILLIS),
+            millitokens: self
+                .millitokens
+                .saturating_add(elapsed)
+                .min(BUCKET_BURST_MILLIS),
             updated_ms: now_ms.max(self.updated_ms),
         }
     }
@@ -115,8 +118,18 @@ impl RateLimiter {
             millitokens: BUCKET_BURST_MILLIS,
             updated_ms: now_ms,
         };
-        let m = self.machines.get(machine_id).copied().unwrap_or(initial).refilled(now_ms);
-        let a = self.accounts.get(account_id).copied().unwrap_or(initial).refilled(now_ms);
+        let m = self
+            .machines
+            .get(machine_id)
+            .copied()
+            .unwrap_or(initial)
+            .refilled(now_ms);
+        let a = self
+            .accounts
+            .get(account_id)
+            .copied()
+            .unwrap_or(initial)
+            .refilled(now_ms);
         if m.millitokens < BUCKET_COST_MILLIS || a.millitokens < BUCKET_COST_MILLIS {
             self.machines.insert(machine_id.to_string(), m);
             self.accounts.insert(account_id.to_string(), a);
@@ -124,11 +137,17 @@ impl RateLimiter {
         }
         self.machines.insert(
             machine_id.to_string(),
-            Bucket { millitokens: m.millitokens - BUCKET_COST_MILLIS, ..m },
+            Bucket {
+                millitokens: m.millitokens - BUCKET_COST_MILLIS,
+                ..m
+            },
         );
         self.accounts.insert(
             account_id.to_string(),
-            Bucket { millitokens: a.millitokens - BUCKET_COST_MILLIS, ..a },
+            Bucket {
+                millitokens: a.millitokens - BUCKET_COST_MILLIS,
+                ..a
+            },
         );
         for map in [&mut self.machines, &mut self.accounts] {
             if map.len() > BUCKET_PRUNE_THRESHOLD {
@@ -172,7 +191,9 @@ pub fn validate_sealed_envelope(
 fn validate_token(token: &str) -> Result<(), &'static str> {
     if token.is_empty()
         || token.len() > MAX_TOKEN_BYTES
-        || token.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        || token
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
     {
         return Err("INVALID_TOKEN");
     }
@@ -221,12 +242,23 @@ impl PushAlertService {
     ) -> PushAlertAck {
         let request_id = request.request_id.clone();
         if !self.sender.is_configured() {
-            return ack(request_id, PushAlertOutcome::Unavailable, Some("PUSH_UNAVAILABLE"));
+            return ack(
+                request_id,
+                PushAlertOutcome::Unavailable,
+                Some("PUSH_UNAVAILABLE"),
+            );
         }
         let Some(gateway) = gateway else {
-            return ack(request_id, PushAlertOutcome::Unavailable, Some("PUSH_UNAVAILABLE"));
+            return ack(
+                request_id,
+                PushAlertOutcome::Unavailable,
+                Some("PUSH_UNAVAILABLE"),
+            );
         };
-        let account_id = match gateway.enrolled_machine_owner(machine_id.clone(), public_key).await {
+        let account_id = match gateway
+            .enrolled_machine_owner(machine_id.clone(), public_key)
+            .await
+        {
             Ok(MachineEnrollment::Enrolled { user_id }) => user_id,
             Ok(MachineEnrollment::NotEnrolled) => {
                 return ack(request_id, PushAlertOutcome::Refused, Some("NOT_ENROLLED"));
@@ -236,7 +268,11 @@ impl PushAlertService {
             }
             Err(error) => {
                 tracing::warn!(%error, "push alert enrollment check failed");
-                return ack(request_id, PushAlertOutcome::Unavailable, Some("ACCOUNT_UNAVAILABLE"));
+                return ack(
+                    request_id,
+                    PushAlertOutcome::Unavailable,
+                    Some("ACCOUNT_UNAVAILABLE"),
+                );
             }
         };
         if let Err(code) = validate_token(&request.token) {
@@ -246,8 +282,16 @@ impl PushAlertService {
             Ok(envelope) => envelope,
             Err(code) => return ack(request_id, PushAlertOutcome::Refused, Some(code)),
         };
-        if !self.limiter.lock().allow(&machine_id, &account_id, self.clock.now_ms()) {
-            return ack(request_id, PushAlertOutcome::RateLimited, Some("RATE_LIMITED"));
+        if !self
+            .limiter
+            .lock()
+            .allow(&machine_id, &account_id, self.clock.now_ms())
+        {
+            return ack(
+                request_id,
+                PushAlertOutcome::RateLimited,
+                Some("RATE_LIMITED"),
+            );
         }
         match self
             .sender
@@ -262,9 +306,11 @@ impl PushAlertService {
         {
             SealedAlertOutcome::Delivered => ack(request_id, PushAlertOutcome::Delivered, None),
             SealedAlertOutcome::Gone => ack(request_id, PushAlertOutcome::Gone, None),
-            SealedAlertOutcome::RateLimited => {
-                ack(request_id, PushAlertOutcome::RateLimited, Some("PROVIDER_RATE_LIMITED"))
-            }
+            SealedAlertOutcome::RateLimited => ack(
+                request_id,
+                PushAlertOutcome::RateLimited,
+                Some("PROVIDER_RATE_LIMITED"),
+            ),
             SealedAlertOutcome::Unavailable(code) => {
                 ack(request_id, PushAlertOutcome::Unavailable, Some(code))
             }
@@ -337,10 +383,16 @@ mod tests {
         assert!(validate_sealed_envelope(&valid_envelope()).is_ok());
         let mut with_cleartext = valid_envelope();
         with_cleartext["title"] = serde_json::json!("leaked");
-        assert_eq!(validate_sealed_envelope(&with_cleartext), Err("INVALID_ENVELOPE"));
+        assert_eq!(
+            validate_sealed_envelope(&with_cleartext),
+            Err("INVALID_ENVELOPE")
+        );
         let mut oversized = valid_envelope();
         oversized["ct"] = serde_json::json!("A".repeat(MAX_ENVELOPE_BYTES));
-        assert_eq!(validate_sealed_envelope(&oversized), Err("ENVELOPE_TOO_LARGE"));
+        assert_eq!(
+            validate_sealed_envelope(&oversized),
+            Err("ENVELOPE_TOO_LARGE")
+        );
     }
 
     #[test]
@@ -349,10 +401,22 @@ mod tests {
         for _ in 0..30 {
             assert!(rl.allow("m1", "acct-1", 10_000));
         }
-        assert!(!rl.allow("m1", "acct-1", 10_000), "31st in burst is refused");
-        assert!(!rl.allow("m2", "acct-1", 10_000), "account bucket is shared across machines");
-        assert!(!rl.allow("m1", "acct-1", 10_999), "under 1s has not refilled a token");
-        assert!(rl.allow("m1", "acct-1", 11_000), "1s refills 1 token (60/min)");
+        assert!(
+            !rl.allow("m1", "acct-1", 10_000),
+            "31st in burst is refused"
+        );
+        assert!(
+            !rl.allow("m2", "acct-1", 10_000),
+            "account bucket is shared across machines"
+        );
+        assert!(
+            !rl.allow("m1", "acct-1", 10_999),
+            "under 1s has not refilled a token"
+        );
+        assert!(
+            rl.allow("m1", "acct-1", 11_000),
+            "1s refills 1 token (60/min)"
+        );
         assert!(!rl.allow("m1", "acct-1", 11_000));
     }
 
@@ -365,7 +429,9 @@ mod tests {
         let clock = Arc::new(FakeClock(AtomicU64::new(1_000)));
         let svc = PushAlertService::with_limits(sender.clone(), clock, 4);
         let dir = tempfile::tempdir().unwrap();
-        let mailer = Arc::new(ferryx_account::mailer::FileMailer::with_dir(dir.path().join("m")));
+        let mailer = Arc::new(ferryx_account::mailer::FileMailer::with_dir(
+            dir.path().join("m"),
+        ));
         let account = Arc::new(ferryx_account::service::AccountState::new(
             dir.path(),
             "https://a.test",

@@ -950,14 +950,13 @@ fn decode_record_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, Recor
             // `Operation`'s wire deserializer enforces UUID `requestId`; internal or test callers
             // that recorded a non-UUID `request_id` directly through `journal.begin(...)` must
             // still round-trip cleanly just as the previous in-memory store allowed.
-            let value: serde_json::Value =
-                serde_json::from_str(&operation_json).map_err(|_| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        10,
-                        rusqlite::types::Type::Text,
-                        Box::new(orig_err),
-                    )
-                })?;
+            let value: serde_json::Value = serde_json::from_str(&operation_json).map_err(|_| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    10,
+                    rusqlite::types::Type::Text,
+                    Box::new(orig_err),
+                )
+            })?;
             let state = value.get("state").and_then(serde_json::Value::as_str);
             let stored_req = value
                 .get("requestId")

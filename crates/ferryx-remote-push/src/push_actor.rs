@@ -285,10 +285,7 @@ impl PushActorInner {
                         log_context,
                         done,
                     } => {
-                        let outcome = state
-                            .push_service()
-                            .dispatch_prepared_push(&prepared)
-                            .await;
+                        let outcome = state.push_service().dispatch_prepared_push(&prepared).await;
                         if let SendOutcome::Failed(ref error) = outcome {
                             tracing::warn!("{log_context} failed: {error}");
                         }
@@ -1930,7 +1927,11 @@ async fn handle_acknowledge_session(
             {
                 continue;
             }
-            for sub in state.push_service().store.subscriptions_for_device(&device_id) {
+            for sub in state
+                .push_service()
+                .store
+                .subscriptions_for_device(&device_id)
+            {
                 match state
                     .push_service()
                     .prepare_clear_payload(apns_sender.as_ref(), &sub, &skey)
@@ -2066,7 +2067,9 @@ mod tests {
             Ok(RelayPushOutcome::Gone),
         ]));
         push.set_relay_push(relay.clone());
-        push.store.subscribe_fcm("dev-1", "fcm-tok-1", true).unwrap();
+        push.store
+            .subscribe_fcm("dev-1", "fcm-tok-1", true)
+            .unwrap();
         let state: Arc<dyn PushGatewayView> = Arc::new(MockGateway {
             push: Arc::clone(&push),
         });
@@ -2074,19 +2077,23 @@ mod tests {
         let sub = push.store.subscriptions_for_device("dev-1").remove(0);
 
         // No seal key => refused locally, nothing sent to relay, token kept.
-        let outcome = actor.send_test_push(&state, sub.clone(), test_notif("test")).await;
+        let outcome = actor
+            .send_test_push(&state, sub.clone(), test_notif("test"))
+            .await;
         assert!(matches!(outcome, SendOutcome::Failed(_)));
         assert!(relay.seen.lock().is_empty());
         assert_eq!(push.store.fcm_for_device("dev-1").len(), 1);
 
         // Add seal key: typed relay error keeps token; Gone removes it.
-        let key_b64 = base64::Engine::encode(
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-            [7u8; 32],
-        );
-        push.store.set_device_seal_key("dev-1", Some(key_b64)).unwrap();
+        let key_b64 =
+            base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, [7u8; 32]);
+        push.store
+            .set_device_seal_key("dev-1", Some(key_b64))
+            .unwrap();
 
-        let outcome = actor.send_test_push(&state, sub.clone(), test_notif("test")).await;
+        let outcome = actor
+            .send_test_push(&state, sub.clone(), test_notif("test"))
+            .await;
         assert!(matches!(outcome, SendOutcome::Failed(_)));
         assert_eq!(push.store.fcm_for_device("dev-1").len(), 1);
 
@@ -2111,10 +2118,8 @@ mod tests {
         *relay.first_release.lock().await = Some(release_rx);
         push.set_relay_push(relay.clone());
 
-        let key_b64 = base64::Engine::encode(
-            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
-            [9u8; 32],
-        );
+        let key_b64 =
+            base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, [9u8; 32]);
         push.store
             .subscribe_fcm_with_options("dev-order", "fcm-ord", true, None, Some(Some(key_b64)))
             .unwrap();
@@ -2128,13 +2133,21 @@ mod tests {
             let actor = Arc::clone(&actor);
             let state = Arc::clone(&state);
             let sub = sub.clone();
-            async move { actor.send_test_push(&state, sub, test_notif("decision")).await }
+            async move {
+                actor
+                    .send_test_push(&state, sub, test_notif("decision"))
+                    .await
+            }
         });
         started_rx.await.unwrap();
         let second = tokio::spawn({
             let actor = Arc::clone(&actor);
             let state = Arc::clone(&state);
-            async move { actor.send_test_push(&state, sub, test_notif("finished")).await }
+            async move {
+                actor
+                    .send_test_push(&state, sub, test_notif("finished"))
+                    .await
+            }
         });
         // While first is blocked in flight, second must not have reached the relay yet.
         assert_eq!(relay.seen.lock().len(), 1);

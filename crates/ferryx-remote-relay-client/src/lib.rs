@@ -33,10 +33,10 @@ use ferryx_remote_core::relay_protocol::{
     PUSH_ALERT_CAPABILITY, ROUTE_EPOCH_HEADER, SUPERVISOR_LEASE_CAPABILITY,
     SUPERVISOR_LEASE_V2_CAPABILITY, WS_BRIDGE_VERSION,
 };
+use ferryx_remote_core::relay_routes::{is_valid_node_id, CONTROL_NODE_ID, MAX_SAFE_JS_INTEGER};
 use ferryx_remote_push::push::{
     RelayPushError, RelayPushOutcome, RelayPushPlatform, RelayPushRequest, RelayPushSender,
 };
-use ferryx_remote_core::relay_routes::{is_valid_node_id, CONTROL_NODE_ID, MAX_SAFE_JS_INTEGER};
 use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
 use std::path::PathBuf;
@@ -358,7 +358,10 @@ fn parse_push_alert_ack(text: &str) -> Option<PushAlertAck> {
 
 #[async_trait::async_trait]
 impl RelayPushSender for RelayClient {
-    async fn send_push(&self, request: RelayPushRequest) -> Result<RelayPushOutcome, RelayPushError> {
+    async fn send_push(
+        &self,
+        request: RelayPushRequest,
+    ) -> Result<RelayPushOutcome, RelayPushError> {
         let wire = PushAlertSend {
             request_id: uuid::Uuid::new_v4().to_string(),
             platform: match request.platform {

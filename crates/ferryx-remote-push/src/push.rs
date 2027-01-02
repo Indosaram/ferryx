@@ -989,7 +989,12 @@ impl PushStore {
             );
         }
         apns.insert(token.to_string(), sub);
-        apply_seal_key_update(device_id, normalized_seal_key, &mut seal_keys, &mut seal_seqs);
+        apply_seal_key_update(
+            device_id,
+            normalized_seal_key,
+            &mut seal_keys,
+            &mut seal_seqs,
+        );
 
         if *apns != prev_apns || *seal_keys != prev_keys || *seal_seqs != prev_seqs {
             if let Err(error) = self.persist_locked(&apns, &fcm, &muted, &seal_keys, &seal_seqs) {
@@ -1063,7 +1068,12 @@ impl PushStore {
             );
         }
         fcm.insert(token.to_string(), sub);
-        apply_seal_key_update(device_id, normalized_seal_key, &mut seal_keys, &mut seal_seqs);
+        apply_seal_key_update(
+            device_id,
+            normalized_seal_key,
+            &mut seal_keys,
+            &mut seal_seqs,
+        );
 
         if *fcm != prev_fcm || *seal_keys != prev_keys || *seal_seqs != prev_seqs {
             if let Err(error) = self.persist_locked(&apns, &fcm, &muted, &seal_keys, &seal_seqs) {
@@ -1298,7 +1308,10 @@ pub enum RelayPushError {
 /// socket.
 #[async_trait::async_trait]
 pub trait RelayPushSender: Send + Sync {
-    async fn send_push(&self, request: RelayPushRequest) -> Result<RelayPushOutcome, RelayPushError>;
+    async fn send_push(
+        &self,
+        request: RelayPushRequest,
+    ) -> Result<RelayPushOutcome, RelayPushError>;
 }
 
 pub type SharedRelayPush = Arc<dyn RelayPushSender>;
@@ -1453,13 +1466,7 @@ impl PushService {
         let seq = self.allocate_seal_seq(device_id).await?;
         let id = uuid::Uuid::new_v4().to_string();
         ferryx_remote_core::push_seal::seal_push_envelope(
-            &key,
-            device_id,
-            &id,
-            kind,
-            seq,
-            &wire_skey,
-            plaintext,
+            &key, device_id, &id, kind, seq, &wire_skey, plaintext,
         )
         .map_err(|error| format!("push sealing failed: {error}"))
     }

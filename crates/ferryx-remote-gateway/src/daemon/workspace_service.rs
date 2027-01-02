@@ -487,8 +487,7 @@ impl DaemonWorkspaceService {
                         candidate.workspaces.remove(&id);
                         candidate.ownership.remove(&id);
                         if let Some(raw) = candidate.worktree_observations.remove(&id) {
-                            if let Some(rev) =
-                                workspace_catalog::parse_worktree_observation(&raw).0
+                            if let Some(rev) = workspace_catalog::parse_worktree_observation(&raw).0
                             {
                                 max_removed_wt_rev = max_removed_wt_rev.max(rev.0);
                             }

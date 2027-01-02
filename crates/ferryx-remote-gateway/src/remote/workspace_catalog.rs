@@ -24,9 +24,7 @@ pub struct CatalogRow {
 /// - Legacy format (v1 / older v2): `"<digest>"` -> `(None, digest)`
 pub fn parse_worktree_observation(raw: &str) -> (Option<Epoch>, &str) {
     if let Some((rev_str, digest)) = raw.split_once(':') {
-        if !rev_str.is_empty()
-            && rev_str.bytes().all(|b| b.is_ascii_digit())
-            && !digest.is_empty()
+        if !rev_str.is_empty() && rev_str.bytes().all(|b| b.is_ascii_digit()) && !digest.is_empty()
         {
             if let Ok(rev) = rev_str.parse::<u64>() {
                 return (Some(Epoch(rev)), digest);
@@ -291,7 +289,10 @@ mod tests {
     fn worktree_observation_encoding_roundtrips_and_parses_legacy_bare_digests() {
         use crate::scoped_contracts::Epoch;
 
-        assert_eq!(super::parse_worktree_observation("digest"), (None, "digest"));
+        assert_eq!(
+            super::parse_worktree_observation("digest"),
+            (None, "digest")
+        );
         assert_eq!(
             super::parse_worktree_observation("deadbeef0123"),
             (None, "deadbeef0123")
@@ -323,15 +324,21 @@ mod tests {
 
         catalog.revision = Epoch(6);
         assert_eq!(
-            catalog.next_worktree_revision_after_mutation("missing").unwrap(),
+            catalog
+                .next_worktree_revision_after_mutation("missing")
+                .unwrap(),
             Epoch(6)
         );
         assert_eq!(
-            catalog.next_worktree_revision_after_mutation("legacy").unwrap(),
+            catalog
+                .next_worktree_revision_after_mutation("legacy")
+                .unwrap(),
             Epoch(6)
         );
         assert_eq!(
-            catalog.next_worktree_revision_after_mutation("modern").unwrap(),
+            catalog
+                .next_worktree_revision_after_mutation("modern")
+                .unwrap(),
             Epoch(11)
         );
 

@@ -12717,15 +12717,21 @@ pub(crate) mod tests {
 
         let (acks, mut answers) = mpsc::channel(4);
         // Slow send starts first and waits; a fast dead-token send overtakes it without blocking.
-        assert!(state.start_push_alert("owned-machine", make("slow", "slow-tok"), &acks).is_none());
+        assert!(state
+            .start_push_alert("owned-machine", make("slow", "slow-tok"), &acks)
+            .is_none());
         entered.notified().await;
-        assert!(state.start_push_alert("owned-machine", make("dead", "dead-tok"), &acks).is_none());
+        assert!(state
+            .start_push_alert("owned-machine", make("dead", "dead-tok"), &acks)
+            .is_none());
         let first = answers.recv().await.unwrap();
         assert_eq!(first.request_id, "dead");
         assert_eq!(first.outcome, PushAlertOutcome::Gone);
 
         // Unenrolled machine is refused without waiting on the slow provider call.
-        assert!(state.start_push_alert("unenrolled-machine", make("bad", "dead-tok"), &acks).is_none());
+        assert!(state
+            .start_push_alert("unenrolled-machine", make("bad", "dead-tok"), &acks)
+            .is_none());
         let refused = answers.recv().await.unwrap();
         assert_eq!(refused.request_id, "bad");
         assert_eq!(refused.outcome, PushAlertOutcome::Refused);

@@ -314,7 +314,9 @@ fn classify_streamable_file(
     canonical: &Path,
     rel_path: String,
 ) -> Result<OpenedStreamFile, WorktreeFileReadError> {
-    let meta = file.metadata().map_err(|_| WorktreeFileReadError::NotFound)?;
+    let meta = file
+        .metadata()
+        .map_err(|_| WorktreeFileReadError::NotFound)?;
     if !meta.is_file() {
         return Err(WorktreeFileReadError::NotFound);
     }
@@ -596,9 +598,10 @@ pub async fn serve_stream_response(
             let want = st.remaining.min(limits::STREAM_CHUNK_BYTES as u64) as usize;
             let file = Arc::clone(&st.file);
             let offset = st.offset;
-            let chunk = ferryx_foundation::task::spawn_blocking(move || read_chunk(&file, offset, want))
-                .await
-                .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+            let chunk =
+                ferryx_foundation::task::spawn_blocking(move || read_chunk(&file, offset, want))
+                    .await
+                    .unwrap_or_else(|e| Err(std::io::Error::other(e)));
             match chunk {
                 Ok(buf) if buf.is_empty() => {
                     st._permit.take();

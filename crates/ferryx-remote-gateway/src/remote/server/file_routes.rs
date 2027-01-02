@@ -544,8 +544,7 @@ fn open_stream_under_root(
             if canonical_live != canonical_root
                 && wfr::path_starts_with(&canonical_live, &canonical_root)
             {
-                let from_cwd =
-                    wfs::open_stream_in_root(root, aliases, Some(&canonical_live), path);
+                let from_cwd = wfs::open_stream_in_root(root, aliases, Some(&canonical_live), path);
                 if !matches!(from_cwd, Err(wfr::WorktreeFileReadError::NotFound)) {
                     return from_cwd;
                 }
