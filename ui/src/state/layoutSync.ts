@@ -2038,10 +2038,16 @@ export function mergeLayouts({
     // Also where the owner puts that session, under whatever id it has now.
     .flatMap(({ leafId, session }) => [...(SHARED_LEAF_IDS.has(leafId) ? [] : [leafId]), `${OWNER_PANE_PREFIX}${session}`])
     .filter((id) => !mineLeafIds.has(id)));
+  // A browser, file or other non-session pane has no session id: when this window had its leaf and it is gone here,
+  // it stays closed even if another desktop moved that leaf to another tab.
+  const closedPaneLeafIds = new Set([...hadLeaves.values()]
+    .filter((leaf) => Boolean(leaf.paneKind) && !SHARED_LEAF_IDS.has(leaf.leafId) && !mineLeafIds.has(leaf.leafId))
+    .map((leaf) => leaf.leafId));
   // One that is still here was not closed, whatever id the document has for it: its session can have had
   // another place before, and the owner gave it a new id since.
   const closedHere = (key: string, leaf: SharedLeaf) => !mineLeaves.has(key)
     && ((contested.has(key) ? won : hadLeaves).has(key) || closedSessions.has(sessionOf(leaf))
+      || (Boolean(leaf.paneKind) && closedPaneLeafIds.has(leaf.leafId))
       || (closedLeafIds.has(leaf.leafId) && !hadLeaves.has(key) && Boolean(sessionOf(leaf)) && !hadSessions.has(sessionOf(leaf))));
 
   /** This window's leaf where it says more than the document's: a change here, or a missing id. */
