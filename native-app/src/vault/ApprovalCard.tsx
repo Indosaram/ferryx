@@ -1,8 +1,9 @@
 import { type NavigationProp, useNavigation } from "@react-navigation/native";
 import { type ReactNode, useEffect, useState } from "react";
-import { AccessibilityInfo, ScrollView, StyleSheet, useWindowDimensions, View } from "react-native";
+import { AccessibilityInfo, Platform, ScrollView, StyleSheet, useWindowDimensions, View } from "react-native";
 import Animated, { FadeInUp } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { FullWindowOverlay } from "react-native-screens";
 
 import { strings } from "../strings";
 import { Button, ErrorNote, haptic, Icon, IconButton, radius, RowGroup, space, SwitchRow, Text, Touch, useTheme } from "../ui";
@@ -16,6 +17,10 @@ const say = strings.vault;
 const DURATIONS = [300, 900, 3600, 14400, 86400] as const;
 const USES = [1, 5, 20, 100] as const;
 const CARD_WIDTH = 520;
+
+/** An iPhone presents a sheet above every other view of the app, so the card needs its own place over them. */
+const Above = ({ children }: { children: ReactNode }) =>
+  Platform.OS === "ios" ? <FullWindowOverlay unstable_accessibilityContainerViewIsModal={false}>{children}</FullWindowOverlay> : children;
 
 export type ApprovalCardProps = {
   vault: Vault;
@@ -66,90 +71,94 @@ export function ApprovalCard({ vault, approval, more, accepted }: ApprovalCardPr
   const look = { backgroundColor: colors.surface, borderColor: colors.border };
   if (small) {
     return (
-      <View pointerEvents="box-none" style={[styles.place, place]}>
-        <Touch testID="vault-approval-small" onPress={() => setSmall(false)} style={[styles.card, styles.small, look]}>
-          <Icon name="lock" color="link" />
-          <Text numberOfLines={1} style={styles.fill}>
-            {title}
-          </Text>
-          <Icon name="expand" size={18} color="textSecondary" />
-        </Touch>
-      </View>
+      <Above>
+        <View pointerEvents="box-none" style={[styles.place, place]}>
+          <Touch testID="vault-approval-small" onPress={() => setSmall(false)} style={[styles.card, styles.small, look]}>
+            <Icon name="lock" color="link" />
+            <Text numberOfLines={1} style={styles.fill}>
+              {title}
+            </Text>
+            <Icon name="expand" size={18} color="textSecondary" />
+          </Touch>
+        </View>
+      </Above>
     );
   }
   return (
-    <View pointerEvents="box-none" style={[styles.place, place]}>
-      <Animated.View entering={FadeInUp.duration(200)} role="alertdialog" aria-label={title} testID="vault-approval" style={[styles.card, look, { maxHeight: height - place.top - insets.bottom - space.s }]}>
-        <ScrollView bounces={false} contentContainerStyle={styles.body}>
-          <View style={styles.head}>
-            <View style={styles.fill}>
-              <Text variant="caption" color="textSecondary">
-                {say.computer(vault.name)}
-              </Text>
-              <Text testID="vault-approval-title" variant="headline" accessibilityRole="header">
-                {title}
-              </Text>
-            </View>
-            <IconButton testID="vault-approval-minimize" icon="close" label={say.minimize} color="textSecondary" onPress={() => setSmall(true)} />
-          </View>
-          <View style={styles.words}>
-            <Text variant="secondary" color="textSecondary">
-              {purposeText(approval)}
-            </Text>
-            {"reason" in kind && kind.reason ? <Text variant="secondary">{say.reason(kind.reason)}</Text> : null}
-            {requester !== approval.principal ? <Detail label={say.details.from}>{approval.principal}</Detail> : null}
-            {purpose?.kind === "exec" ? (
-              <>
-                <Detail label={say.details.program}>{purpose.programPath}</Detail>
-                {purpose.programSha256 ? <Detail label={say.details.hash}>{purpose.programSha256.slice(0, 12)}</Detail> : null}
-                {purpose.argv?.length ? <Detail label={say.details.command}>{purpose.argv.join(" ")}</Detail> : null}
-              </>
-            ) : null}
-            {purpose?.kind === "http" ? (
-              <>
-                <Detail label={say.details.hosts}>{purpose.hostAllow.join(", ") || say.details.none}</Detail>
-                <Detail label={say.details.header}>{purpose.headerName}</Detail>
-              </>
-            ) : null}
-            {interpreter ? (
-              <View style={styles.warning}>
-                <Icon name="alert" color="danger" size={20} />
-                <Text variant="secondary" color="danger" style={styles.fill}>
-                  {say.interpreter}
+    <Above>
+      <View pointerEvents="box-none" style={[styles.place, place]}>
+        <Animated.View entering={FadeInUp.duration(200)} role="alertdialog" aria-label={title} testID="vault-approval" style={[styles.card, look, { maxHeight: height - place.top - insets.bottom - space.s }]}>
+          <ScrollView bounces={false} contentContainerStyle={styles.body}>
+            <View style={styles.head}>
+              <View style={styles.fill}>
+                <Text variant="caption" color="textSecondary">
+                  {say.computer(vault.name)}
+                </Text>
+                <Text testID="vault-approval-title" variant="headline" accessibilityRole="header">
+                  {title}
                 </Text>
               </View>
-            ) : null}
-            {more > 0 ? (
-              <Text testID="vault-approval-more" variant="caption" color="textSecondary">
-                {say.waiting(more)}
-              </Text>
-            ) : null}
-          </View>
-          {accepted && kind.kind !== "need" && kind.kind !== "list_items" ? (
-            <View>
-              <RowGroup>
-                {interpreter ? <SwitchRow testID="vault-interpreter" title={say.interpreterAllow} on={interpreterApproved} disabled={busy !== null} onChange={setInterpreterApproved} /> : null}
-                {purpose ? <Choice testID="vault-uses" label={say.uses} value={maxUses} options={USES.map((value) => ({ value, label: value === 1 ? say.usesOnce : say.usesUpTo(value) }))} onChange={setMaxUses} /> : null}
-                <Choice testID="vault-duration" label={say.duration} value={ttlSeconds} options={DURATIONS.map((value) => ({ value, label: say.durations[value] }))} onChange={setTtlSeconds} />
-              </RowGroup>
+              <IconButton testID="vault-approval-minimize" icon="close" label={say.minimize} color="textSecondary" onPress={() => setSmall(true)} />
             </View>
-          ) : null}
-          {error ? <ErrorNote message={error} /> : null}
-          {accepted ? null : <Setup vault={vault} />}
-          <View style={styles.actions}>
-            <Button testID="vault-reject" label={say.reject} busy={busy === "reject"} disabled={busy !== null} onPress={() => void decide("reject")} />
-            {!accepted ? null : kind.kind === "need" ? (
-              <Button testID="vault-answer" kind="primary" label={say.enter} disabled={busy !== null} onPress={() => { setSmall(true); navigation.navigate("VaultNeed", { machine: vault.machine, approval: approval.id }); }} />
-            ) : (
-              <Button testID="vault-approve" kind="primary" label={say.approve} busy={busy === "approve"} disabled={busy !== null || (interpreter && !interpreterApproved)} onPress={() => void decide("approve")} />
-            )}
-          </View>
-          <Text variant="caption" color="textSecondary" style={styles.words}>
-            {say.presence}
-          </Text>
-        </ScrollView>
-      </Animated.View>
-    </View>
+            <View style={styles.words}>
+              <Text variant="secondary" color="textSecondary">
+                {purposeText(approval)}
+              </Text>
+              {"reason" in kind && kind.reason ? <Text variant="secondary">{say.reason(kind.reason)}</Text> : null}
+              {requester !== approval.principal ? <Detail label={say.details.from}>{approval.principal}</Detail> : null}
+              {purpose?.kind === "exec" ? (
+                <>
+                  <Detail label={say.details.program}>{purpose.programPath}</Detail>
+                  {purpose.programSha256 ? <Detail label={say.details.hash}>{purpose.programSha256.slice(0, 12)}</Detail> : null}
+                  {purpose.argv?.length ? <Detail label={say.details.command}>{purpose.argv.join(" ")}</Detail> : null}
+                </>
+              ) : null}
+              {purpose?.kind === "http" ? (
+                <>
+                  <Detail label={say.details.hosts}>{purpose.hostAllow.join(", ") || say.details.none}</Detail>
+                  <Detail label={say.details.header}>{purpose.headerName}</Detail>
+                </>
+              ) : null}
+              {interpreter ? (
+                <View style={styles.warning}>
+                  <Icon name="alert" color="danger" size={20} />
+                  <Text variant="secondary" color="danger" style={styles.fill}>
+                    {say.interpreter}
+                  </Text>
+                </View>
+              ) : null}
+              {more > 0 ? (
+                <Text testID="vault-approval-more" variant="caption" color="textSecondary">
+                  {say.waiting(more)}
+                </Text>
+              ) : null}
+            </View>
+            {accepted && kind.kind !== "need" && kind.kind !== "list_items" ? (
+              <View>
+                <RowGroup>
+                  {interpreter ? <SwitchRow testID="vault-interpreter" title={say.interpreterAllow} on={interpreterApproved} disabled={busy !== null} onChange={setInterpreterApproved} /> : null}
+                  {purpose ? <Choice testID="vault-uses" label={say.uses} value={maxUses} options={USES.map((value) => ({ value, label: value === 1 ? say.usesOnce : say.usesUpTo(value) }))} onChange={setMaxUses} /> : null}
+                  <Choice testID="vault-duration" label={say.duration} value={ttlSeconds} options={DURATIONS.map((value) => ({ value, label: say.durations[value] }))} onChange={setTtlSeconds} />
+                </RowGroup>
+              </View>
+            ) : null}
+            {error ? <ErrorNote message={error} /> : null}
+            {accepted ? null : <Setup vault={vault} />}
+            <View style={styles.actions}>
+              <Button testID="vault-reject" label={say.reject} busy={busy === "reject"} disabled={busy !== null} onPress={() => void decide("reject")} />
+              {!accepted ? null : kind.kind === "need" ? (
+                <Button testID="vault-answer" kind="primary" label={say.enter} disabled={busy !== null} onPress={() => navigation.navigate("VaultNeed", { machine: vault.machine, approval: approval.id })} />
+              ) : (
+                <Button testID="vault-approve" kind="primary" label={say.approve} busy={busy === "approve"} disabled={busy !== null || (interpreter && !interpreterApproved)} onPress={() => void decide("approve")} />
+              )}
+            </View>
+            <Text variant="caption" color="textSecondary" style={styles.words}>
+              {say.presence}
+            </Text>
+          </ScrollView>
+        </Animated.View>
+      </View>
+    </Above>
   );
 }
 

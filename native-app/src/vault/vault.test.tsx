@@ -158,6 +158,7 @@ test("a needed secret is entered as a new item, and the value is gone from the f
   const { phone, secure, answers } = await open({ requests: [wire(NEED)] });
   await press("vault-answer");
   await phone.settled();
+  expect(screen.queryByTestId("vault-approval")).toBeNull();
   expect(screen.getByTestId("vault-need-title").props.value).toBe("Stripe");
   expect(screen.getByTestId("vault-need-value").props.secureTextEntry).toBe(true);
   await fireEvent.changeText(screen.getByTestId("vault-need-value"), "sk_live");

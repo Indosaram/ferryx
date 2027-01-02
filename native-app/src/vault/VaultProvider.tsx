@@ -15,6 +15,7 @@ import type { Listing } from "./wire";
 /** The vault of one connected computer. */
 export type Vault = { machine: string; name: string; approvals: Approvals; listing: Listing | null; connected: boolean };
 
+const NO_ROUTES: readonly { name: string; params?: object }[] = [];
 const VaultContext = createContext<readonly Vault[]>([]);
 
 /** The vault of a computer, or null while it is not connected. */
@@ -28,7 +29,7 @@ export function VaultProvider({ children, secure = phoneSecure }: { children: Re
   const { data } = useAccount();
   const { machines } = useRosterState();
   const key = useMemo(() => createApproverKey(data, secure), [data, secure]);
-  const open = useOpenMachine();
+  const { open, answering } = useFront();
   const [vaults, setVaults] = useState<readonly Vault[]>([]);
   const own = usePhoneData((stored) => stored.preference("vaultApprover")?.id ?? null);
 
@@ -46,7 +47,7 @@ export function VaultProvider({ children, secure = phoneSecure }: { children: Re
     <VaultContext.Provider value={vaults}>
       {children}
       {machines.map((machine) => (machine.target && machine.phase ? <Watch key={machine.key} machine={machine} target={machine.target} approverKey={key} open={machine.key === open} report={report} /> : null))}
-      {first ? (
+      {first && !answering ? (
         // Another request starts from the safe answers, never from those of the one before.
         <ApprovalCard key={`${first.vault.machine} ${first.approval.id}`} {...first} more={waiting.length - 1} accepted={own !== null && first.vault.listing!.approvers.includes(own)} />
       ) : null}
@@ -76,13 +77,13 @@ function Watch({ machine: { key: machine, name }, target, approverKey, open, rep
   return null;
 }
 
-/** The computer whose screen, or a screen opened from it, is in front. */
-function useOpenMachine(): string | null {
+/** The computer whose screen, or a screen opened from it, is in front, and whether the form for a needed secret is. */
+function useFront(): { open: string | null; answering: boolean } {
   const navigation = useContext(NavigationContainerRefContext);
   const subscribe = useCallback((listener: () => void) => navigation?.addListener("state", listener) ?? (() => {}), [navigation]);
-  return useSyncExternalStore(subscribe, () => {
-    const routes = (navigation?.isReady() && navigation.getRootState()?.routes) || [];
+  const routes = useSyncExternalStore(subscribe, () => (navigation?.isReady() && navigation.getRootState()?.routes) || NO_ROUTES);
+  return useMemo(() => {
     const named = routes.map(({ params }) => (params as { machine?: unknown } | undefined)?.machine).filter((machine) => typeof machine === "string");
-    return named.at(-1) ?? null;
-  });
+    return { open: named.at(-1) ?? null, answering: routes.at(-1)?.name === "VaultNeed" };
+  }, [routes]);
 }
