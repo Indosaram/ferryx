@@ -5,6 +5,7 @@ import { ACCOUNT_SESSION_CHANGED_EVENT } from "../remote/accountSession";
 import type { RegisteredProject } from "./tauri";
 import type { SshHost } from "./sshHosts";
 import { remoteHostStore, remoteHostKey } from "../state/remoteHostStore";
+import type { HostReachability, PairedHostReachabilityView } from "./pairedHostReachability";
 import { useAccountProjects, type AccountProjects } from "./useAccountProjects";
 
 const proHostId = remoteHostKey("https://relay.ferryx.dev", "machine-pro-acct");
@@ -41,6 +42,8 @@ const sshHosts: SshHost[] = [
 
 const mocks = vi.hoisted(() => ({
   dropInventoryReads: vi.fn(),
+  noteHostReturned: vi.fn(),
+  reachability: { entry: null as HostReachability | null, listeners: new Set<() => void>() },
   signedIn: true,
   accountProjectKey: vi.fn(),
   resolveProject: vi.fn(),
@@ -92,6 +95,15 @@ vi.mock("../remote/accountSession", async (importOriginal) => ({
   } : null),
 }));
 
+vi.mock("./pairedHostReachability", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./pairedHostReachability")>(),
+  getPairedHostReachability: (): PairedHostReachabilityView => ({ supported: true, entry: mocks.reachability.entry }),
+  subscribePairedHostReachability: (listener: () => void) => {
+    mocks.reachability.listeners.add(listener);
+    return () => { mocks.reachability.listeners.delete(listener); };
+  },
+}));
+
 vi.mock("./sshHosts", async (importOriginal) => ({
   ...await importOriginal<typeof import("./sshHosts")>(),
   useSshHosts: () => ({ hosts: sshHosts, loading: false, error: null, refresh: vi.fn() }),
@@ -118,6 +130,7 @@ vi.mock("./accountProjectIdentity", async (importOriginal) => ({
     serviceTooOld: vi.fn(async () => false),
     accountProjectKey: mocks.accountProjectKey,
     dropInventoryReads: mocks.dropInventoryReads,
+    noteHostReturned: mocks.noteHostReturned,
     catalogOnce: vi.fn(() => Promise.resolve([])),
     remoteSshProjects: mocks.remoteSshProjects,
     projectFromAccountEntry: mocks.resolveProject,
@@ -292,6 +305,26 @@ describe("useAccountProjects SSH-to-paired dedup guard", () => {
     mocks.dropInventoryReads.mockClear();
     view.unmount();
     expect(mocks.dropInventoryReads).toHaveBeenCalledExactlyOnceWith(null);
+  });
+
+  it("reads a machine again as soon as it can be reached again", async () => {
+    const report = (state: HostReachability["state"], generation = "1") => act(() => {
+      mocks.reachability.entry = { hostId: proHostId, generation, state, checkedAtMs: 1, lastError: null };
+      for (const listener of mocks.reachability.listeners) listener();
+    });
+    try {
+      render(<Harness localProjects={[]} liveSshWorkspaceIds={new Set()} onResult={() => undefined} />);
+      await act(async () => undefined);
+      report("offline");
+      // Of a pairing that is over.
+      report("online", "0");
+      expect(mocks.noteHostReturned).not.toHaveBeenCalled();
+      report("online");
+      report("online");
+      expect(mocks.noteHostReturned).toHaveBeenCalledExactlyOnceWith(proHostId);
+    } finally {
+      mocks.reachability.entry = null;
+    }
   });
 
   it("reads this machine's id and its own projects again on focus after a failed start", async () => {
