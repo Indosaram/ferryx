@@ -67,7 +67,7 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
   private val onTap by EventDispatcher()
   private val onScroll by EventDispatcher()
   private val onSwipe by EventDispatcher()
-  private val onFontSize by EventDispatcher()
+  private val onFontSize by EventDispatcher<Map<String, Any?>>()
   private val onModes by EventDispatcher()
   private val onPasteImage by EventDispatcher()
 
