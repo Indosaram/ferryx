@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { View } from "react-native";
 
 import { strings } from "../../../strings";
@@ -13,6 +13,7 @@ export function GraphOffer({ account }: { account: string }) {
   const [access, setAccess] = useState<Wire.MicrosoftAccess | null>(null);
   const [state, setState] = useState<"offered" | "waiting" | "done">("offered");
   const [error, setError] = useState<unknown>(null);
+  const active = useRef(false);
   const say = strings.mail.graph;
   useEffect(() => {
     let over = false;
@@ -24,6 +25,12 @@ export function GraphOffer({ account }: { account: string }) {
       over = true;
     };
   }, [source, account]);
+  useEffect(
+    () => () => {
+      if (active.current) void phone.cancelSignIn().catch(() => {});
+    },
+    [phone],
+  );
   if (!access?.switch_offered || source.kind === "computer") return null;
   if (state === "done") {
     return (
@@ -33,14 +40,28 @@ export function GraphOffer({ account }: { account: string }) {
     );
   }
   const accept = async () => {
+    active.current = true;
     setState("waiting");
     setError(null);
     try {
       await phone.signIn("outlook_graph", account);
+      active.current = false;
       setState("done");
     } catch (failure) {
+      active.current = false;
       setState("offered");
       if (mailError(failure).code !== "OAUTH_CANCELLED") setError(failure);
+    }
+  };
+  const cancel = async () => {
+    try {
+      if (!(await phone.cancelSignIn())) {
+        active.current = false;
+        setState("offered");
+      }
+    } catch {
+      active.current = false;
+      setState("offered");
     }
   };
   return (
@@ -55,7 +76,7 @@ export function GraphOffer({ account }: { account: string }) {
       {state === "waiting" ? (
         <>
           <Loading inline label={strings.mail.oauthStep.waiting("Microsoft")} />
-          <Button kind="plain" label={strings.mail.cancel} onPress={() => void phone.cancelSignIn().catch(() => setState("offered"))} />
+          <Button kind="plain" label={strings.mail.cancel} onPress={() => void cancel()} />
         </>
       ) : (
         <View style={{ paddingHorizontal: space.l }}>

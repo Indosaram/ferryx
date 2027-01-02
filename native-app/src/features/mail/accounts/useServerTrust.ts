@@ -43,7 +43,7 @@ export function useServerTrust(options: ServerTrustOptions) {
   const latestDomain = useRef(domain);
   latestDomain.current = domain;
 
-  const needsCertificate = isLoopbackHost(servers.imapHost) && isLoopbackHost(servers.smtpHost) && servers.imapEncryption !== "None" && servers.smtpEncryption !== "None";
+  const needsCertificate = (isLoopbackHost(servers.imapHost) && servers.imapEncryption !== "None") || (isLoopbackHost(servers.smtpHost) && servers.smtpEncryption !== "None");
   const current = certificate?.key === key ? certificate : null;
   const accepted = !current && saved && keyOf(saved.servers) === key ? saved.fingerprint : undefined;
   const pin = needsCertificate ? (current?.status === "confirmed" ? current.fingerprint : accepted) : undefined;
@@ -96,6 +96,7 @@ export function useServerTrust(options: ServerTrustOptions) {
     typed: forgetDiscovery,
     /** True when the failure says that the certificate is another one now, which then has to be confirmed. */
     certificateChanged(error: unknown): boolean {
+      if (!needsCertificate) return false;
       const { code, message } = mailError(error);
       // The engine names the reason inside the message of a failed connection.
       if (!`${code} ${message}`.includes("MAIL_CERTIFICATE_CHANGED")) return false;

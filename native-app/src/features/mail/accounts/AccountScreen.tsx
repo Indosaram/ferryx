@@ -38,7 +38,7 @@ export function AccountScreen({ navigation, route }: Props) {
   // It may have been removed on the computer, or in another screen.
   if (known && !known.some((one) => one.id === id)) return <EmptyState title={say.gone} />;
   if (error) return <Screen><MailErrorNote lead={say.loadFailed} error={error} action={{ label: strings.mail.retry, onPress: () => setAttempt(attempt + 1) }} /></Screen>;
-  if (!account) return <Loading label={strings.mail.preparing} />;
+  if (!account || account.id !== id) return <Loading label={strings.mail.preparing} />;
   return <AccountForm key={account.id} account={account} onDone={() => navigation.isFocused() && navigation.goBack()} />;
 }
 
