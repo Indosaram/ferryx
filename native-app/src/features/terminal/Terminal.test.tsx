@@ -29,7 +29,7 @@ async function opened({ routes = {}, sessions = [agent("one"), agent("two")], at
   const socket = () => sockets.at(-1)!;
   const sent = (type: string) => socket().sent.map((text) => (text.startsWith("{") ? JSON.parse(text) : { type: "write", data: text })).filter((message) => message.type === type);
   const written = () => sent("write").map(({ data }) => data).join("");
-  await fireEvent(screen.getByTestId("terminal"), "layout", {});
+  await fireEvent(screen.getByTestId("terminal"), "layout", { nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 500 } } });
   await act(async () => shown.props.onGeometryChange?.(event({ cols: 50, rows: 30 })));
   await phone.settled();
   const say_ = async (...messages: (object | string)[]) => {
