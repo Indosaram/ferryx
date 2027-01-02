@@ -1,4 +1,5 @@
 import { act, fireEvent, screen } from "@testing-library/react-native";
+import { selectionAsync } from "expo-haptics";
 import { Linking } from "react-native";
 
 import { event, shown } from "../../../modules/ferryx-terminal/testing";
@@ -7,11 +8,24 @@ import type { FakeSocket } from "../../connection/testing/fakes";
 import { openRow } from "../testing/phone";
 import { agent, studioPhone } from "../worktrees/screenTesting";
 import { answer, session } from "../worktrees/testing";
+import { SYMBOL_KEYS } from "./keys";
+import type { TerminalHost } from "./Terminal";
+
+jest.mock("expo-haptics", () => ({ ...jest.requireActual("expo-haptics"), selectionAsync: jest.fn(async () => undefined) }));
+
+/** What the screens of todo 15 and 16 will offer the terminal. */
+let mockHost: TerminalHost = {};
+jest.mock("./SessionTerminal", () => {
+  const { SessionTerminal } = jest.requireActual("./SessionTerminal");
+  const { createElement } = jest.requireActual("react");
+  return { SessionTerminal: (props: object) => createElement(SessionTerminal, { ...props, ...mockHost }) };
+});
 
 const say = strings.terminal;
 const { dock } = say;
 const GRID = '{"type":"grid","cols":50,"rows":30}';
 
+beforeEach(() => void (mockHost = {}));
 beforeEach(() => void Object.assign(shown, { frames: [], calls: [], clipboard: null, matches: [], copied: [] }));
 afterEach(() => jest.restoreAllMocks());
 
@@ -236,36 +250,181 @@ describe("keys", () => {
     expect(shown.calls).toContain("blur");
   });
 
-  it("the keys a person chose get a row of their own, which is still there after a start", async () => {
+  it("the Alt key waits for one key", async () => {
+    const t = await opened();
+    await tap(dock.alt);
+    expect(key(dock.alt).props.accessibilityValue).toEqual({ text: dock.armed });
+    await t.type("b");
+    await t.type("b");
+    expect(t.written()).toBe("\u001bbb");
+  });
+
+  it("the Shift key waits for one key", async () => {
+    const t = await opened();
+    await tap(dock.shift);
+    await tap(dock.tab);
+    await tap(dock.tab);
+    await t.phone.settled();
+    expect(t.written()).toBe("\u001b[Z\t");
+  });
+
+  it("a held Backspace repeats", async () => {
+    const t = await opened();
+    jest.useFakeTimers({ doNotFake: ["setImmediate", "nextTick", "queueMicrotask"] });
+    await fireEvent(key(dock.backspace), "responderGrant", touch());
+    await act(async () => jest.advanceTimersByTime(380 + 55));
+    await fireEvent(key(dock.backspace), "responderRelease", touch());
+    jest.useRealTimers();
+    await t.phone.settled();
+    expect(t.written()).toBe("\u007f\u007f");
+  });
+
+  it("every key answers in the hand", async () => {
+    await opened();
+    const felt = jest.mocked(selectionAsync);
+    felt.mockClear();
+    await tap(dock.esc);
+    await tap(dock.ctrl);
+    expect(felt).toHaveBeenCalledTimes(2);
+  });
+
+  describe("under More", () => {
+    it.each([...SYMBOL_KEYS.map((name) => [name, name] as const), [dock.swipe.PgUp, "\u001b[5~"], [dock.swipe.PgDn, "\u001b[6~"], [dock.swipe.Home, "\u001b[H"], [dock.swipe.End, "\u001b[F"],
+      ["Ctrl+Z", "\u001a"], ["Ctrl+D", "\u0004"], ["Ctrl+A", "\u0001"], ["Ctrl+E", "\u0005"], ["Ctrl+R", "\u0012"], ["Ctrl+L", "\u000c"], ["Ctrl+K", "\u000b"], ["Ctrl+W", "\u0017"], ["Shift+Tab", "\u001b[Z"]] as const)("%s is sent", async (name, bytes) => {
+      const t = await opened();
+      await tap(dock.more);
+      await tap(name);
+      await t.phone.settled();
+      expect(t.written()).toBe(bytes);
+    });
+
+    it.each([["질문", "\u001ba"], ["다음", "\u001b[1;3B"], ["/answer", "/answer"]])("the keys for agents have %s", async (name, bytes) => {
+      const t = await opened();
+      await tap(dock.more);
+      await tap("Agent / Q&A");
+      await tap(name);
+      await t.phone.settled();
+      expect(t.written()).toBe(bytes);
+    });
+  });
+});
+
+describe("the keys a person chose", () => {
+  const edit = say.customize;
+  async function customizing() {
     const t = await opened();
     await tap(dock.more);
     await tap(dock.customize);
     await t.phone.settled();
-    const edit = say.customize;
-    await fireEvent.changeText(screen.getByLabelText(edit.keyLabel), "save");
-    await fireEvent.changeText(screen.getByLabelText(edit.sequence), "Ctrl+");
-    await fireEvent.press(screen.getByText(edit.add));
-    expect(screen.queryByTestId("favorite-save")).toBeNull();
-    await fireEvent.changeText(screen.getByLabelText(edit.sequence), "Ctrl+S");
-    await fireEvent.press(screen.getByText(edit.add));
-    await fireEvent.press(screen.getByText("Ctrl+L"));
-    await t.phone.settled();
-    await fireEvent.press(screen.getByLabelText(`${edit.moveUp}: Ctrl+L`));
-    await t.phone.settled();
-    const labels = () => JSON.parse(t.phone.data.preference("keyDock")!).favorites.map(({ label }: { label: string }) => label);
-    expect(labels()).toEqual(["Ctrl+L", "save"]);
-    await fireEvent.press(screen.getByLabelText(`${edit.remove}: Ctrl+L`));
-    await t.phone.settled();
-    expect(labels()).toEqual(["save"]);
+    const press = async (element: ReturnType<typeof screen.getByText>) => {
+      await fireEvent.press(element);
+      await t.phone.settled();
+    };
+    return {
+      ...t, press,
+      stored: () => JSON.parse(t.phone.data.preference("keyDock") ?? '{"favorites":[]}').favorites.map(({ label }: { label: string }) => label),
+      async add(label: string, sequence: string) {
+        await fireEvent.changeText(screen.getByLabelText(edit.keyLabel), label);
+        await fireEvent.changeText(screen.getByLabelText(edit.sequence), sequence);
+        await press(screen.getByText(edit.add));
+      },
+    };
+  }
+
+  it("are made of a label and a chord; one that is none is refused", async () => {
+    const t = await customizing();
+    expect(screen.getByLabelText(edit.keyLabel).props.maxLength).toBe(24);
+    await t.add("save", "Ctrl+");
+    expect(t.stored()).toEqual([]);
+    await t.add("save", "Ctrl+S");
+    expect(t.stored()).toEqual(["save"]);
+  });
+
+  it("can be ready-made ones", async () => {
+    const t = await customizing();
+    await t.press(screen.getByText("Ctrl+L"));
+    expect(t.stored()).toEqual(["Ctrl+L"]);
+  });
+
+  it("change places", async () => {
+    const t = await customizing();
+    await t.add("save", "Ctrl+S");
+    await t.add("quit", "Ctrl+Q");
+    await t.press(screen.getByLabelText(`${edit.moveUp}: quit`));
+    expect(t.stored()).toEqual(["quit", "save"]);
+    await t.press(screen.getByLabelText(`${edit.moveDown}: quit`));
+    expect(t.stored()).toEqual(["save", "quit"]);
+  });
+
+  it("can be removed", async () => {
+    const t = await customizing();
+    await t.add("save", "Ctrl+S");
+    await t.press(screen.getByLabelText(`${edit.remove}: save`));
+    expect(t.stored()).toEqual([]);
+  });
+
+  it("go back to what the app came with", async () => {
+    const t = await customizing();
+    await t.add("save", "Ctrl+S");
+    await t.press(screen.getByText(edit.reset));
+    expect(t.phone.data.preference("keyDock")).toBeNull();
+  });
+
+  it("have a row of their own above the keyboard", async () => {
+    const t = await customizing();
+    await t.add("save", "Ctrl+S");
     await t.does(() => t.phone.navigation.goBack());
     await tap("save");
     await t.phone.settled();
     expect(t.written()).toBe("\u0013");
-    await tap(dock.customize);
+  });
+});
+
+describe("the screens around it", () => {
+  it("Alt+A jumps to the questions of the agent while there are some", async () => {
+    const onJump = jest.fn();
+    mockHost = { questions: { count: 2, onJump } };
+    const t = await opened();
+    await t.type("\u001ba");
+    expect(onJump).toHaveBeenCalledTimes(1);
+    expect(t.written()).toBe("");
+  });
+
+  it("a pill says how many questions wait, and leads to them", async () => {
+    const onJump = jest.fn();
+    mockHost = { questions: { count: 2, onJump } };
+    await opened();
+    await fireEvent.press(screen.getByText("Questions 2"));
+    expect(onJump).toHaveBeenCalledTimes(1);
+  });
+
+  it("a terminal that ended leads back to the chat", async () => {
+    const onBackToChat = jest.fn();
+    mockHost = { onBackToChat };
+    const t = await opened();
+    await t.say({ type: "exit", target: { sessionId: "one", daemonEpoch: "7" }, exit: { code: 0 } });
+    await fireEvent.press(screen.getByText(say.ended.backToChat));
+    expect(onBackToChat).toHaveBeenCalledTimes(1);
+  });
+
+  it("a file under the finger is opened at its line", async () => {
+    const onOpenFile = jest.fn();
+    mockHost = { onOpenFile };
+    const t = await opened();
+    await t.does(() => shown.props.onTap?.(event({ text: "at src/main.rs:12:5", offset: 8 })));
+    expect(onOpenFile).toHaveBeenCalledWith("src/main.rs", 12, 5);
+  });
+
+  it("the arrows of the bar go to the terminals beside it", async () => {
+    const t = await opened();
+    await fireEvent.press(screen.getByLabelText(strings.sessions.next));
     await t.phone.settled();
-    await fireEvent.press(screen.getByText(edit.reset));
-    await t.phone.settled();
-    expect(t.phone.data.preference("keyDock")).toBeNull();
+    screen.getByText(strings.sessions.position(2, 2));
+  });
+
+  it("the bar says which terminal of how many it is", async () => {
+    await opened({ sessions: [agent("one"), agent("two"), agent("three")] });
+    screen.getByText(strings.sessions.position(1, 3));
   });
 });
 
