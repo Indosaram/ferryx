@@ -444,10 +444,12 @@ export async function scenario({ cluster, plan, options, report }) {
           await paired.selectTab(tab.id);
           if (phone) {
             await phone.openSession(backendSessionId);
-            // A phone that was taken from says so on a card, over the lines it had.
-            await phone.until('the prompt on the phone', async () => !(await phone.takeOver()) && (await phone.count('[data-testid^="remote-terminal-outcome"]')) === 0
-              && (await phone.screenText()).includes('#'), CONTENT_LIMIT_MS);
-            await paired.until('the terminal taken back from the phone', () => paired.takeOver(leafId), CONTENT_LIMIT_MS);
+            // The phone holds it once desktop B says so; until then it may have to ask more than once.
+            await paired.until('the terminal lent to the phone', async () => {
+              await phone.takeOver();
+              return paired.find(`[data-leaf-id="${leafId}"] [data-testid="terminal-pane-overlay"] button`, 'Use here');
+            }, CONTENT_LIMIT_MS);
+            await phone.until('the prompt on the phone', async () => (await phone.screenText()).includes('#'), CONTENT_LIMIT_MS);
           }
           // The shell draws its prompt again once the take-over changed the size, and nothing announces it.
           await paired.until('prompt lines at rest', async () => {
@@ -464,6 +466,7 @@ export async function scenario({ cluster, plan, options, report }) {
           log(`FAIL ${report.failures.at(-1)}`);
           await paired.screenshot(`prompt-${backendSessionId}`);
           await owner.screenshot(`prompt-${backendSessionId}`);
+          await phone?.screenshot(`prompt-${backendSessionId}`);
         }
       }
     }
