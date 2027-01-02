@@ -2639,7 +2639,7 @@ export function RemoteTerminal({
           onTakeoverAsked?.();
         }
         const spendTakeover = () => {
-          if (!takeoverBudgetRef.current) return;
+          if (disposed || sequence !== dialSequence || failureHandled || !takeoverBudgetRef.current) return;
           takeoverBudgetRef.current = false;
           onTakeoverConsumed?.();
         };

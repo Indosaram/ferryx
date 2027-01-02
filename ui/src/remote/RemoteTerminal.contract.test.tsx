@@ -1164,6 +1164,49 @@ describe("remote terminal grid contract", () => {
     expect(screen.queryAllByTestId("remote-terminal-takeover")).toHaveLength(repeats ? 0 : 1);
   });
 
+  it("keeps the takeover when a replaced dial resolves late after the handshake deadline", async () => {
+    vi.useFakeTimers();
+    const onTakeoverConsumed = vi.fn();
+    const onTakeoverAsked = vi.fn();
+    const paths: string[] = [];
+    let resolveFirst: ((socket: MockWebSocket) => void) | undefined;
+    let rejectSecond: ((error: unknown) => void) | undefined;
+    const createWebSocket = vi.fn((path: string) => {
+      paths.push(path);
+      if (paths.length === 1) return new Promise<MockWebSocket>((resolve) => { resolveFirst = resolve; });
+      if (paths.length === 2) return new Promise<MockWebSocket>((_, reject) => { rejectSecond = reject; });
+      return Promise.resolve(new MockWebSocket("mock://answered"));
+    });
+    await act(async () => {
+      render(<RemoteTerminal sessionId="stale-takeover" token="token" daemonEpoch="1" isAccountSession
+        createWebSocket={createWebSocket} takeover takeoverFrom={takeoverFrom} onTakeoverAsked={onTakeoverAsked}
+        onTakeoverConsumed={onTakeoverConsumed} onTakeOver={() => {}} />);
+    });
+    expect(paths).toHaveLength(1);
+    expect(paths[0]).toContain("takeover=1");
+    expect(onTakeoverAsked).toHaveBeenCalledTimes(1);
+    expect(onTakeoverConsumed).not.toHaveBeenCalled();
+
+    // Handshake deadline (10s) plus the first backoff step (1s with pinned jitter) starts the second dial.
+    await act(async () => { await vi.advanceTimersByTimeAsync(11_000); });
+    expect(paths).toHaveLength(2);
+    expect(paths[1]).not.toContain("takeover=1");
+
+    const lateSocket = new MockWebSocket("mock://late");
+    await act(async () => { resolveFirst?.(lateSocket); });
+    expect(lateSocket.close).toHaveBeenCalledTimes(1);
+    expect(onTakeoverConsumed).not.toHaveBeenCalled();
+
+    await act(async () => {
+      rejectSecond?.(new TunnelError("CONTROL_CONFLICT", "refused", 409, "Studio", true, 3));
+      await Promise.resolve();
+    });
+    expect(paths).toHaveLength(3);
+    expect(paths[2]).toContain("takeover=1&takenGeneration=3&takenHolder=Studio");
+    expect(onTakeoverConsumed).toHaveBeenCalledTimes(1);
+    expect(screen.queryAllByTestId("remote-terminal-takeover")).toHaveLength(0);
+  });
+
   it.each([
     ["sent once", new TunnelError("STREAM_CLOSED", "transport has been closed"), 1],
     ["not sent yet", null, 0],
