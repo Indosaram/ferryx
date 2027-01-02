@@ -26,6 +26,7 @@ import {
 } from "./accountSidebarSync";
 import { releaseAccountSidebarView, setAccountSidebarView, type AccountSidebarView } from "./accountSidebarView";
 import { ACCOUNT_PLACEHOLDER_PREFIX, isAccountPlaceholderWorkspaceId } from "./effectiveProjects";
+import { getPairedHostReachability, subscribePairedHostReachability } from "./pairedHostReachability";
 import { pairedDuplicateMatcher } from "./projectPromotion";
 import { useSshHosts } from "./sshHosts";
 import {
@@ -271,6 +272,30 @@ export function useAccountProjects(
     identity.dropInventoryReads(accountId ? remoteState : null);
   }, [accountId, identity, remoteState]);
   useEffect(() => () => identity.dropInventoryReads(null), [identity]);
+  // A host that was already marked online stays online in `remoteHostStore` while offline, so its
+  // return arrives on reachability alone: wake any hung load, failure back-off, or exhausted retry.
+  useEffect(() => {
+    if (!accountId) return;
+    const seen = new Map<string, string>();
+    const currentKey = (hostId: string, generation: string | undefined): string => {
+      if (!generation) return "";
+      const entry = getPairedHostReachability(hostId).entry;
+      return entry && entry.generation === generation ? `${generation}:${entry.state}` : "";
+    };
+    for (const host of Object.values(remoteHostStore.getState().hosts)) {
+      seen.set(host.hostId, currentKey(host.hostId, host.generation));
+    }
+    return subscribePairedHostReachability(() => {
+      for (const host of Object.values(remoteHostStore.getState().hosts)) {
+        const next = currentKey(host.hostId, host.generation);
+        const previous = seen.get(host.hostId) ?? "";
+        seen.set(host.hostId, next);
+        if (next === `${host.generation}:online` && previous !== next) {
+          identity.noteHostReturned?.(host.hostId);
+        }
+      }
+    });
+  }, [accountId, identity]);
 
   const document = accountId && snapshot.received && snapshot.status !== "signedOut" && snapshot.status !== "unsupported"
     ? snapshot.document ?? EMPTY_DOCUMENT

@@ -189,6 +189,7 @@ export function createAccountProjectIdentity(deps: AccountProjectIdentityDepende
   let selfMachine: Promise<string | null> | null = null;
   const inventories = new Map<string, { generation: string; rows: readonly AccountInventoryRow[] }>();
   const loading = new Map<string, Promise<void>>();
+  const loadTimeouts = new Map<string, ReturnType<typeof setTimeout>>();
   // Bumped by every inventory call of a host, so an answer from a call that was dropped as hung and
   // replaced never overwrites the rows of the call that replaced it.
   const calls = new Map<string, number>();
@@ -209,6 +210,36 @@ export function createAccountProjectIdentity(deps: AccountProjectIdentityDepende
     failures.delete(hostId);
   }
 
+  function clearLoadTimeout(hostId: string) {
+    clearTimeout(loadTimeouts.get(hostId));
+    loadTimeouts.delete(hostId);
+  }
+
+  function forgetRetries(hostId: string): boolean {
+    const prefix = `${hostId}\0`;
+    let removed = false;
+    for (const [key, state] of retries) {
+      if (!key.startsWith(prefix)) continue;
+      for (const timer of state.timers) clearTimeout(timer);
+      retries.delete(key);
+      removed = true;
+    }
+    return removed;
+  }
+
+  function scheduleFailure(host: HostEndpoint & { generation: string }) {
+    // Nothing else says that the machine can answer now: its entries are resolved again later,
+    // which reads it again, for as long as one of them waits for it. Until then no pass reads it,
+    // so the passes that other machines or the document cause add no reads and no timers.
+    const count = failures.get(host.hostId)?.count ?? 0;
+    const state: { generation: string; count: number; timer?: ReturnType<typeof setTimeout> } = { generation: host.generation, count: count + 1 };
+    state.timer = setTimeout(() => {
+      state.timer = undefined;
+      notify();
+    }, INVENTORY_FAILURE_DELAYS_MS[Math.min(count, INVENTORY_FAILURE_DELAYS_MS.length - 1)]);
+    failures.set(host.hostId, state);
+  }
+
   function loadInventory(host: HostEndpoint & { generation: string }, announce = true): Promise<void> {
     const running = loading.get(host.hostId);
     if (running) return running;
@@ -217,7 +248,14 @@ export function createAccountProjectIdentity(deps: AccountProjectIdentityDepende
     if (failed && failed.generation !== host.generation) forgetFailures(host.hostId);
     else if (failed?.timer !== undefined) return Promise.resolve();
     // A call dropped as hung may still answer later; it must not clear the call that replaced it.
-    const release = () => { if (loading.get(host.hostId) === load) loading.delete(host.hostId); };
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const release = () => {
+      if (timeout !== undefined) {
+        clearTimeout(timeout);
+        if (loadTimeouts.get(host.hostId) === timeout) loadTimeouts.delete(host.hostId);
+      }
+      if (loading.get(host.hostId) === load) loading.delete(host.hostId);
+    };
     const call = (calls.get(host.hostId) ?? 0) + 1;
     calls.set(host.hostId, call);
     const load: Promise<void> = deps.hostProjects(host).then(
@@ -231,19 +269,20 @@ export function createAccountProjectIdentity(deps: AccountProjectIdentityDepende
       () => {
         release();
         if (!announce || calls.get(host.hostId) !== call) return;
-        // Nothing else says that the machine can answer now: its entries are resolved again later,
-        // which reads it again, for as long as one of them waits for it. Until then no pass reads it,
-        // so the passes that other machines or the document cause add no reads and no timers.
-        const count = failures.get(host.hostId)?.count ?? 0;
-        const state: { generation: string; count: number; timer?: ReturnType<typeof setTimeout> } = { generation: host.generation, count: count + 1 };
-        state.timer = setTimeout(() => {
-          state.timer = undefined;
-          notify();
-        }, INVENTORY_FAILURE_DELAYS_MS[Math.min(count, INVENTORY_FAILURE_DELAYS_MS.length - 1)]);
-        failures.set(host.hostId, state);
+        scheduleFailure(host);
       },
     );
     loading.set(host.hostId, load);
+    if (announce) {
+      timeout = setTimeout(() => {
+        if (loadTimeouts.get(host.hostId) === timeout) loadTimeouts.delete(host.hostId);
+        if (calls.get(host.hostId) !== call) return;
+        release();
+        calls.set(host.hostId, call + 1);
+        scheduleFailure(host);
+      }, INVENTORY_ATTEMPT_TIMEOUT_MS);
+      loadTimeouts.set(host.hostId, timeout);
+    }
     return load;
   }
 
@@ -329,12 +368,34 @@ export function createAccountProjectIdentity(deps: AccountProjectIdentityDepende
      * all of them when it is null (signed out). A machine that returns is read at once.
      */
     dropInventoryReads(remoteState: RemoteHostState | null): void {
-      for (const hostId of new Set([...failures.keys(), ...loading.keys()])) {
+      const hostIds = new Set([...failures.keys(), ...loading.keys(), ...loadTimeouts.keys()]);
+      for (const key of retries.keys()) {
+        const separator = key.indexOf("\0");
+        if (separator > 0) hostIds.add(key.slice(0, separator));
+      }
+      for (const hostId of hostIds) {
         if (remoteState && readyPairedHost(remoteState, hostId)) continue;
         forgetFailures(hostId);
+        clearLoadTimeout(hostId);
         loading.delete(hostId);
+        forgetRetries(hostId);
         calls.set(hostId, (calls.get(hostId) ?? 0) + 1);
       }
+    },
+
+    /**
+     * Wakes inventory reads for a machine that just became reachable again: drops any hung call,
+     * clears failure back-off and exhausted retries, and prompts a fresh read at once.
+     */
+    noteHostReturned(hostId: string): void {
+      const hadFailure = failures.has(hostId);
+      const hadLoading = loading.has(hostId);
+      forgetFailures(hostId);
+      clearLoadTimeout(hostId);
+      loading.delete(hostId);
+      calls.set(hostId, (calls.get(hostId) ?? 0) + 1);
+      const hadRetries = forgetRetries(hostId);
+      if (hadFailure || hadLoading || hadRetries) notify();
     },
 
     /**

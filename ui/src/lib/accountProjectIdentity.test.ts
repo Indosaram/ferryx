@@ -440,6 +440,91 @@ describe("account project identity", () => {
       .toMatchObject({ remoteWorkspaceId: "ferryx", repoRoot: "/home/b/ferryx", target: { kind: "pairedDaemon" } });
   });
 
+  it("drops a hung initial inventory read after the attempt timeout and opens the entry on retry", async () => {
+    vi.useFakeTimers();
+    const peer = host(PEER);
+    let answerHung!: (rows: readonly AccountInventoryRow[]) => void;
+    const hostProjects = vi.fn<AccountProjectIdentityDependencies["hostProjects"]>()
+      .mockImplementationOnce(() => new Promise((resolve) => { answerHung = resolve; }))
+      .mockResolvedValue([inventoryRow(peer.hostId, "ferryx", "/home/b/ferryx")]);
+    const { identity } = setup({ hostProjects });
+    const resolved: unknown[] = [];
+    const resolve = async () => {
+      resolved.push(await identity.projectFromAccountEntry(entry(PEER, "ferryx"), SELF, remote(peer), 1));
+    };
+    identity.subscribe(() => { void resolve(); });
+    await resolve();
+    expect(resolved).toEqual([expect.objectContaining({ unavailable: "machineOffline" })]);
+    expect(hostProjects).toHaveBeenCalledTimes(1);
+    // The hung call times out at INVENTORY_ATTEMPT_TIMEOUT_MS and retries after the 1 s failure wait.
+    await vi.advanceTimersByTimeAsync(INVENTORY_ATTEMPT_TIMEOUT_MS + 1_000);
+    expect(hostProjects).toHaveBeenCalledTimes(2);
+    expect(await identity.projectFromAccountEntry(entry(PEER, "ferryx"), SELF, remote(peer), 1))
+      .toMatchObject({ workspaceId: MINTED, repoRoot: "/home/b/ferryx" });
+    expect(vi.getTimerCount()).toBe(0);
+    // A late answer from the dropped hung call must not overwrite the fresh inventory.
+    answerHung([inventoryRow(peer.hostId, "other", "/home/b/other")]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await identity.projectFromAccountEntry(entry(PEER, "ferryx"), SELF, remote(peer), 1))
+      .toMatchObject({ workspaceId: MINTED, repoRoot: "/home/b/ferryx" });
+  });
+
+  it("wakes a machine at once on noteHostReturned after a long outage or exhausted notOnHost retries", async () => {
+    vi.useFakeTimers();
+    const peer = host(PEER);
+    let online = false;
+    const hostProjects = vi.fn(async (): Promise<readonly AccountInventoryRow[]> => {
+      if (!online) throw new Error("offline");
+      return [inventoryRow(peer.hostId, "ferryx", "/home/b/ferryx")];
+    });
+    const { identity } = setup({ hostProjects });
+    const resolved: unknown[] = [];
+    const resolve = async () => {
+      resolved.push(await identity.projectFromAccountEntry(entry(PEER, "ferryx"), SELF, remote(peer), 1));
+    };
+    identity.subscribe(() => { void resolve(); });
+    await resolve();
+    // Away long enough to hit the 30 s failure back-off cap (1 + 2 + 5 + 15 + 30 s).
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(resolved[resolved.length - 1]).toMatchObject({ unavailable: "machineOffline" });
+    expect(vi.getTimerCount()).toBe(1);
+    const readsWhileAway = hostProjects.mock.calls.length;
+
+    // Machine returns while the 30 s timer still has time left: noteHostReturned reads it immediately.
+    online = true;
+    identity.noteHostReturned(peer.hostId);
+    await nextChange(identity);
+    expect(hostProjects.mock.calls.length).toBe(readsWhileAway + 1);
+    expect(await identity.projectFromAccountEntry(entry(PEER, "ferryx"), SELF, remote(peer), 1))
+      .toMatchObject({ workspaceId: MINTED, repoRoot: "/home/b/ferryx" });
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Exhausted notOnHost retries on the same revision also recover when the host returns.
+    const peer2 = host("machine-c");
+    let hasProject = false;
+    const hostProjects2 = vi.fn(async (): Promise<readonly AccountInventoryRow[]> =>
+      hasProject
+        ? [inventoryRow(peer2.hostId, "ferryx", "/home/c/ferryx")]
+        : [inventoryRow(peer2.hostId, "other", "/home/c/other")]);
+    const second = setup({ hostProjects: hostProjects2 });
+    const loaded = nextChange(second.identity);
+    await second.identity.projectFromAccountEntry(entry("machine-c", "ferryx"), SELF, remote(peer2), 1);
+    await loaded;
+    await second.identity.projectFromAccountEntry(entry("machine-c", "ferryx"), SELF, remote(peer2), 1);
+    await vi.advanceTimersByTimeAsync(LAST_RETRY_MS);
+    expect(await second.identity.projectFromAccountEntry(entry("machine-c", "ferryx"), SELF, remote(peer2), 1))
+      .toMatchObject({ unavailable: "notOnHost" });
+
+    hasProject = true;
+    second.identity.noteHostReturned(peer2.hostId);
+    const refetched = nextChange(second.identity);
+    expect(await second.identity.projectFromAccountEntry(entry("machine-c", "ferryx"), SELF, remote(peer2), 1))
+      .toMatchObject({ unavailable: "pendingInventory" });
+    await refetched;
+    expect(await second.identity.projectFromAccountEntry(entry("machine-c", "ferryx"), SELF, remote(peer2), 1))
+      .toMatchObject({ workspaceId: MINTED, repoRoot: "/home/c/ferryx" });
+  });
+
   it("opens a self entry from the local list first, else from the daemon catalog and keeps it", async () => {
     const { identity, deps, local } = setup({
       catalogProjects: vi.fn(async () => [{ workspaceId: "shared", repoRoot: "/Users/a/shared" }, { workspaceId: "x", repoRoot: "/x" }]),
