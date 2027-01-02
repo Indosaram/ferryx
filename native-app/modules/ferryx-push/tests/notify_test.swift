@@ -60,7 +60,7 @@ private struct Phone {
     func seal(_ seq: UInt64, _ plaintext: String, kind: String = "decision") throws -> [String: Any] {
         let nonce = Data(repeating: UInt8(seq), count: 12)
         let aad = try SealedPush.canonicalAAD(version: 1, grant: Self.grant, id: "id-\(seq)", kind: kind, seq: seq, structuralKey: "s")
-        let box = try AES.GCM.seal(Data(plaintext.utf8), using: SealedPush.derivePushKey(masterKey: key), nonce: AES.GCM.Nonce(data: nonce), authenticating: aad)
+        let box = try AES.GCM.seal(Data(plaintext.utf8), using: SymmetricKey(data: SealedPush.derivePushKey(masterKey: key)), nonce: AES.GCM.Nonce(data: nonce), authenticating: aad)
         return [
             "v": 1, "grant": Self.grant, "id": "id-\(seq)", "kind": kind, "seq": seq, "structural_key": "s",
             "nonce": SealedPush.base64URLEncode(nonce), "ct": SealedPush.base64URLEncode(box.ciphertext + box.tag),
