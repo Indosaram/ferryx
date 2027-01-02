@@ -1735,7 +1735,9 @@ async fn saved_to_disk(pair: &Pair, pane: &Pane, marker: &str) -> ScrollbackDisk
 
 /// Kills the owner under a shell that printed two markers, lets `damage` at the pane's snapshot,
 /// and returns the reopened pane's session and history.
-async fn scrollback_after_a_kill(damage: impl Fn(&ScrollbackDiskStore, &str)) -> (Pair, String, String) {
+async fn scrollback_after_a_kill(
+    damage: impl Fn(&ScrollbackDiskStore, &str),
+) -> (Pair, String, String) {
     let mut pair = Pair::start().await;
     let shell = spawn(&pair, "shell", None).await;
     let before = json!([tab("a", "terminal", leaf(&shell))]);
@@ -1776,7 +1778,12 @@ async fn scenario_l_a_cut_snapshot_is_restored_in_part_and_says_so() {
             held.bytes.len() - 1,
             store.max_total_bytes(),
         );
-        assert!(capped.save_blocking(session, &held.bytes).unwrap().truncated);
+        assert!(
+            capped
+                .save_blocking(session, &held.bytes)
+                .unwrap()
+                .truncated
+        );
     })
     .await;
     assert!(history.contains("late-marker"), "{history:?}");

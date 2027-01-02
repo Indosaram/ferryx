@@ -37,7 +37,8 @@ const _: () = assert!(
         <= 10 * 1024 * 1024
 );
 /// Stands in the output where some of it was missed.
-const GAP_SEAM: &[u8] = b"\r\n\x1b[0m\x1b[33m[Ferryx: output stream gap - some terminal output was missed]\x1b[0m\r\n";
+const GAP_SEAM: &[u8] =
+    b"\r\n\x1b[0m\x1b[33m[Ferryx: output stream gap - some terminal output was missed]\x1b[0m\r\n";
 /// How a session's process ended; `None` until something records it.
 pub type ExitStatusSlot = Arc<RwLock<Option<crate::session::SessionExit>>>;
 pub type TerminalAlertPublisher =
@@ -2419,7 +2420,8 @@ impl TerminalOutputHub {
         if cleaned.is_empty() {
             return false;
         }
-        let separator = crate::scrollback_store::format_restored_separator(snapshot.saved_at_unix_ms);
+        let separator =
+            crate::scrollback_store::format_restored_separator(snapshot.saved_at_unix_ms);
         let needs_sgr_reset = !cleaned.ends_with(b"\x1b[0m");
         let mut payload = Vec::with_capacity(
             cleaned.len() + if needs_sgr_reset { 4 } else { 0 } + separator.len(),

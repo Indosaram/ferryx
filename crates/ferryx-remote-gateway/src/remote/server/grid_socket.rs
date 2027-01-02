@@ -518,36 +518,36 @@ pub async fn handle_terminal_grid_socket(
                             InputFenceVerdict::Admitted { .. }
                         );
                         if admitted {
-                        note_remote_input(&read_state, &bytes);
-                        agent_control_service::note_raw_write(
-                            &input_marks,
-                            &session_id_clone,
-                            &bytes,
-                        );
-                        agent_control_service::note_human_keystrokes_bytes(
-                            &session_id_clone,
-                            &bytes,
-                        );
-                        let write_ok = session_backend
-                            .write_input(&session_id_clone, &bytes)
-                            .await
-                            .is_ok();
-                        // A chat submit right behind these keys waits for the pane to read them.
-                        reference_chat_runtime().input.note_raw_input(
-                            &session_id_clone,
-                            reference_input::SystemReferenceClock.now_ms(),
-                        );
-                        if simple_input_ack && write_ok {
-                            binary_input_seq = binary_input_seq.saturating_add(1);
-                            if !send_bounded_grid_message(
-                                &recv_tx,
-                                simple_input_ack_message(binary_input_seq),
-                            )
-                            .await
-                            {
-                                break;
+                            note_remote_input(&read_state, &bytes);
+                            agent_control_service::note_raw_write(
+                                &input_marks,
+                                &session_id_clone,
+                                &bytes,
+                            );
+                            agent_control_service::note_human_keystrokes_bytes(
+                                &session_id_clone,
+                                &bytes,
+                            );
+                            let write_ok = session_backend
+                                .write_input(&session_id_clone, &bytes)
+                                .await
+                                .is_ok();
+                            // A chat submit right behind these keys waits for the pane to read them.
+                            reference_chat_runtime().input.note_raw_input(
+                                &session_id_clone,
+                                reference_input::SystemReferenceClock.now_ms(),
+                            );
+                            if simple_input_ack && write_ok {
+                                binary_input_seq = binary_input_seq.saturating_add(1);
+                                if !send_bounded_grid_message(
+                                    &recv_tx,
+                                    simple_input_ack_message(binary_input_seq),
+                                )
+                                .await
+                                {
+                                    break;
+                                }
                             }
-                        }
                         }
                     }
                 }

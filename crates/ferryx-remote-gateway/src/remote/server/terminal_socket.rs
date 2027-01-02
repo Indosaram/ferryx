@@ -319,7 +319,10 @@ pub async fn write_simple_input_envelope(
         return Err(None);
     }
     let generation = if is_ssh {
-        let generation = envelope.generation.as_deref().and_then(|g| g.parse::<u64>().ok());
+        let generation = envelope
+            .generation
+            .as_deref()
+            .and_then(|g| g.parse::<u64>().ok());
         Some(generation.ok_or(None)?)
     } else {
         None
@@ -546,35 +549,35 @@ pub async fn handle_terminal_socket(
                             InputFenceVerdict::Admitted { .. }
                         );
                         if admitted {
-                        note_remote_input(&read_state, &bytes);
-                        agent_control_service::note_raw_write(
-                            &input_marks,
-                            &session_id_clone,
-                            &bytes,
-                        );
-                        agent_control_service::note_human_keystrokes_bytes(
-                            &session_id_clone,
-                            &bytes,
-                        );
-                        let write_ok = session_backend
-                            .write_input(&session_id_clone, &bytes)
-                            .await
-                            .is_ok();
-                        // A chat submit right behind these keys waits for the pane to read them.
-                        reference_chat_runtime().input.note_raw_input(
-                            &session_id_clone,
-                            reference_input::SystemReferenceClock.now_ms(),
-                        );
-                        if simple_input_ack && write_ok {
-                            binary_input_seq = binary_input_seq.saturating_add(1);
-                            if input_answer_tx
-                                .send(simple_input_ack_message(binary_input_seq))
+                            note_remote_input(&read_state, &bytes);
+                            agent_control_service::note_raw_write(
+                                &input_marks,
+                                &session_id_clone,
+                                &bytes,
+                            );
+                            agent_control_service::note_human_keystrokes_bytes(
+                                &session_id_clone,
+                                &bytes,
+                            );
+                            let write_ok = session_backend
+                                .write_input(&session_id_clone, &bytes)
                                 .await
-                                .is_err()
-                            {
-                                break;
+                                .is_ok();
+                            // A chat submit right behind these keys waits for the pane to read them.
+                            reference_chat_runtime().input.note_raw_input(
+                                &session_id_clone,
+                                reference_input::SystemReferenceClock.now_ms(),
+                            );
+                            if simple_input_ack && write_ok {
+                                binary_input_seq = binary_input_seq.saturating_add(1);
+                                if input_answer_tx
+                                    .send(simple_input_ack_message(binary_input_seq))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
                             }
-                        }
                         }
                     }
                 }
@@ -1072,9 +1075,18 @@ mod tests {
                 input_seq: seq,
                 generation: None,
             };
-            let msg = write_simple_input_envelope(&backend, "sess-1", &env, &device, true, false, false, || ())
-                .await
-                .expect("ack returned on successful write");
+            let msg = write_simple_input_envelope(
+                &backend,
+                "sess-1",
+                &env,
+                &device,
+                true,
+                false,
+                false,
+                || (),
+            )
+            .await
+            .expect("ack returned on successful write");
             let Message::Text(text) = msg else {
                 panic!("expected text ack");
             };
@@ -1099,27 +1111,48 @@ mod tests {
             input_seq: 3,
             generation: None,
         };
-        assert!(
-            write_simple_input_envelope(&backend, "sess-1", &view_only, &device, false, false, false, || ())
-                .await
-                .is_err()
-        );
+        assert!(write_simple_input_envelope(
+            &backend,
+            "sess-1",
+            &view_only,
+            &device,
+            false,
+            false,
+            false,
+            || ()
+        )
+        .await
+        .is_err());
         // Outage must neither write nor ack.
-        assert!(
-            write_simple_input_envelope(&backend, "sess-1", &view_only, &device, true, false, true, || ())
-                .await
-                .is_err()
-        );
+        assert!(write_simple_input_envelope(
+            &backend,
+            "sess-1",
+            &view_only,
+            &device,
+            true,
+            false,
+            true,
+            || ()
+        )
+        .await
+        .is_err());
         assert_eq!(stub.local_writes.lock().len(), 2);
 
         // Failed PTY write must never emit a false ack.
         stub.fail_writes
             .store(true, std::sync::atomic::Ordering::Release);
-        assert!(
-            write_simple_input_envelope(&backend, "sess-1", &view_only, &device, true, false, false, || ())
-                .await
-                .is_err()
-        );
+        assert!(write_simple_input_envelope(
+            &backend,
+            "sess-1",
+            &view_only,
+            &device,
+            true,
+            false,
+            false,
+            || ()
+        )
+        .await
+        .is_err());
     }
 
     #[tokio::test]
@@ -1135,11 +1168,18 @@ mod tests {
             input_seq: 1,
             generation: None,
         };
-        assert!(
-            write_simple_input_envelope(&backend, "ssh-1", &missing_gen, &device, true, true, false, || ())
-                .await
-                .is_err()
-        );
+        assert!(write_simple_input_envelope(
+            &backend,
+            "ssh-1",
+            &missing_gen,
+            &device,
+            true,
+            true,
+            false,
+            || ()
+        )
+        .await
+        .is_err());
         assert!(stub.ssh_writes.lock().is_empty());
 
         // Explicit numeric generation succeeds and returns matching inputAck.
@@ -1149,9 +1189,18 @@ mod tests {
             input_seq: 2,
             generation: Some("9".into()),
         };
-        let msg = write_simple_input_envelope(&backend, "ssh-1", &valid_ssh, &device, true, true, false, || ())
-            .await
-            .expect("ssh ack");
+        let msg = write_simple_input_envelope(
+            &backend,
+            "ssh-1",
+            &valid_ssh,
+            &device,
+            true,
+            true,
+            false,
+            || (),
+        )
+        .await
+        .expect("ssh ack");
         let Message::Text(text) = msg else {
             panic!("expected text ack");
         };
@@ -1182,7 +1231,9 @@ mod tests {
             )
         };
 
-        write(&holder, || ()).await.expect("the first writer holds input");
+        write(&holder, || ())
+            .await
+            .expect("the first writer holds input");
         let mut noted = false;
         let refusal = write_simple_input_envelope(
             &backend,
@@ -1200,7 +1251,10 @@ mod tests {
             panic!("expected an inputHeld frame, got {refusal:?}");
         };
         let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(frame["type"], crate::remote::input_fence::INPUT_HELD_MESSAGE);
+        assert_eq!(
+            frame["type"],
+            crate::remote::input_fence::INPUT_HELD_MESSAGE
+        );
         assert!(!noted);
         write(&holder, || ()).await.expect("the holder still types");
         assert_eq!(stub.local_writes.lock().len(), 2);
