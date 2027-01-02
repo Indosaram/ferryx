@@ -830,7 +830,10 @@ mod tests {
         hub.record_resize("delta-one", 45, 20);
         let line = "b".repeat(60);
         let at_45 = hub
-            .publish("delta-one", format!("{line}\r\x1b[A\x1b[K{line}").into_bytes())
+            .publish(
+                "delta-one",
+                format!("{line}\r\x1b[A\x1b[K{line}").into_bytes(),
+            )
             .unwrap();
         hub.record_resize("delta-one", 80, 24);
 
