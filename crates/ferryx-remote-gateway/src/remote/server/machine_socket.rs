@@ -575,11 +575,23 @@ pub async fn handle_machine_terminal_socket(
             requested_after_sequence: Epoch(g.requested_after_sequence),
             available_from_sequence: Epoch(g.available_from_sequence),
         });
+    let (attached_cols, attached_rows) = history_ranges
+        .last()
+        .and_then(|range| range.cols.zip(range.rows))
+        .filter(|&(cols, rows)| cols > 0 && rows > 0)
+        .or_else(|| {
+            state
+                .terminal_service
+                .output_hub()
+                .current_geometry(&target.session_id)
+                .filter(|&(cols, rows)| cols > 0 && rows > 0)
+        })
+        .unwrap_or((session.cols, session.rows));
     let boundary = crate::remote::machine_protocol::Attached::Attached {
         target: target.clone(),
         generation: Epoch(generation),
-        cols: session.cols,
-        rows: session.rows,
+        cols: attached_cols,
+        rows: attached_rows,
         start_sequence: Epoch(snapshot.history_start_sequence.unwrap_or(0)),
         end_sequence: Epoch(snapshot.history_end_sequence.unwrap_or(0)),
         replay_gap: gap,

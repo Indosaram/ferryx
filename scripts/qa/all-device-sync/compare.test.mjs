@@ -4,8 +4,10 @@ import {
   assertOwnDirectory,
   desktopDifferences,
   documentTabs,
+  lastPromptLine,
   lostWork,
   phoneDifferences,
+  promptLineDifference,
   sessionsWithSeveralLeaves,
 } from './compare.mjs';
 
@@ -72,5 +74,24 @@ describe('directories of the run', () => {
   });
   test.each(['/tmp/ads', '/home/qa/.cache/all-device-sync', '/tmp/ferryx-10001'])('%s is accepted', (directory) => {
     expect(assertOwnDirectory('runtime', directory, options)).toBe(directory);
+  });
+});
+
+describe('last prompt line comparison', () => {
+  const prompt = 'root@host:~/project/.ferryx-worktrees/project/fifth#';
+  test('extracts the last non-empty line ignoring trailing spaces and blank rows', () => {
+    expect(lastPromptLine(`shown-1-everywhere\n\n\n${prompt}   \n\n`)).toBe(prompt);
+    expect(lastPromptLine('\n  \n')).toBe('');
+  });
+  test('accepts matching last prompt lines across desktop A and paired desktop B', () => {
+    const owner = `shown-1-everywhere\n\n${prompt} \n`;
+    const paired = `shown-1-everywhere\n\n${prompt}   \n\n`;
+    expect(promptLineDifference(owner, paired)).toBeNull();
+  });
+  test('reports a doubled prompt line on paired desktop B', () => {
+    const owner = `shown-1-everywhere\n\n${prompt} `;
+    const doubled = `shown-1-everywhere\n\nroot@host:~/project/.ferryx-worktrees/project/f${prompt} `;
+    expect(promptLineDifference(owner, doubled)).toContain(prompt);
+    expect(promptLineDifference(owner, doubled)).toContain(`f${prompt}`);
   });
 });

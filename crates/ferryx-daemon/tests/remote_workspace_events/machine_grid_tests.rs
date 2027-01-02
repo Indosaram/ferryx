@@ -1533,3 +1533,28 @@ async fn a_new_events_socket_reports_a_session_that_stopped_while_nobody_listene
     socket.close(None).await.expect("close socket");
     fixture.stop().await;
 }
+
+/// When a narrow device (45x20) has resized the PTY on the output hub while the session's
+/// projected desktop geometry still holds a wider size, the `Attached` boundary must report the
+/// size the replay actually ends at so a wider paired desktop replays at 45x20 before reflowing.
+#[tokio::test]
+async fn attached_frame_reports_hub_geometry_after_narrow_resize() {
+    let fixture = MachineTestFixture::new().await;
+    let hub = fixture.owner.terminal_service().output_hub();
+    hub.record_resize(&fixture.session_id, 45, 20);
+    hub.publish(
+        &fixture.session_id,
+        b"root@host:~/project/.ferryx-worktrees/project/fifth# ".to_vec(),
+    )
+    .expect("publish prompt at narrow width");
+
+    let path = format!(
+        "/api/v1/terminal/{}?daemonEpoch={}",
+        fixture.session_id, fixture.epoch
+    );
+    let mut socket = open_ws(fixture.server.addr, &path, Some(&fixture.token)).await;
+    let Attached::Attached { cols, rows, .. } = read_attached_frame(&mut socket).await;
+    assert_eq!((cols, rows), (45, 20));
+    socket.close(None).await.expect("close socket");
+    fixture.stop().await;
+}

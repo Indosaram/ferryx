@@ -1054,7 +1054,7 @@ impl Proxy {
                     }
                 };
                 let live = matches!(frame.metadata, Metadata::Output { .. });
-                self.replay_pending = false;
+                let was_replay_pending = std::mem::replace(&mut self.replay_pending, false);
                 if gap.is_none()
                     && end.is_some_and(|end| {
                         self.descriptor
@@ -1104,6 +1104,17 @@ impl Proxy {
                 } else {
                     self.at_pane_size(&bytes)
                 };
+                // Attach already sent a resize to `desired_geometry`. If the owner skipped a
+                // Replay frame (empty history) and sent live post-resize output first, resize the
+                // local hub before publishing so the grid reflows before redraws land.
+                if live && was_replay_pending {
+                    if let Some((cols, rows)) = self.desired_geometry {
+                        if self.attached_size != (cols, rows) {
+                            self.hub.record_resize(&self.id, cols, rows);
+                            self.attached_size = (cols, rows);
+                        }
+                    }
+                }
                 // Sliced, so one large frame does not empty the recovery ring.
                 for slice in bytes.chunks(BACKFILL_PUBLISH_BYTES) {
                     self.hub.publish(&self.id, slice.to_vec());
@@ -1116,6 +1127,13 @@ impl Proxy {
                         && self.history_owed == HistoryOwed::No
                     {
                         self.history_owed = HistoryOwed::Offered;
+                    }
+                } else if !live && was_replay_pending {
+                    if let Some((cols, rows)) = self.desired_geometry {
+                        if self.attached_size != (cols, rows) {
+                            self.hub.record_resize(&self.id, cols, rows);
+                            self.attached_size = (cols, rows);
+                        }
                     }
                 }
                 if restart || replaced || repaint.is_some() {

@@ -11,7 +11,7 @@ import net from 'node:net';
 import { reserveFreePort, waitUntil } from '../browser-vault-everywhere/cluster.mjs';
 import { serveFront } from '../supervisor-f3/web-front.mjs';
 import { Desktop, NATIVE_STAND_INS, PAGE_RECORD, Phone } from './clients.mjs';
-import { desktopDifferences, documentTabs, leavesOf, lostWork, phoneDifferences, sessionsWithSeveralLeaves } from './compare.mjs';
+import { desktopDifferences, documentTabs, leavesOf, lostWork, phoneDifferences, promptLineDifference, sessionsWithSeveralLeaves } from './compare.mjs';
 import { outsideConnections, processesOf, serveGate } from './processes.mjs';
 
 const EMAIL = 'all-device-sync@qa.invalid';
@@ -360,12 +360,14 @@ export async function scenario({ cluster, plan, options, report }) {
         if (answer.type !== 'writeOk') throw new Error(`write to ${backendSessionId}: ${JSON.stringify(answer)}`);
         record('a', backendSessionId);
         const showing = [];
+        let ownerText = null;
         // One after the other: a machine gives a terminal to one other device at a time, and the
         // next one has to take it over, as the client tells its person.
         for (const client of clients.filter((candidate) => candidate.shows === key && !candidate.offline)) {
           const since = Date.now();
           let last = {};
           let tookOver = false;
+          const checkPrompt = client instanceof Desktop && client.machine.role === 'b' && ownerText !== null && judged(client);
           try {
             if (client instanceof Phone) await client.openSession(backendSessionId);
             else await client.selectTab(tab.id);
@@ -373,8 +375,11 @@ export async function scenario({ cluster, plan, options, report }) {
             await client.until(`the word ${word}`, async () => {
               if (!tookOver) tookOver = await client.takeOver(leafId);
               last = await read(client, leafId);
-              return last.text.includes(word) && (last.colors === undefined || last.colors > CURSOR_COLORS);
+              return last.text.includes(word)
+                && (last.colors === undefined || last.colors > CURSOR_COLORS)
+                && (!checkPrompt || promptLineDifference(ownerText, last.text) === null);
             }, CONTENT_LIMIT_MS);
+            if (client instanceof Desktop && client.machine.role === 'a') ownerText = last.text;
             rows.push({ client: client.name, session: backendSessionId, ms: Date.now() - since, tookOver, colors: last.colors });
             if (!client.old) showing.push(client);
             // Taking a terminal over empties it on no other client either.
@@ -394,7 +399,9 @@ export async function scenario({ cluster, plan, options, report }) {
               });
             }
           } catch (error) {
-            const what = `does not show what session ${backendSessionId} of ${key} printed: ${error.message}; it shows ${JSON.stringify(last)}`;
+            const promptDiff = checkPrompt ? promptLineDifference(ownerText, last.text) : null;
+            const detail = promptDiff ? `${error.message} (${promptDiff})` : error.message;
+            const what = `does not show what session ${backendSessionId} of ${key} printed: ${detail}; it shows ${JSON.stringify(last)}`;
             // What a phone lists it has to show, whatever build the owner is of.
             if (judged(client) || (client instanceof Phone && (await client.sessions()).some((row) => row.sessionId === backendSessionId))) {
               log(`FAIL ${step}: ${client.name} ${what}`);

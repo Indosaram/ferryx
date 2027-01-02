@@ -1385,3 +1385,293 @@ async fn a_pane_is_told_of_missing_output_only_when_some_is_missing() {
         );
     }
 }
+
+/// Taking a terminal back from a narrow phone (45 cols) to a wide paired desktop (150 cols)
+/// reflows the wrapped long prompt before readline's post-SIGWINCH redraw lands, so paired B's
+/// screen text matches owner A's and never doubles the prompt or shifts blank rows.
+#[tokio::test]
+async fn takeback_after_phone_narrow_prompt_matches_owners_screen() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    const PROMPT: &str = "root@host:~/project/.ferryx-worktrees/project/fifth# ";
+    let redraws = [
+        format!("\r\x1b[K\r{PROMPT}"),
+        format!("\r\x1b[K\r\x1b[A\x1b[K\r{PROMPT}"),
+    ];
+    for redraw in redraws {
+        let owner_hub = Arc::new(TerminalOutputHub::new(64 * 1024));
+        let _owner_rx = owner_hub.register_session("s");
+        owner_hub.record_initial_size("s", 150, 40);
+        owner_hub.publish("s", format!("{PROMPT}echo before\r\nbefore\r\n{PROMPT}"));
+
+        let attaches = Arc::new(AtomicUsize::new(0));
+        let served = Arc::clone(&attaches);
+        let owner_for_ws = Arc::clone(&owner_hub);
+        let redraw_for_ws = redraw.clone();
+        let gateway = terminal_gateway(get(move |ws: WebSocketUpgrade, uri: axum::http::Uri| {
+            let connection = served.fetch_add(1, SeqCst);
+            let owner_hub = Arc::clone(&owner_for_ws);
+            let redraw = redraw_for_ws.clone();
+            let after = uri.query().and_then(|q| {
+                q.split('&')
+                    .find_map(|pair| pair.strip_prefix("afterSequence="))
+                    .and_then(|value| value.parse::<u64>().ok())
+            });
+            async move {
+                ws.on_upgrade(move |mut socket| async move {
+                    let attachment = owner_hub.subscribe_machine("s", after).unwrap().unwrap();
+                    let (attached_cols, attached_rows) = attachment
+                        .history_ranges
+                        .last()
+                        .and_then(|range| range.cols.zip(range.rows))
+                        .or_else(|| owner_hub.current_geometry("s"))
+                        .unwrap_or((150, 40));
+                    if connection == 1 {
+                        assert_eq!((attached_cols, attached_rows), (45, 20));
+                    }
+                    let snapshot = &attachment.snapshot.value;
+                    let attached = json!({
+                        "type": "attached",
+                        "target": {"machineId": "a", "daemonEpoch": "1", "sessionId": "s"},
+                        "generation": (connection + 7).to_string(),
+                        "cols": attached_cols,
+                        "rows": attached_rows,
+                        "startSequence": snapshot.history_start_sequence.unwrap_or(0).to_string(),
+                        "endSequence": snapshot.history_end_sequence.unwrap_or(0).to_string(),
+                        "replayGap": null,
+                        "reattachResize": true
+                    });
+                    socket
+                        .send(Message::Text(attached.to_string().into()))
+                        .await
+                        .unwrap();
+                    let replay = encode_frame(
+                        Metadata::Replay {
+                            start: snapshot.history_start_sequence,
+                            end: snapshot.history_end_sequence,
+                            gap: None,
+                        },
+                        &snapshot.history,
+                        false,
+                    )
+                    .unwrap();
+                    socket.send(Message::Binary(replay.into())).await.unwrap();
+                    if connection == 1 {
+                        while let Some(Ok(msg)) = socket.recv().await {
+                            if let Message::Text(text) = msg {
+                                if text.contains("\"type\":\"resize\"") {
+                                    break;
+                                }
+                            }
+                        }
+                        owner_hub.record_resize("s", 150, 40);
+                        let live = owner_hub
+                            .publish("s", redraw.as_bytes().to_vec())
+                            .unwrap();
+                        let frame = encode_frame(
+                            Metadata::Output {
+                                sequence: live.sequence,
+                                gap: None,
+                            },
+                            redraw.as_bytes(),
+                            false,
+                        )
+                        .unwrap();
+                        socket.send(Message::Binary(frame.into())).await.unwrap();
+                    }
+                    while let Some(Ok(_)) = socket.recv().await {}
+                })
+            }
+        }));
+
+        let root = tempfile::tempdir().unwrap();
+        let relay = super::test_e2e_relay::MockE2eRelay::spawn("a", gateway).await;
+        let service = super::service::PairedHostService::open_test_loopback(root.path().join("data"));
+        let host = relay.pair(&service).await;
+        let descriptor = Descriptor {
+            host_id: host.host_id,
+            generation: host.generation,
+            target: m::RemoteTerminalTarget {
+                machine_id: "a".into(),
+                daemon_epoch: Epoch(1),
+                session_id: "s".into(),
+            },
+            after_sequence: None,
+        };
+        let b_hub = Arc::new(TerminalOutputHub::new(64 * 1024));
+        let mut proxy = Proxy::new(descriptor, b_hub.clone()).unwrap();
+        proxy.remember_geometry(150, 40);
+        proxy
+            .reattach(&MachineClient::new(), &service)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), proxy.receive())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Phone takes over at 45 cols and prints output followed by the wrapped long prompt.
+        owner_hub.record_resize("s", 45, 20);
+        owner_hub.publish(
+            "s",
+            format!("printf 'shown-1\\n\\n\\n\\n'\r\nshown-1\r\n\r\n\r\n\r\n{PROMPT}"),
+        );
+
+        // Paired desktop B takes back at 150x40: receives Replay, then live post-SIGWINCH redraw.
+        proxy
+            .reattach(&MachineClient::new(), &service)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), proxy.receive())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), proxy.receive())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let owner_screen = owner_hub.visible_screen_text("s").unwrap().text;
+        let paired_screen = b_hub.visible_screen_text(proxy.id()).unwrap().text;
+        assert_eq!(paired_screen, owner_screen);
+        assert_eq!(
+            paired_screen.lines().rev().find(|l| !l.trim().is_empty()),
+            Some(PROMPT.trim_end())
+        );
+        assert_eq!(b_hub.current_geometry(proxy.id()), Some((150, 40)));
+        let later = b_hub.subscribe_with_sequence(proxy.id(), None).unwrap();
+        assert_eq!(shown_at(150, 40, &later.snapshot.history), owner_screen);
+
+        drop(proxy);
+        relay.shutdown().await;
+        drop(service);
+        root.close().unwrap();
+    }
+}
+
+/// When an attach receives no Replay frame before live post-SIGWINCH output, the proxy moves its
+/// local hub to `desired_geometry` before publishing that live frame so a wrapped prompt reflows
+/// before readline's redraw lands.
+#[tokio::test]
+async fn live_redraw_after_empty_replay_resizes_proxy_hub_before_publish() {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    const PROMPT: &str = "root@host:~/project/.ferryx-worktrees/project/fifth# ";
+    let narrow_output = format!("shown-1\r\n\r\n\r\n{PROMPT}");
+    let redraw = format!("\r\x1b[K\r{PROMPT}");
+
+    let mut owner_screen = crate::terminal::screen_mirror::ScreenMirror::new(45, 20).unwrap();
+    owner_screen.feed(narrow_output.as_bytes());
+    owner_screen.resize(150, 40);
+    owner_screen.feed(redraw.as_bytes());
+    let expected = owner_screen.visible_rows().unwrap().into_screen().text;
+
+    let attaches = Arc::new(AtomicUsize::new(0));
+    let served = Arc::clone(&attaches);
+    let narrow_for_ws = narrow_output.clone();
+    let redraw_for_ws = redraw.clone();
+    let gateway = terminal_gateway(get(move |ws: WebSocketUpgrade| {
+        let connection = served.fetch_add(1, SeqCst);
+        let narrow_output = narrow_for_ws.clone();
+        let redraw = redraw_for_ws.clone();
+        async move {
+            ws.on_upgrade(move |mut socket| async move {
+                let attached = json!({
+                    "type": "attached",
+                    "target": {"machineId": "a", "daemonEpoch": "1", "sessionId": "s"},
+                    "generation": (connection + 7).to_string(),
+                    "cols": 45,
+                    "rows": 20,
+                    "startSequence": "1",
+                    "endSequence": "1",
+                    "replayGap": null,
+                    "reattachResize": true
+                });
+                socket
+                    .send(Message::Text(attached.to_string().into()))
+                    .await
+                    .unwrap();
+                if connection == 0 {
+                    let replay = encode_frame(
+                        Metadata::Replay {
+                            start: Some(1),
+                            end: Some(1),
+                            gap: None,
+                        },
+                        narrow_output.as_bytes(),
+                        false,
+                    )
+                    .unwrap();
+                    socket.send(Message::Binary(replay.into())).await.unwrap();
+                } else {
+                    while let Some(Ok(msg)) = socket.recv().await {
+                        if let Message::Text(text) = msg {
+                            if text.contains("\"type\":\"resize\"") {
+                                break;
+                            }
+                        }
+                    }
+                    // No Metadata::Replay frame (empty delta); live post-resize redraw arrives first.
+                    let live = encode_frame(
+                        Metadata::Output {
+                            sequence: 2,
+                            gap: None,
+                        },
+                        redraw.as_bytes(),
+                        false,
+                    )
+                    .unwrap();
+                    socket.send(Message::Binary(live.into())).await.unwrap();
+                }
+                while let Some(Ok(_)) = socket.recv().await {}
+            })
+        }
+    }));
+
+    let root = tempfile::tempdir().unwrap();
+    let relay = super::test_e2e_relay::MockE2eRelay::spawn("a", gateway).await;
+    let service = super::service::PairedHostService::open_test_loopback(root.path().join("data"));
+    let host = relay.pair(&service).await;
+    let descriptor = Descriptor {
+        host_id: host.host_id,
+        generation: host.generation,
+        target: m::RemoteTerminalTarget {
+            machine_id: "a".into(),
+            daemon_epoch: Epoch(1),
+            session_id: "s".into(),
+        },
+        after_sequence: None,
+    };
+    let b_hub = Arc::new(TerminalOutputHub::new(64 * 1024));
+    let mut proxy = Proxy::new(descriptor, b_hub.clone()).unwrap();
+    proxy.remember_geometry(45, 20);
+    proxy
+        .reattach(&MachineClient::new(), &service)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), proxy.receive())
+        .await
+        .unwrap()
+        .unwrap();
+
+    proxy.remember_geometry(150, 40);
+    proxy
+        .reattach(&MachineClient::new(), &service)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), proxy.receive())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let paired_screen = b_hub.visible_screen_text(proxy.id()).unwrap().text;
+    assert_eq!(paired_screen, expected);
+    assert_eq!(
+        paired_screen.lines().rev().find(|l| !l.trim().is_empty()),
+        Some(PROMPT.trim_end())
+    );
+    assert_eq!(b_hub.current_geometry(proxy.id()), Some((150, 40)));
+
+    drop(proxy);
+    relay.shutdown().await;
+    drop(service);
+    root.close().unwrap();
+}

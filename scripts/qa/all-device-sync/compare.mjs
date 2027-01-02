@@ -116,3 +116,21 @@ export function sessionsWithSeveralLeaves(documents) {
   }
   return [...count].filter(([, leaves]) => leaves > 1).map(([session]) => session);
 }
+
+/** The last non-empty line of a terminal's screen text, trimmed on the right. */
+export function lastPromptLine(text) {
+  const lines = String(text ?? '').split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i].trimEnd();
+    if (line.length > 0) return line;
+  }
+  return '';
+}
+
+/** Where a paired desktop's last prompt line differs from the owner's, or null when they match. */
+export function promptLineDifference(ownerText, pairedText) {
+  const owner = lastPromptLine(ownerText);
+  const paired = lastPromptLine(pairedText);
+  if (!owner || owner === paired) return null;
+  return `last prompt line: owner ${JSON.stringify(owner)}, paired ${JSON.stringify(paired)}`;
+}

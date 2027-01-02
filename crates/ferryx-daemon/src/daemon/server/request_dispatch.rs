@@ -2133,7 +2133,11 @@ impl DaemonServer {
                                         } else {
                                             None
                                         };
-                                        match keeper_geometry {
+                                        match keeper_geometry.or_else(|| {
+                                            self.terminal_service
+                                                .output_hub()
+                                                .current_geometry(&session_id)
+                                        }) {
                                             Some((cols, rows)) => (Some(cols), Some(rows)),
                                             None => (None, None),
                                         }

@@ -145,7 +145,10 @@ fn delta_needs_whole(ranges: &[HistoryRange], cursor_size: Option<(u16, u16)>) -
     sizes.any(|size| size != first) || cursor_size != Some(first)
 }
 
-fn size_at_sequence(ledger: &[ResizePoint], sequence: u64) -> Option<(u16, u16)> {
+fn size_at_sequence(
+    ledger: &std::collections::VecDeque<ResizePoint>,
+    sequence: u64,
+) -> Option<(u16, u16)> {
     ledger
         .iter()
         .rev()
@@ -390,8 +393,8 @@ impl TerminalOutputHub {
             let (mut snapshot, mut history_ranges) = replay(after_sequence);
             let mut deferred = None;
             let contiguous_delta = after_sequence.is_some() && snapshot.gap.is_none();
-            let cursor_size = after_sequence
-                .and_then(|after| size_at_sequence(hub.resize_ledger.as_slices().0, after));
+            let cursor_size =
+                after_sequence.and_then(|after| size_at_sequence(&hub.resize_ledger, after));
             // The client holds the screen before this delta but not the sizes its parts were
             // written for ([`MachineAttachment::at_session_size`]).
             let whole = (contiguous_delta && delta_needs_whole(&history_ranges, cursor_size))
