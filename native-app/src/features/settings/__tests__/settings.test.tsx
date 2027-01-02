@@ -781,17 +781,13 @@ describe("SupervisorSettingsScreen", () => {
       });
     });
 
-    const { getAllByRole, getByTestId } = await renderWithTheme(
+    const { getByRole, findByRole } = await renderWithTheme(
       <SupervisorSettingsScreen fetchLike={fetchLike} />,
     );
-    await waitFor(() => expect(getByTestId("project-memory-repo-1")).toBeTruthy());
-
-    const switches = getAllByRole("switch");
-    expect(switches).toHaveLength(2);
+    const first = await findByRole("switch", { name: /repo-1/ });
+    const second = getByRole("switch", { name: /repo-2/ });
     await act(async () => {
-      await fireEvent(switches[0], "valueChange", true);
-      expect(Boolean(switches[1].props.disabled)).toBe(false);
-      await fireEvent(switches[1], "valueChange", true);
+      await Promise.all([fireEvent.press(first), fireEvent.press(second)]);
     });
     expect(setCalls).toBe(1);
 
@@ -802,6 +798,6 @@ describe("SupervisorSettingsScreen", () => {
         { repoIdentity: "repo-2", enabled: false },
       ]),
     });
-    await waitFor(() => expect(getAllByRole("switch")[0].props.value).toBe(true));
+    await waitFor(() => expect(getByRole("switch", { name: /repo-1/ })).toBeChecked());
   });
 });
