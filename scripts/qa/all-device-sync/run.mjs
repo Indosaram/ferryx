@@ -2,11 +2,13 @@
 // Two real Ferryx desktops and two phone pages on isolated daemons, compared with the owner's
 // documents after every step of the all-device continuity plan. Linux only.
 //   bun scripts/qa/all-device-sync/run.mjs --evidence DIR [--old-machine a|b] [--new-app]
-//     [--until gate|paired] [--rounds N] [--successors new|old,...] [--cut b] [--lose tab|session] [--build DIR]
+//     [--until gate|paired] [--rounds N] [--pace MS] [--successors new|old,...] [--cut b] [--lose tab|session] [--build DIR]
 // --old-machine  that machine runs the build of the commit before the change (OLD_COMMIT)
 // --new-app      only the daemon of the old machine is old, as after an update its app restarted for
 // --until        stop after an earlier stage; takeovers hands every terminal of two worktrees round
-//                all four clients --rounds times instead of the steps
+//                all four clients --rounds times instead of the steps; contention lets three clients
+//                take one terminal from each other during and after each of --rounds handovers
+// --pace         how long a refused client reads before it takes the terminal back in contention
 // --successors   the builds machine a's daemon hands over to, one a round and from the first again; by
 //                default the build that machine runs
 // --cut b        take desktop B's link down before the first step: the comparison has to fail
@@ -16,7 +18,7 @@
 //
 // The account server, relay, daemons, apps and pages all run on 127.0.0.1 in directories of the
 // run; processes.mjs finds everything that was started by the run directory in its environment.
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 
@@ -34,6 +36,7 @@ const { values: options } = parseArgs({ options: {
   'new-app': { type: 'boolean', default: false },
   until: { type: 'string', default: 'steps' },
   rounds: { type: 'string', default: '10' },
+  pace: { type: 'string', default: '1500' },
   successors: { type: 'string' },
   cut: { type: 'string' },
   lose: { type: 'string' },
@@ -42,7 +45,8 @@ const { values: options } = parseArgs({ options: {
 const fail = (message) => { console.error(`all-device-sync: ${message}`); process.exit(2); };
 if (process.platform !== 'linux') fail('Linux only');
 if (!options.evidence) fail('--evidence DIR is required');
-if (!['phones', 'gate', 'paired', 'takeovers', 'outages', 'handover', 'steps'].includes(options.until)) fail('--until takes phones, gate, paired, takeovers, outages, handover or steps');
+if (!['phones', 'gate', 'paired', 'takeovers', 'outages', 'handover', 'contention', 'steps'].includes(options.until)) fail('--until takes phones, gate, paired, takeovers, outages, handover, contention or steps');
+if (!(Number(options.pace) >= 0)) fail('--pace takes milliseconds');
 if (!(Number(options.rounds) > 0)) fail('--rounds takes a number');
 if (![undefined, 'a', 'b'].includes(options['old-machine'])) fail('--old-machine takes a or b');
 if (options['new-app'] && !options['old-machine']) fail('--new-app needs --old-machine');
@@ -136,6 +140,13 @@ try {
   console.error(error);
 }
 await clean();
+// A job on a runner leaves nothing but its log, so a failure takes what its pages say along. Without
+// the sign-in of the run: dumps hold names and sizes only.
+if (!report.passed && process.env.GITHUB_ACTIONS) {
+  const kept = readdirSync(evidence).filter((name) => /^(page-|error-|refused-again-)/.test(name) && !name.includes('-saved.json'));
+  const packed = await new Response(Bun.spawn(['tar', 'czf', '-', '-C', evidence, 'report.json', 'logs/scenario.log', ...kept], { stdout: 'pipe', stderr: 'inherit' }).stdout).arrayBuffer();
+  for (const line of Buffer.from(packed).toString('base64').match(/.{1,1400}/g) ?? []) console.log(`EVIDENCE:${line}`);
+}
 console.log(`all-device-sync: ${report.passed ? 'PASS' : 'FAIL'}; report in ${path.join(evidence, 'report.json')}`);
 process.exit(report.passed ? 0 : 1);
 

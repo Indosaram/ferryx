@@ -236,6 +236,15 @@ export class Desktop extends Session {
       const told = window.qaPanes = [];
       const note = (entry) => told.push({ at: Date.now(), ...entry });
       const { invoke, transformCallback } = window.__TAURI_INTERNALS__;
+      // The app's own questions to its daemon about a pane, with the answers.
+      const request = window.fetch.bind(window);
+      window.fetch = (input, init) => {
+        const answer = request(input, init);
+        const asked = /cmd_(terminal_remote_(status|retry)|paired_terminal_reattach)/.exec(String(input?.url ?? input))?.[0];
+        if (!asked) return answer;
+        const since = Date.now();
+        return answer.then(async (reply) => { note({ asked, since, answer: (await reply.clone().text()).slice(0, 1500) }); return reply; });
+      };
       const seen = new Map();
       setInterval(() => {
         for (const pane of document.querySelectorAll('[data-testid="native-terminal-viewport"]')) {
@@ -258,6 +267,8 @@ export class Desktop extends Session {
 
   /** Presses "Use here" when the shown pane says another device controls it, and tells whether it did. */
   /** The other pane of a split can be held by another device too: only the one that is read counts. */
+  async offersTakeOver(leafId) { return Boolean(await this.find(`[data-leaf-id="${leafId}"] [data-testid="terminal-pane-overlay"] button`, 'Use here')); }
+
   async takeOver(leafId = null) {
     const button = await this.find(`${leafId ? `[data-leaf-id="${leafId}"] ` : ''}[data-testid="terminal-pane-overlay"] button`, 'Use here');
     if (button) await this.call('POST', `/element/${button}/click`, {});
@@ -560,7 +571,33 @@ export const PAGE_RECORD = `{
   };
 }`;
 
+/** Takes a terminal over each time the client is refused anew; a card that still stands after a press is the same refusal. */
+export function takeOvers(client, leafId, onPress = () => {}) {
+  let isAnswered = false;
+  const presses = [];
+  return { presses, react: async () => {
+    const isOffered = await client.offersTakeOver(leafId);
+    if (!isOffered) isAnswered = false;
+    if (isAnswered) return;
+    // Without the button it still asks again for a phone that was cut off while it came back.
+    if (isOffered) await onPress(presses.length);
+    if (await client.takeOver(leafId)) {
+      isAnswered = true;
+      presses.push(Date.now());
+    }
+  } };
+}
+
 export class Phone extends Session {
+  async offersTakeOver() { return Boolean(await this.find('[data-testid="remote-terminal-takeover"]')); }
+
+  /** What a person sees of the terminal: its state, the card over it and how many of its lines hold text. */
+  terminalState() {
+    return this.run(`return { lines: [...document.querySelectorAll("[data-grid-line]")].filter((line) => line.textContent.trim()).length,
+      card: document.querySelector('[data-testid^="remote-terminal-outcome"]')?.textContent ?? null,
+      label: [...document.querySelectorAll("span")].map((node) => node.textContent.trim()).find((text) => /^(Live|Blocked|Exited|Connecting.*)$/.test(text)) ?? null };`);
+  }
+
   async record() { writeFileSync(path.join(this.evidence, `page-${this.name}.log`), await this.run('return sessionStorage.getItem("qa.record") ?? "nothing recorded: " + window.qaRecordError;')); }
 
   async dump(label) {
@@ -664,6 +701,39 @@ export class Phone extends Session {
   }
 
   /** Shows one session of the open worktree as a terminal. */
+  /** What the terminal's component holds, for a page that says "Live" and draws nothing: its refs and states by position. */
+  terminalInternals() {
+    return this.run(`
+      const node = document.querySelector('[data-testid="remote-terminal-grid"]');
+      let fiber = node && node[Object.keys(node).find((key) => key.startsWith("__reactFiber"))];
+      const brief = (value) => {
+        if (value === null || typeof value !== "object") return typeof value === "function" ? "function" : typeof value === "string" ? value.slice(0, 60) : value;
+        if (value instanceof Node) return value.nodeName;
+        if ("sessionId" in value && "token" in value) return { sessionId: value.sessionId, geometry: value.geometry };
+        if ("readyState" in value && !window.qaFrames) {
+          const frames = window.qaFrames = [];
+          const handle = value.onmessage;
+          value.onmessage = (event) => {
+            frames.push(Date.now() + " " + (typeof event.data === "string" ? event.data.replace(/"token":"[^"]*"/g, "").slice(0, 160) : "binary " + event.data.byteLength));
+            try { handle(event); } catch (error) { frames.push("threw " + error); throw error; }
+          };
+        }
+        if ("readyState" in value) return { readyState: value.readyState, onmessage: Boolean(value.onmessage), onclose: Boolean(value.onclose), onopen: Boolean(value.onopen) };
+        if (Array.isArray(value.lines)) return { grid: value.lines.length, cols: value.cols, rows: value.rows, text: value.lines.filter((line) => line.runs?.some((run) => run.text?.trim())).length };
+        return Object.keys(value).slice(0, 8).join();
+      };
+      for (; fiber; fiber = fiber.return) {
+        const held = [];
+        for (let hook = fiber.memoizedState, at = 0; hook && typeof hook === "object" && "next" in hook; hook = hook.next, at += 1) {
+          const value = hook.memoizedState;
+          if (hook.queue) held.push([at, "state", brief(value)]);
+          else if (value && typeof value === "object" && !Array.isArray(value) && "current" in value) held.push([at, "ref", brief(value.current)]);
+        }
+        if (held.length > 20) return { held: held.filter(([, , value]) => value !== null && value !== false && value !== 0 && value !== "function" && value !== undefined), frames: window.qaFrames, hidden: document.hidden };
+      }
+      return null;`);
+  }
+
   async openSession(sessionId) {
     const { value: row } = await this.until(`session ${sessionId} listed`, async () => (await this.sessions()).find((candidate) => candidate.sessionId === sessionId));
     await this.click(`[data-testid="session-switcher-tab-${row.id}"]`);
