@@ -1,3 +1,9 @@
+//! Hardware Media Foundation encoding of D3D11 textures.
+//!
+//! Region control: none is exposed. The transform is driven through force-keyframe, intra
+//! refresh, bitrate and scenario properties; no QP map or ROI sample attribute is set.
+//! Dirty rects therefore only skip whole unchanged frames (`idle_gate.rs`).
+
 use std::collections::BTreeMap;
 use std::mem::ManuallyDrop;
 use std::ops::{Deref, DerefMut};

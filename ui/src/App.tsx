@@ -83,6 +83,7 @@ import { browserTabNavigation } from "./lib/browserTabNavigation";
 import { useBrowserLibrarySync } from "./lib/browserLibrarySync";
 import { listen } from "@tauri-apps/api/event";
 import { CLI_OPEN_FILE_EVENT, parseCliOpenFilePayload } from "./lib/cliOpenFile";
+import { CLI_OPEN_RD_SHARE_EVENT, parseCliOpenRdSharePayload } from "./lib/cliOpenRdShare";
 import { registerBuiltInBrowserLinkOpener, registerWorktreePathOpener } from "./lib/linkRouting";
 import {
   adoptCliBrowserSession,
@@ -6194,7 +6195,7 @@ function WorkspaceApp({
   }, []);
   // Settings > Remote hands one machine to Remote Desktop mode: connect it in the keep-alive store
   // and switch the shell there instead of opening a worktree tab that would unmount on switch.
-  const handleOpenRemoteDesktop = useCallback((hostId: string, label: string) => {
+  const handleOpenRemoteDesktop = useCallback((hostId: string, label: string, shareGrantId?: string) => {
     dropQueuedSelection();
     if (activeRemoteHostRef.current) return;
     settingsOnboardingResumeRef.current = null;
@@ -6203,7 +6204,7 @@ function WorkspaceApp({
     setSettingsRemoteContext(undefined);
     setRemoteDesktopHostId(hostId);
     selectActivityMode("remoteDesktop");
-    void remoteDesktopStore.connect(hostId, label);
+    void remoteDesktopStore.connect(hostId, label, shareGrantId);
   }, [dropQueuedSelection, selectActivityMode]);
   // Settings > Remote hands one machine to Add Project; the dialog routes pairedDaemon to its form.
   const handleOpenMachineProject = useCallback((target: MachineProjectTarget) => {
@@ -7793,6 +7794,22 @@ function WorkspaceApp({
       unlisten?.();
     };
   }, [openFilePreviewTab, reportRuntimeError]);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<unknown>(CLI_OPEN_RD_SHARE_EVENT, (event) => {
+      const share = parseCliOpenRdSharePayload(event.payload);
+      if (share) handleOpenRemoteDesktop(share.hostId, share.label, share.grantId);
+    }, { target: currentWindowLabel() }).then((cleanup) => {
+      if (disposed) cleanup();
+      else unlisten = cleanup;
+    }).catch(reportRuntimeError);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [handleOpenRemoteDesktop, reportRuntimeError]);
 
   // Named browser profiles on macOS follow the Chromium engine, which the status read installs
   // from a release bundle; Settings and the sign-in bar announce later installs and removals.

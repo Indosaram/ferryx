@@ -20,11 +20,12 @@ use std::{
 
 pub struct PortalCapture;
 impl PortalCapture {
+    /// `on_frame` gets `None` whenever a loop turn (at most 50 ms) brought no new picture.
     pub fn run(
         fps: u32,
         metadata_cursor: bool,
         stop: &AtomicBool,
-        mut on_frame: impl FnMut(CapturedFrame),
+        mut on_frame: impl FnMut(Option<CapturedFrame>),
         mut on_cursor: impl FnMut(ferryx_rd_proto::CursorUpdate, Option<ferryx_rd_proto::CursorShape>),
     ) -> Result<()> {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -165,6 +166,7 @@ fn packed_frame_with_alpha(
         height,
         stride: row as u32,
         bgra,
+        // SPA_META_VideoDamage is not negotiated; the publisher compares pixels instead.
         damage: Vec::new(),
         presentation_time_ns: 0,
     })
@@ -196,7 +198,7 @@ fn run_pipewire(
     node: u32,
     fps: u32,
     stop: &AtomicBool,
-    on_frame: &mut impl FnMut(CapturedFrame),
+    on_frame: &mut impl FnMut(Option<CapturedFrame>),
     on_cursor: &mut impl FnMut(ferryx_rd_proto::CursorUpdate, Option<ferryx_rd_proto::CursorShape>),
 ) -> Result<()> {
     pw::init();
@@ -394,10 +396,9 @@ fn run_pipewire(
         if let Some(value) = cursor.borrow_mut().take() {
             on_cursor(value.0, value.1);
         }
-        if let Some(value) = frame.borrow_mut().take() {
-            received = true;
-            on_frame(value);
-        }
+        let value = frame.borrow_mut().take();
+        received |= value.is_some();
+        on_frame(value);
         if !received && Instant::now() >= deadline {
             bail!("portal first frame deadline expired");
         }

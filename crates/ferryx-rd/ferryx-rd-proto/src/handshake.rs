@@ -61,6 +61,8 @@ impl Capabilities {
     /// The client measures direct path candidates with echo datagrams and names the one media
     /// moves to; used only together with `DIRECT_PATH`.
     pub const DIRECT_PATH_ECHO: Self = Self(1 << 34);
+    /// One viewer at a time owns input (`TakeControl`, `ReleaseControl`, `ControlOwnerChanged`).
+    pub const CONTROL_OWNERSHIP: Self = Self(1 << 35);
 
     pub const fn empty() -> Self {
         Self(0)
@@ -132,7 +134,8 @@ impl Capabilities {
                 | Self::UNICODE_TEXT.0
                 | Self::WHEEL_UNIT.0
                 | Self::MIC_UPLINK.0
-                | Self::INPUT_STATUS.0,
+                | Self::INPUT_STATUS.0
+                | Self::CONTROL_OWNERSHIP.0,
         )
     }
 

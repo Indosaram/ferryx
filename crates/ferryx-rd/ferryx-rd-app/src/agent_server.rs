@@ -14,10 +14,13 @@ use tokio::{
     task::JoinSet,
 };
 
-use crate::agent_input::{
-    convert_agent_action_to_steps, encode_nv12_screenshot_with_options, AgentAction, CropRect,
-    CursorOverlay, ExtendedScreenInfo, FrameMetadata, InputStateTracker, InputStep, MouseButton,
-    ScreenInfo, ScreenshotFormat, ScreenshotOptions,
+use crate::{
+    agent_error::{AgentErrorReason, AgentFailure, AgentSurface},
+    agent_input::{
+        convert_agent_action_to_steps, encode_nv12_screenshot_with_options, AgentAction, CropRect,
+        CursorOverlay, ExtendedScreenInfo, FrameMetadata, InputStateTracker, InputStep,
+        MouseButton, ScreenInfo, ScreenshotFormat, ScreenshotOptions, INPUT_BATCH_EVENTS,
+    },
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -74,14 +77,35 @@ pub struct FrameSnapshot {
     pub metadata: Option<FrameMetadata>,
 }
 
+/// A multi-event send that stopped part way; the first `applied` events were accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartialSendError {
+    pub applied: usize,
+    pub message: String,
+}
+
+/// A failure before the first event was accepted.
+impl From<String> for PartialSendError {
+    fn from(message: String) -> Self {
+        Self {
+            applied: 0,
+            message,
+        }
+    }
+}
+
 pub trait AgentServerBackend: Send + Sync + 'static {
     fn send_input_event(&self, event: ferryx_rd_proto::InputEvent) -> Result<(), String>;
     /// Dispatches a consecutive burst of input events in order. Backends that support
     /// coalescing (such as `ClientSession::send_inputs`) override this to amortize
     /// locking and UDP framing across the entire batch.
-    fn send_input_events(&self, events: &[ferryx_rd_proto::InputEvent]) -> Result<(), String> {
-        for event in events {
-            self.send_input_event(event.clone())?;
+    fn send_input_events(
+        &self,
+        events: &[ferryx_rd_proto::InputEvent],
+    ) -> Result<(), PartialSendError> {
+        for (applied, event) in events.iter().enumerate() {
+            self.send_input_event(*event)
+                .map_err(|message| PartialSendError { applied, message })?;
         }
         Ok(())
     }
@@ -106,19 +130,14 @@ pub trait AgentServerBackend: Send + Sync + 'static {
     fn get_cursor_overlay(&self) -> Option<CursorOverlay> {
         None
     }
-    fn send_unicode_text(&self, text: &str, pos: (f32, f32)) -> Result<usize, String> {
-        let mut count = 0;
-        let mut buf = [0u16; 2];
-        for ch in text.chars() {
-            let units = ch.encode_utf16(&mut buf);
-            for unit in units {
-                self.send_input_event(ferryx_rd_proto::InputEvent::unicode_char(
-                    *unit, pos.0, pos.1,
-                ))?;
-                count += 1;
-            }
-        }
-        Ok(count)
+    /// Types `text` and returns the event count, one event per UTF-16 unit.
+    fn send_unicode_text(&self, text: &str, pos: (f32, f32)) -> Result<usize, PartialSendError> {
+        let events: Vec<_> = text
+            .encode_utf16()
+            .map(|unit| ferryx_rd_proto::InputEvent::unicode_char(unit, pos.0, pos.1))
+            .collect();
+        self.send_input_events(&events)?;
+        Ok(events.len())
     }
     fn read_clipboard(&self) -> Result<String, String> {
         Err("RD_CLIPBOARD_UNSUPPORTED: clipboard read is unsupported by this backend".to_string())
@@ -472,9 +491,13 @@ async fn handle_connection(
                 }
                 _ => return Err(err),
             };
-            let json =
-                serde_json::to_vec(&serde_json::json!({"ok": false, "error": err.to_string()}))?;
-            return send_response(&mut stream, status, text, "application/json", &json).await;
+            let reason = if status == 408 {
+                AgentErrorReason::Timeout
+            } else {
+                AgentErrorReason::InvalidRequest
+            };
+            let failure = AgentFailure::new(reason, err.to_string());
+            return send_failure(&mut stream, status, text, &failure).await;
         }
     };
     let n = buf.len();
@@ -527,14 +550,8 @@ async fn handle_connection(
     macro_rules! require_auth {
         () => {
             if !check_auth_header(auth_token.as_deref(), headers_text) {
-                return send_response(
-                    &mut stream,
-                    401,
-                    "Unauthorized",
-                    "application/json",
-                    b"{\"ok\":false,\"error\":\"unauthorized\"}",
-                )
-                .await;
+                let failure = AgentFailure::new(AgentErrorReason::Unauthorized, "unauthorized");
+                return send_failure(&mut stream, 401, "Unauthorized", &failure).await;
             }
         };
     }
@@ -553,14 +570,7 @@ async fn handle_connection(
         ("GET", "/api/v1/screen/info") => {
             require_auth!();
             if !backend.is_session_alive() {
-                return send_response(
-                    &mut stream,
-                    503,
-                    "Service Unavailable",
-                    "application/json",
-                    br#"{"ok":false,"code":"RD_SESSION_DISCONNECTED","error":"remote desktop session is disconnected"}"#,
-                )
-                .await;
+                return reject_dead_session(&mut stream).await;
             }
             let info = work
                 .blocking(move || backend.get_extended_screen_info())
@@ -571,14 +581,7 @@ async fn handle_connection(
         ("POST", "/api/v1/screen/display") => {
             require_auth!();
             if !backend.is_session_alive() {
-                return send_response(
-                    &mut stream,
-                    503,
-                    "Service Unavailable",
-                    "application/json",
-                    br#"{"ok":false,"code":"RD_SESSION_DISCONNECTED","error":"remote desktop session is disconnected"}"#,
-                )
-                .await;
+                return reject_dead_session(&mut stream).await;
             }
             #[derive(serde::Deserialize)]
             struct DisplaySwitchBody {
@@ -587,27 +590,17 @@ async fn handle_connection(
             let req: DisplaySwitchBody = match serde_json::from_slice(body) {
                 Ok(req) => req,
                 Err(err) => {
-                    let json = serde_json::to_vec(
-                        &serde_json::json!({"ok": false, "error": format!("invalid display switch payload: {err}")}),
-                    )?;
-                    return send_response(
-                        &mut stream,
-                        400,
-                        "Bad Request",
-                        "application/json",
-                        &json,
-                    )
-                    .await;
+                    let failure = AgentFailure::new(
+                        AgentErrorReason::InvalidRequest,
+                        format!("invalid display switch payload: {err}"),
+                    );
+                    return send_failure(&mut stream, 400, "Bad Request", &failure).await;
                 }
             };
             let (status, text, resp) = work
                 .blocking(move || match backend.switch_display(req.display_index) {
                     Ok(info) => (200, "OK", serde_json::json!({ "ok": true, "screen": info })),
-                    Err(err) => (
-                        400,
-                        "Bad Request",
-                        serde_json::json!({ "ok": false, "error": err }),
-                    ),
+                    Err(err) => (400, "Bad Request", failure_json(&err.into())),
                 })
                 .await?;
             let json = serde_json::to_vec(&resp)?;
@@ -616,23 +609,12 @@ async fn handle_connection(
         ("GET", "/api/v1/clipboard") => {
             require_auth!();
             if !backend.is_session_alive() {
-                return send_response(
-                    &mut stream,
-                    503,
-                    "Service Unavailable",
-                    "application/json",
-                    br#"{"ok":false,"code":"RD_SESSION_DISCONNECTED","error":"remote desktop session is disconnected"}"#,
-                )
-                .await;
+                return reject_dead_session(&mut stream).await;
             }
             let (status, text, resp) = work
                 .blocking(move || match backend.read_clipboard() {
                     Ok(text) => (200, "OK", serde_json::json!({ "ok": true, "text": text })),
-                    Err(err) => (
-                        400,
-                        "Bad Request",
-                        serde_json::json!({ "ok": false, "error": err }),
-                    ),
+                    Err(err) => (400, "Bad Request", failure_json(&err.into())),
                 })
                 .await?;
             let json = serde_json::to_vec(&resp)?;
@@ -641,14 +623,7 @@ async fn handle_connection(
         ("POST", "/api/v1/clipboard") => {
             require_auth!();
             if !backend.is_session_alive() {
-                return send_response(
-                    &mut stream,
-                    503,
-                    "Service Unavailable",
-                    "application/json",
-                    br#"{"ok":false,"code":"RD_SESSION_DISCONNECTED","error":"remote desktop session is disconnected"}"#,
-                )
-                .await;
+                return reject_dead_session(&mut stream).await;
             }
             #[derive(serde::Deserialize)]
             struct ClipboardWriteBody {
@@ -657,28 +632,18 @@ async fn handle_connection(
             let req: ClipboardWriteBody = match serde_json::from_slice(body) {
                 Ok(req) => req,
                 Err(err) => {
-                    let json = serde_json::to_vec(
-                        &serde_json::json!({"ok": false, "error": format!("invalid clipboard payload: {err}")}),
-                    )?;
-                    return send_response(
-                        &mut stream,
-                        400,
-                        "Bad Request",
-                        "application/json",
-                        &json,
-                    )
-                    .await;
+                    let failure = AgentFailure::new(
+                        AgentErrorReason::InvalidRequest,
+                        format!("invalid clipboard payload: {err}"),
+                    );
+                    return send_failure(&mut stream, 400, "Bad Request", &failure).await;
                 }
             };
             let bytes = req.text.len();
             let (status, text, resp) = work
                 .blocking(move || match backend.write_clipboard(&req.text) {
                     Ok(()) => (200, "OK", serde_json::json!({ "ok": true, "bytes": bytes })),
-                    Err(err) => (
-                        400,
-                        "Bad Request",
-                        serde_json::json!({ "ok": false, "error": err }),
-                    ),
+                    Err(err) => (400, "Bad Request", failure_json(&err.into())),
                 })
                 .await?;
             let json = serde_json::to_vec(&resp)?;
@@ -687,40 +652,21 @@ async fn handle_connection(
         ("GET", path) if path.starts_with("/api/v1/screen/screenshot") => {
             require_auth!();
             if !backend.is_session_alive() {
-                return send_response(
-                    &mut stream,
-                    503,
-                    "Service Unavailable",
-                    "application/json",
-                    br#"{"ok":false,"code":"RD_SESSION_DISCONNECTED","error":"remote desktop session is disconnected"}"#,
-                )
-                .await;
+                return reject_dead_session(&mut stream).await;
             }
             let permit = match work.screenshots.clone().try_acquire_owned() {
                 Ok(permit) => permit,
                 Err(_) => {
-                    return send_response(
-                        &mut stream,
-                        429,
-                        "Too Many Requests",
-                        "application/json",
-                        br#"{"ok":false,"error":"screenshot busy"}"#,
-                    )
-                    .await
+                    let failure =
+                        AgentFailure::new(AgentErrorReason::ScreenshotBusy, "screenshot busy");
+                    return send_failure(&mut stream, 429, "Too Many Requests", &failure).await;
                 }
             };
             let options = match parse_screenshot_query(path) {
                 Ok(options) => options,
                 Err(err) => {
-                    let json = serde_json::to_vec(&serde_json::json!({"ok": false, "error": err}))?;
-                    return send_response(
-                        &mut stream,
-                        400,
-                        "Bad Request",
-                        "application/json",
-                        &json,
-                    )
-                    .await;
+                    let failure = AgentFailure::new(AgentErrorReason::InvalidRequest, err);
+                    return send_failure(&mut stream, 400, "Bad Request", &failure).await;
                 }
             };
 
@@ -773,17 +719,16 @@ async fn handle_connection(
                                     }
                                     (200, "OK", json_resp)
                                 }
-                                Err(err) => (
-                                    500,
-                                    "Internal Error",
-                                    serde_json::json!({"ok": false, "error": err}),
-                                ),
+                                Err(err) => (500, "Internal Error", failure_json(&err.into())),
                             }
                         }
                         None => (
                             404,
                             "Not Found",
-                            serde_json::json!({"ok": false, "error": "no active frame received yet"}),
+                            failure_json(&AgentFailure::new(
+                                AgentErrorReason::NoFrame,
+                                "no active frame received yet",
+                            )),
                         ),
                     }
                 })
@@ -877,14 +822,7 @@ async fn handle_connection(
         ("POST", "/api/v1/input/action") | ("POST", "/api/v1/input/batch") => {
             require_auth!();
             if !backend.is_session_alive() {
-                return send_response(
-                    &mut stream,
-                    503,
-                    "Service Unavailable",
-                    "application/json",
-                    br#"{"ok":false,"code":"RD_SESSION_DISCONNECTED","error":"remote desktop session is disconnected"}"#,
-                )
-                .await;
+                return reject_dead_session(&mut stream).await;
             }
             if work.input_closed.load(Ordering::SeqCst) {
                 return reject_input(&mut stream).await;
@@ -902,16 +840,11 @@ async fn handle_connection(
                     } else {
                         "batch"
                     };
-                    let resp = serde_json::json!({"ok": false, "error": format!("invalid JSON {kind}: {err}")});
-                    let json = serde_json::to_vec(&resp)?;
-                    return send_response(
-                        &mut stream,
-                        400,
-                        "Bad Request",
-                        "application/json",
-                        &json,
-                    )
-                    .await;
+                    let failure = AgentFailure::new(
+                        AgentErrorReason::InvalidRequest,
+                        format!("invalid JSON {kind}: {err}"),
+                    );
+                    return send_failure(&mut stream, 400, "Bad Request", &failure).await;
                 }
             };
 
@@ -932,16 +865,10 @@ async fn handle_connection(
                     "OK",
                     serde_json::json!({"ok": true, "events_sent": total_events}),
                 ),
-                Err(ActionDispatchError::Invalid(err)) => (
-                    400,
-                    "Bad Request",
-                    serde_json::json!({"ok": false, "error": err}),
-                ),
-                Err(ActionDispatchError::Backend(err)) => (
-                    500,
-                    "Internal Error",
-                    serde_json::json!({"ok": false, "error": err}),
-                ),
+                Err(ActionDispatchError::Invalid(err)) => (400, "Bad Request", failure_json(&err)),
+                Err(ActionDispatchError::Backend(err)) => {
+                    (500, "Internal Error", failure_json(&err))
+                }
             };
             let json = serde_json::to_vec(&resp)?;
             send_response(&mut stream, status, text, "application/json", &json).await
@@ -968,7 +895,7 @@ async fn handle_connection(
             };
             let mut resp = serde_json::json!({ "ok": error.is_none(), "reset_events_sent": count });
             if let Some(error) = error {
-                resp["error"] = error.into();
+                attach_failure(&mut resp, &error.into());
             }
             let json = serde_json::to_vec(&resp)?;
             send_response(&mut stream, status, text, "application/json", &json).await
@@ -979,27 +906,61 @@ async fn handle_connection(
                 .await
         }
         _ => {
-            send_response(
-                &mut stream,
-                404,
-                "Not Found",
-                "application/json",
-                b"{\"error\":\"not found\"}",
-            )
-            .await
+            let failure = AgentFailure::new(AgentErrorReason::UnknownMethod, "not found");
+            send_failure(&mut stream, 404, "Not Found", &failure).await
         }
     }
 }
 
-async fn reject_input(stream: &mut TcpStream) -> std::io::Result<()> {
+/// Adds `error`, `reason` and the optional `next`/`applied` to a JSON response.
+fn attach_failure(resp: &mut serde_json::Value, failure: &AgentFailure) {
+    let body = failure.body(AgentSurface::Http);
+    resp["error"] = serde_json::json!(failure.message);
+    resp["reason"] = serde_json::json!(body.reason);
+    if !body.next.is_empty() {
+        resp["next"] = serde_json::json!(body.next);
+    }
+    if let Some(applied) = body.applied {
+        resp["applied"] = serde_json::json!(applied);
+    }
+}
+
+fn failure_json(failure: &AgentFailure) -> serde_json::Value {
+    let mut resp = serde_json::json!({ "ok": false });
+    attach_failure(&mut resp, failure);
+    resp
+}
+
+async fn send_failure(
+    stream: &mut TcpStream,
+    status: u16,
+    text: &str,
+    failure: &AgentFailure,
+) -> std::io::Result<()> {
+    let json = serde_json::to_vec(&failure_json(failure))?;
+    send_response(stream, status, text, "application/json", &json).await
+}
+
+async fn reject_dead_session(stream: &mut TcpStream) -> std::io::Result<()> {
+    let mut resp = failure_json(&AgentFailure::new(
+        AgentErrorReason::SessionClosed,
+        "remote desktop session is disconnected",
+    ));
+    resp["code"] = "RD_SESSION_DISCONNECTED".into();
+    let json = serde_json::to_vec(&resp)?;
     send_response(
         stream,
-        409,
-        "Conflict",
+        503,
+        "Service Unavailable",
         "application/json",
-        br#"{"ok":false,"error":"session is disconnecting"}"#,
+        &json,
     )
     .await
+}
+
+async fn reject_input(stream: &mut TcpStream) -> std::io::Result<()> {
+    let failure = AgentFailure::new(AgentErrorReason::SessionClosed, "session is disconnecting");
+    send_failure(stream, 409, "Conflict", &failure).await
 }
 
 fn parse_screenshot_query(path: &str) -> Result<ScreenshotOptions, String> {
@@ -1063,12 +1024,15 @@ fn parse_screenshot_query(path: &str) -> Result<ScreenshotOptions, String> {
 
 #[derive(Debug, Clone)]
 pub enum ActionDispatchError {
-    Invalid(String),
-    Backend(String),
+    Invalid(AgentFailure),
+    Backend(AgentFailure),
 }
 
 /// Executes a batch of [`AgentAction`] values with paced sleeps, bulk Unicode text, clipboard paste,
 /// and rollback-on-failure (`release_inputs`) so held keys/buttons never stick.
+///
+/// Input goes to the backend in calls of at most [`INPUT_BATCH_EVENTS`] events. An error carries
+/// the number of events the backend accepted before it, so a caller resends only the rest.
 pub async fn execute_agent_actions_async(
     backend: &Arc<dyn AgentServerBackend>,
     actions: &[AgentAction],
@@ -1076,12 +1040,42 @@ pub async fn execute_agent_actions_async(
     current_pos: &mut (f32, f32),
     pace_sleeps: bool,
 ) -> Result<usize, ActionDispatchError> {
+    let mut applied = 0;
+    match dispatch_agent_actions(
+        backend,
+        actions,
+        tracker,
+        current_pos,
+        pace_sleeps,
+        &mut applied,
+    )
+    .await
+    {
+        Ok(()) => Ok(applied),
+        Err(ActionDispatchError::Backend(failure)) => Err(ActionDispatchError::Backend(
+            failure.with_applied(applied, actions),
+        )),
+        // A rejected action sends nothing itself, but earlier ones in the batch may have.
+        Err(ActionDispatchError::Invalid(failure)) if applied > 0 => Err(
+            ActionDispatchError::Invalid(failure.with_applied(applied, actions)),
+        ),
+        Err(err) => Err(err),
+    }
+}
+
+async fn dispatch_agent_actions(
+    backend: &Arc<dyn AgentServerBackend>,
+    actions: &[AgentAction],
+    tracker: &mut InputStateTracker,
+    current_pos: &mut (f32, f32),
+    pace_sleeps: bool,
+    applied: &mut usize,
+) -> Result<(), ActionDispatchError> {
     let screen = backend.get_extended_screen_info();
     let host_is_macos = screen
         .host_os
         .as_deref()
         .is_some_and(|os| os.eq_ignore_ascii_case("macos"));
-    let mut total_events = 0usize;
     let mut held_buttons: std::collections::HashSet<MouseButton> = std::collections::HashSet::new();
     let mut held_keys: std::collections::HashMap<u16, ferryx_rd_proto::Modifiers> =
         std::collections::HashMap::new();
@@ -1105,10 +1099,10 @@ pub async fn execute_agent_actions_async(
                     &mut pending_events,
                     &mut held_buttons,
                     &mut held_keys,
-                    &mut total_events,
+                    applied,
                 )
                 .await?;
-                return Err(ActionDispatchError::Invalid(err.to_string()));
+                return Err(ActionDispatchError::Invalid(err.into()));
             }
         };
 
@@ -1122,7 +1116,7 @@ pub async fn execute_agent_actions_async(
                         &mut pending_events,
                         &mut held_buttons,
                         &mut held_keys,
-                        &mut total_events,
+                        applied,
                     )
                     .await?;
                     if pace_sleeps && !dur.is_zero() {
@@ -1137,24 +1131,25 @@ pub async fn execute_agent_actions_async(
                         &mut pending_events,
                         &mut held_buttons,
                         &mut held_keys,
-                        &mut total_events,
+                        applied,
                     )
                     .await?;
                     let b = Arc::clone(backend);
                     let pos = *current_pos;
                     let sent = tokio::task::spawn_blocking(move || b.send_unicode_text(&text, pos))
                         .await
-                        .map_err(|e| ActionDispatchError::Backend(e.to_string()))?;
+                        .map_err(|e| ActionDispatchError::Backend(e.to_string().into()))?;
                     match sent {
-                        Ok(n) => total_events += n.max(1),
+                        Ok(n) => *applied += n,
                         Err(err) => {
+                            *applied += err.applied;
                             return Err(rollback_held_async(
                                 backend,
                                 tracker,
                                 *current_pos,
                                 held_buttons,
                                 held_keys,
-                                err,
+                                err.message,
                             )
                             .await);
                         }
@@ -1168,13 +1163,13 @@ pub async fn execute_agent_actions_async(
                         &mut pending_events,
                         &mut held_buttons,
                         &mut held_keys,
-                        &mut total_events,
+                        applied,
                     )
                     .await?;
                     let b = Arc::clone(backend);
                     let res = tokio::task::spawn_blocking(move || b.write_clipboard(&text))
                         .await
-                        .map_err(|e| ActionDispatchError::Backend(e.to_string()))?;
+                        .map_err(|e| ActionDispatchError::Backend(e.to_string().into()))?;
                     if let Err(err) = res {
                         return Err(rollback_held_async(
                             backend,
@@ -1186,10 +1181,22 @@ pub async fn execute_agent_actions_async(
                         )
                         .await);
                     }
-                    total_events += 1;
+                    *applied += 1;
                 }
                 InputStep::Event(event) => {
                     pending_events.push(event);
+                    if pending_events.len() == INPUT_BATCH_EVENTS {
+                        flush_pending_events_async(
+                            backend,
+                            tracker,
+                            *current_pos,
+                            &mut pending_events,
+                            &mut held_buttons,
+                            &mut held_keys,
+                            applied,
+                        )
+                        .await?;
+                    }
                 }
             }
         }
@@ -1201,10 +1208,9 @@ pub async fn execute_agent_actions_async(
         &mut pending_events,
         &mut held_buttons,
         &mut held_keys,
-        &mut total_events,
+        applied,
     )
-    .await?;
-    Ok(total_events)
+    .await
 }
 
 async fn flush_pending_events_async(
@@ -1214,7 +1220,7 @@ async fn flush_pending_events_async(
     pending: &mut Vec<ferryx_rd_proto::InputEvent>,
     held_buttons: &mut std::collections::HashSet<MouseButton>,
     held_keys: &mut std::collections::HashMap<u16, ferryx_rd_proto::Modifiers>,
-    total_events: &mut usize,
+    applied: &mut usize,
 ) -> Result<(), ActionDispatchError> {
     use ferryx_rd_proto::InputEventType;
     if pending.is_empty() {
@@ -1266,8 +1272,9 @@ async fn flush_pending_events_async(
     let b = Arc::clone(backend);
     let res = tokio::task::spawn_blocking(move || b.send_input_events(&batch))
         .await
-        .map_err(|e| ActionDispatchError::Backend(e.to_string()))?;
+        .map_err(|e| ActionDispatchError::Backend(e.to_string().into()))?;
     if let Err(err) = res {
+        *applied += err.applied;
         held_buttons.clear();
         held_keys.clear();
         return Err(rollback_held_async(
@@ -1276,13 +1283,13 @@ async fn flush_pending_events_async(
             pos,
             rollback_buttons,
             rollback_keys,
-            err,
+            err.message,
         )
         .await);
     }
     *held_buttons = next_buttons;
     *held_keys = next_keys;
-    *total_events += batch_len;
+    *applied += batch_len;
     Ok(())
 }
 
@@ -1319,7 +1326,7 @@ async fn rollback_held_async(
         Some(cleanup) => format!("{err}; cleanup: {cleanup}"),
         None => err,
     };
-    ActionDispatchError::Backend(message)
+    ActionDispatchError::Backend(message.into())
 }
 
 pub fn release_all_inputs(
@@ -1377,10 +1384,12 @@ async fn handle_session_disconnect(
     work: Arc<ConnectionWork>,
 ) -> std::io::Result<()> {
     if !backend.supports_session_disconnect() {
-        let json = serde_json::to_vec(&serde_json::json!({
-            "ok": false, "disconnected": false,
-            "error": "session disconnect unsupported by this backend",
-        }))?;
+        let mut resp = failure_json(&AgentFailure::new(
+            AgentErrorReason::DisconnectUnsupported,
+            "session disconnect unsupported by this backend",
+        ));
+        resp["disconnected"] = false.into();
+        let json = serde_json::to_vec(&resp)?;
         return send_response(stream, 501, "Not Implemented", "application/json", &json).await;
     }
     let Ok(_disconnect) = work.disconnect.try_lock() else {
@@ -1404,7 +1413,7 @@ async fn handle_session_disconnect(
         "ok": error.is_none(), "disconnected": error.is_none(), "released_inputs": released_inputs,
     });
     if let Some(error) = error {
-        resp["error"] = error.into();
+        attach_failure(&mut resp, &error.into());
         send_response(
             stream,
             500,
@@ -2966,7 +2975,7 @@ mod tests {
             fn send_input_events(
                 &self,
                 events: &[ferryx_rd_proto::InputEvent],
-            ) -> Result<(), String> {
+            ) -> Result<(), PartialSendError> {
                 self.batch_sizes.lock().unwrap().push(events.len());
                 Ok(())
             }
@@ -3021,6 +3030,120 @@ mod tests {
         assert!(total >= 102);
     }
 
+    /// Accepts `capacity` typed events, then fails; cleanup events always pass.
+    struct LimitedTypeBackend {
+        capacity: std::sync::Mutex<usize>,
+        typed: std::sync::Mutex<Vec<ferryx_rd_proto::InputEvent>>,
+        batch_sizes: std::sync::Mutex<Vec<usize>>,
+    }
+    impl LimitedTypeBackend {
+        fn new(capacity: usize) -> Arc<Self> {
+            Arc::new(Self {
+                capacity: std::sync::Mutex::new(capacity),
+                typed: std::sync::Mutex::new(Vec::new()),
+                batch_sizes: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+    }
+    impl AgentServerBackend for LimitedTypeBackend {
+        fn send_input_event(&self, _event: ferryx_rd_proto::InputEvent) -> Result<(), String> {
+            Ok(())
+        }
+        fn send_input_events(
+            &self,
+            events: &[ferryx_rd_proto::InputEvent],
+        ) -> Result<(), PartialSendError> {
+            self.batch_sizes.lock().unwrap().push(events.len());
+            let mut capacity = self.capacity.lock().unwrap();
+            let applied = events.len().min(*capacity);
+            *capacity -= applied;
+            self.typed
+                .lock()
+                .unwrap()
+                .extend_from_slice(&events[..applied]);
+            if applied < events.len() {
+                return Err(PartialSendError {
+                    applied,
+                    message: "scripted transmission failure".into(),
+                });
+            }
+            Ok(())
+        }
+        fn get_screen_info(&self) -> ScreenInfo {
+            FailingReleaseBackend.get_screen_info()
+        }
+        fn get_latest_frame_nv12(&self) -> Option<(u32, u32, Arc<Vec<u8>>)> {
+            None
+        }
+    }
+
+    async fn type_text(
+        backend: &Arc<LimitedTypeBackend>,
+        text: &str,
+    ) -> Result<usize, ActionDispatchError> {
+        let backend: Arc<dyn AgentServerBackend> = backend.clone();
+        execute_agent_actions_async(
+            &backend,
+            &[AgentAction::TypeText {
+                text: text.into(),
+                delay_ms: 0,
+                paste_mode: false,
+            }],
+            &mut InputStateTracker::default(),
+            &mut (0.0, 0.0),
+            false,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn partly_typed_text_reports_applied_events_and_the_rest_can_be_resent() {
+        // 300 ASCII characters are 600 key events; 600 Hangul are 600 unicode events.
+        for (text, accepted, typed_chars) in
+            [("a1".repeat(150), 300, 150), ("한글".repeat(300), 300, 300)]
+        {
+            let whole = LimitedTypeBackend::new(usize::MAX);
+            assert_eq!(type_text(&whole, &text).await.unwrap(), 600);
+            assert_eq!(*whole.batch_sizes.lock().unwrap(), [256, 256, 88]);
+
+            let backend = LimitedTypeBackend::new(accepted);
+            let Err(ActionDispatchError::Backend(failure)) = type_text(&backend, &text).await
+            else {
+                panic!("the send must fail after {accepted} events");
+            };
+            assert_eq!(failure.applied, Some(accepted));
+            assert_eq!(failure.resume_from_char, Some(typed_chars));
+            assert_eq!(failure.reason, AgentErrorReason::BackendError);
+            let resp = failure_json(&failure);
+            assert_eq!(resp["reason"], "backend_error");
+            assert_eq!(resp["applied"], accepted);
+
+            // Sending only the rest gives exactly what an unbroken run types.
+            *backend.capacity.lock().unwrap() = usize::MAX;
+            let rest: String = text.chars().skip(typed_chars).collect();
+            assert_eq!(type_text(&backend, &rest).await.unwrap(), 600 - accepted);
+            assert_eq!(*backend.typed.lock().unwrap(), *whole.typed.lock().unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn failure_before_the_first_event_applies_nothing() {
+        let backend = LimitedTypeBackend::new(0);
+        let Err(ActionDispatchError::Backend(failure)) = type_text(&backend, "abc").await else {
+            panic!("the send must fail");
+        };
+        assert_eq!(failure.applied, Some(0));
+        assert_eq!(failure.resume_from_char, None);
+
+        let Err(ActionDispatchError::Invalid(failure)) =
+            type_text(&backend, &"a".repeat(2049)).await
+        else {
+            panic!("an oversized text must be rejected before sending");
+        };
+        assert_eq!(failure.reason, AgentErrorReason::ActionTooLarge);
+        assert_eq!(failure.applied, None);
+    }
+
     #[tokio::test]
     #[ignore = "10WH benchmark"]
     async fn bench_agent_input_batch_coalescing() {
@@ -3039,7 +3162,7 @@ mod tests {
             fn send_input_events(
                 &self,
                 events: &[ferryx_rd_proto::InputEvent],
-            ) -> Result<(), String> {
+            ) -> Result<(), PartialSendError> {
                 self.batches
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.events

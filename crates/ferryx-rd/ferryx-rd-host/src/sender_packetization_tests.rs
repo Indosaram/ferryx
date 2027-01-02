@@ -274,6 +274,45 @@ fn audio_datagrams_fit_mtu_budget_and_reassemble() {
 }
 
 #[test]
+fn only_frames_encoded_after_the_screen_went_still_are_marked_idle() {
+    let (tx, rx, peer, mut host_cipher, mut client_cipher) = setup_sender_channel();
+    let now = Instant::now();
+    let idle_since = now + Duration::from_millis(10);
+    // (signal from the capture side, encode start, expected flag)
+    let cases = [
+        (None, now, false),
+        // Held back by a congested path until after the screen went still.
+        (Some(idle_since), now, false),
+        (Some(idle_since), idle_since, true),
+        (None, idle_since + Duration::from_secs(1), false),
+    ];
+    let mut sender = UdpSender::default();
+    let mut buffer = [0_u8; 65536];
+    for (idle_since, encode_started_at, expected) in cases {
+        sender.idle_since = idle_since;
+        let frame = VideoFrame {
+            data: vec![1],
+            is_key_frame: true,
+            capture_at: now,
+            encode_started_at,
+            encode_completed_at: encode_started_at,
+        };
+        sender
+            .send_frame(&tx, peer, &mut host_cipher, 2, 2, frame, now)
+            .unwrap();
+        // Chunks and timestamps of the previous frame may come first.
+        let header = loop {
+            let size = rx.recv(&mut buffer).unwrap();
+            let (packet, payload) = client_cipher.open_datagram(&buffer[..size]).unwrap();
+            if packet.packet_type == PacketType::FrameHeader {
+                break FrameHeader::decode(&payload).unwrap();
+            }
+        };
+        assert_eq!(header.screen_idle, expected);
+    }
+}
+
+#[test]
 fn video_frame_exceeding_max_chunks_is_rejected() {
     let (tx, _rx, peer, mut host_cipher, _) = setup_sender_channel();
     let mut sender = UdpSender::default();

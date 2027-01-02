@@ -1410,6 +1410,33 @@ pub const CATALOG: &[Command] = &[
                 &[],
                 &[enum_value!("--outcome", &["completed", "cancelled"]), HOST, JSON],
             ),
+            sub!(
+                "share issue",
+                &[],
+                &[
+                    req_enum_value!("--scope", &["watch", "control"]),
+                    required!("--ttl"),
+                    value!("--label"),
+                    HOST,
+                    JSON,
+                ],
+            ),
+            sub!("share list", &[], &[HOST, JSON]),
+            sub!(
+                "share revoke",
+                &[arg!("share-id", "string")],
+                &[HOST, JSON],
+            ),
+            sub!(
+                "share join",
+                &[arg!("link-or-ticket", "string")],
+                &[switch!("--open"), HOST, JSON],
+            ),
+            sub!(
+                "share open",
+                &[arg!("share-id", "string")],
+                &[HOST, JSON],
+            ),
             sub!("disconnect", &[], &[HOST, JSON]),
             sub!("mcp", &[], &[HOST]),
             sub!("mcp status", &[], &[JSON]),

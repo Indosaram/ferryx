@@ -111,6 +111,7 @@ import {
   useRemoteDesktopSession,
   type RemoteDesktopStatus,
 } from "../state/remoteDesktopStore";
+import { useStreamState } from "../state/useStreamState";
 import { cn } from "../lib/cn";
 import {
   computeToolbarMenuPlacement,
@@ -126,6 +127,7 @@ import {
 import { RemoteDesktopStatsOverlay } from "./RemoteDesktopStatsOverlay";
 import { readRdPreferences, RemoteDesktopToolbar, writeRdPreference } from "./RemoteDesktopToolbar";
 import { RdMicButton, RdMicDeviceSelect } from "./remoteDesktop/RdMicControls";
+import { useControlOwnership, type ControlOwnership, type RdViewOnlyReason } from "./remoteDesktop/useControlOwnership";
 import { loadRdHostQuality, saveRdHostQuality } from "../lib/remoteDesktopPrefs";
 import { Button } from "./ui/button";
 import { ErrorNote } from "./ui/ErrorNote";
@@ -245,6 +247,9 @@ const NON_RETRYABLE_RD_CODES = new Set([
   "RD_HOST_DISABLED",
   "RD_AGENT_DISABLED",
   "RD_HOST_START_FAILED",
+  "RD_SHARE_REFUSED",
+  "RD_SHARE_RELAY_REQUIRED",
+  "RD_SHARE_UNSUPPORTED",
   "PERMISSION_DENIED",
   "UNAUTHORIZED",
   "FORBIDDEN",
@@ -305,6 +310,18 @@ function formatTelemetry(meta: RdSessionMeta | null, frameSize: { width: number;
   if (meta && meta.fps > 0) parts.push(`${meta.fps} fps`);
   if (meta?.rttMs !== null && meta?.rttMs !== undefined) parts.push(`${Math.round(meta.rttMs)} ms`);
   return parts.join(" · ");
+}
+
+/** The route, and on a relay why it is not direct. A tight row cuts the reason, never the route. */
+function RouteLabel({ route, relayReason }: { route: string; relayReason: string }) {
+  if (route === "direct") return "Direct";
+  if (!relayReason) return "Relay";
+  return (
+    <span className="inline-flex min-w-0 items-center">
+      <span className="shrink-0 whitespace-pre">{"Relay · "}</span>
+      <span className="max-w-[24ch] truncate py-px">{relayReason}</span>
+    </span>
+  );
 }
 
 /**
@@ -495,6 +512,16 @@ function cursorShapeUrl(message: RdCursorFrame): string | null {
   return URL.createObjectURL(new Blob([encodeRgbaPng(width, height, rgba)], { type: "image/png" }));
 }
 
+function viewOnlyText(reason: RdViewOnlyReason): string {
+  if (reason === "unavailable") {
+    return "View only: this machine cannot accept keyboard or mouse input. Check remote desktop hosting on that machine, then reconnect.";
+  }
+  if (reason === "not-allowed") {
+    return "View only: keyboard and mouse control is not allowed on this connection.";
+  }
+  return "View only: another viewer has control of this desktop.";
+}
+
 function currentWindowLabel(): string | null {
   if (typeof window === "undefined") return null;
   const internals = (window as { __TAURI_INTERNALS__?: { metadata?: { currentWindow?: { label?: unknown } } } })
@@ -674,6 +701,20 @@ export function RemoteDesktopPane({
     [showNotice],
   );
 
+  const showControlError = useCallback(
+    (error: unknown) => showNotice("error", rdUserErrorText(error, "Couldn't change who has control.")),
+    [showNotice],
+  );
+  const showTakeRefused = useCallback(
+    () => showNotice("error", "The host didn't give you control."),
+    [showNotice],
+  );
+  const ownership = useControlOwnership(rdSessionId, meta, showControlError, showTakeRefused);
+  const viewOnly = ownership.viewOnlyReason !== null;
+  // Read by `send`, the one path to the host for keys and pointer, so nothing slips past a handler.
+  const viewOnlyRef = useRef(viewOnly);
+  viewOnlyRef.current = viewOnly;
+
   const clearAutoRetryTimer = useCallback(() => {
     if (autoRetryTimerRef.current !== null) {
       clearTimeout(autoRetryTimerRef.current);
@@ -852,6 +893,11 @@ export function RemoteDesktopPane({
   useEffect(() => {
     if (!remoteDesktopStore.getSession(hostId)) void remoteDesktopStore.connect(hostId, label);
   }, [hostId, label]);
+  // Subscribing to frames creates the host's idle session record, so it must follow the effect
+  // above, which connects only a host that has none.
+  const streamState = useStreamState(hostId);
+  // Why the session is not direct. A direct path needs no explanation; the stats HUD still has it.
+  const relayReason = streamState?.path === "relay" ? streamState.reason : "";
 
   /**
    * Pane geometry in logical pixels. The native surface is placed from this rect, so it is
@@ -1484,7 +1530,7 @@ export function RemoteDesktopPane({
     }
   }), [hostId, enterFullscreen]);
 
-  const inputEnabled = status === "connected" && rdSessionId !== null && paneInteractive;
+  const inputEnabled = status === "connected" && rdSessionId !== null && paneInteractive && !viewOnly;
   // Fullscreen mode always captures all keyboard shortcuts (leaving only local escape hatches).
   const effectiveCaptureShortcuts = captureShortcuts || isFullscreen;
   const capturingKeys = inputEnabled && effectiveCaptureShortcuts && !openMenu && !confirmDisconnect;
@@ -1606,6 +1652,7 @@ export function RemoteDesktopPane({
   }, [rdSessionId, fitMode]);
 
   const send = useCallback((event: RdInputEvent) => {
+    if (viewOnlyRef.current) return;
     remoteDesktopStore.sendInput(hostId, event);
   }, [hostId]);
 
@@ -1709,7 +1756,7 @@ export function RemoteDesktopPane({
 
   // Hiding is not disconnecting: stop drawing, hand back the pointer and the mouse, and let the far
   // side know about keys it still believes are held. `inputEnabled` already folds `visible`,
-  // `occluded` and modal ownership in, so this one effect covers every yielding case.
+  // `occluded`, modal ownership and view-only in, so this one effect covers every yielding case.
   useEffect(() => {
     if (inputEnabled) return;
     pendingFrameRef.current = null;
@@ -1719,6 +1766,9 @@ export function RemoteDesktopPane({
     compositionTailCharRef.current = null;
     suppressedTailCodeRef.current = null;
     lastPointerClientRef.current = null;
+    // A touch that ends from here on is ignored, so it must not count as a finger still down.
+    activeTouchesRef.current.clear();
+    twoFingerTouchRef.current = false;
     if (imeClearRafRef.current !== null && typeof cancelAnimationFrame === "function") {
       cancelAnimationFrame(imeClearRafRef.current);
       imeClearRafRef.current = null;
@@ -1739,6 +1789,16 @@ export function RemoteDesktopPane({
       }
     };
   }, []);
+
+  const toolbarControl: ControlOwnership = {
+    ...ownership,
+    releaseControl: () => {
+      // Another viewer may take control at once and block our key-ups, so lift what is held first.
+      exitPointerLock();
+      releasePressedKeys();
+      ownership.releaseControl();
+    },
+  };
 
   const toggleStats = useCallback(() => {
     setStatsOpen((open) => !open);
@@ -2407,7 +2467,7 @@ export function RemoteDesktopPane({
 
   const handleSendUnicodeText = (text: string) => {
     const sid = sessionIdRef.current;
-    if (!sid || !text) return;
+    if (!sid || !text || viewOnly) return;
     if (text.length > RD_MAX_UNICODE_TEXT_UNITS) {
       showNotice(
         "error",
@@ -2431,7 +2491,7 @@ export function RemoteDesktopPane({
   const handleSendSpecialKey = (action: RdSpecialKeyAction, actionLabel: string) => {
     const sid = sessionIdRef.current;
     setOpenMenu(null);
-    if (!sid) return;
+    if (!sid || viewOnly) return;
     void rdSpecialKey(sid, action).then(
       () => {
         showNotice("info", `Sent ${actionLabel}`);
@@ -2933,7 +2993,8 @@ export function RemoteDesktopPane({
             : toolbarPosition
               ? cn(
                 "pointer-events-none absolute z-40",
-                launcherVisible ? "w-fit max-w-[min(70rem,calc(100%-1.5rem))]" : "w-max",
+                "max-w-[min(70rem,calc(100%-1.5rem))]",
+                launcherVisible ? "w-fit" : "w-max",
               )
               : "pointer-events-none absolute inset-x-3 top-3 z-40 mx-auto w-fit max-w-[min(70rem,calc(100%-1.5rem))]"
         }
@@ -2974,25 +3035,29 @@ export function RemoteDesktopPane({
               setLauncherVisible(true);
             }}
             className={cn(
-              "pointer-events-auto flex h-9 items-center gap-2 rounded-full border border-border bg-popover pl-2.5 pr-3 text-[12px] font-medium text-popover-foreground shadow-elevation-3 transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:h-8",
+              "pointer-events-auto flex h-9 max-w-full items-center gap-2 rounded-full border border-border bg-popover pl-2.5 pr-3 text-[12px] font-medium text-popover-foreground shadow-elevation-3 transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:h-8",
               !dockControlsInFlow && "mx-auto",
             )}
           >
             <span className={`size-2 shrink-0 rounded-full ${statusDotClass(status, wireState, isReconnecting)}`} aria-hidden />
             <span className="max-w-[180px] truncate font-semibold text-foreground">{meta?.hostName || label}</span>
             {meta?.route ? (
-              <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-border bg-background px-1.5 py-0.5 text-[12px] font-medium leading-none text-foreground/80 md:text-[10px]">
+              <span
+                data-testid="rd-collapsed-route-badge"
+                title={relayReason || undefined}
+                className="inline-flex min-w-0 items-center gap-1 rounded-full border border-border bg-background px-1.5 py-0.5 text-[12px] font-medium leading-none text-foreground/80 md:text-[10px]"
+              >
                 <span
                   aria-hidden="true"
                   className={cn(
-                    "size-1.5 rounded-full",
+                    "size-1.5 shrink-0 rounded-full",
                     meta.route === "direct" ? "bg-status-success" : "bg-status-warning",
                   )}
                 />
-                {meta.route === "direct" ? "Direct" : "Relay"}
+                <RouteLabel route={meta.route} relayReason={relayReason} />
               </span>
             ) : null}
-            <ChevronDown aria-hidden="true" className="size-3.5 text-foreground/75" />
+            <ChevronDown aria-hidden="true" className="size-3.5 shrink-0 text-foreground/75" />
           </button>
         ) : null}
 
@@ -3039,14 +3104,15 @@ export function RemoteDesktopPane({
               {meta?.route ? (
                 <span
                   data-testid="rd-route-badge"
+                  title={relayReason || undefined}
                   className={cn(
-                    "shrink-0 rounded-full border px-2 py-0.5 text-[12px] font-medium leading-none md:text-[10.5px]",
+                    "inline-flex min-w-0 items-center rounded-full border px-2 py-0.5 text-[12px] font-medium leading-none md:text-[10.5px]",
                     meta.route === "direct"
                       ? "border-status-success-border/40 bg-status-success-container text-status-success-on"
                       : "border-status-warning-border/40 bg-status-warning-container text-status-warning-on",
                   )}
                 >
-                  {meta.route === "direct" ? "Direct" : "Relay"}
+                  <RouteLabel route={meta.route} relayReason={relayReason} />
                 </span>
               ) : null}
               {!canRetry ? (
@@ -3312,8 +3378,9 @@ export function RemoteDesktopPane({
                             key={item.action}
                             type="button"
                             data-testid={`rd-key-${item.action}`}
+                            disabled={viewOnly}
                             className={cn(
-                              "flex min-h-9 items-center rounded-md border border-border/80 bg-background px-2 py-1.5 text-left text-[12px] font-medium text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring md:min-h-0 md:text-[11.5px]",
+                              "flex min-h-9 items-center rounded-md border border-border/80 bg-background px-2 py-1.5 text-left text-[12px] font-medium text-foreground transition-colors hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50 md:min-h-0 md:text-[11.5px]",
                               isSas ? "col-span-2 justify-between gap-2" : "justify-center text-center",
                             )}
                             onClick={() => handleSendSpecialKey(item.action, item.label)}
@@ -3354,7 +3421,7 @@ export function RemoteDesktopPane({
                           size="sm"
                           className="h-9 px-2.5 text-[12px] md:h-7 md:text-[11.5px]"
                           data-testid="rd-ime-send"
-                          disabled={!imeDraft}
+                          disabled={!imeDraft || viewOnly}
                           onClick={() => handleSendUnicodeText(imeDraft)}
                         >
                           Send
@@ -3924,6 +3991,7 @@ export function RemoteDesktopPane({
               statsOpen={statsOpen}
               pointerLocked={pointerLocked}
               refreshHz={refreshHz}
+              control={toolbarControl}
               onPlayoutModeChange={changePlayoutMode}
               onScaleModeChange={changeScaleMode}
               onAudioChange={changeAudio}
@@ -4150,6 +4218,7 @@ export function RemoteDesktopPane({
           rdSessionId={rdSessionId}
           open={statsOpen}
           visible={surfaceVisible}
+          streamState={streamState}
           className={detailsOpen ? "hidden md:block" : undefined}
         />
         {renderError ? (
@@ -4288,16 +4357,27 @@ export function RemoteDesktopPane({
       </div>
 
       {/* In flow, not over the video: off macOS the native video window covers its whole box. */}
-      {status === "connected" && (meta?.inputUnavailable || meta?.inputAllowed === false) ? (
+      {status === "connected" && ownership.viewOnlyReason ? (
         <div
           role="status"
           data-testid="rd-view-only"
-          data-reason={meta.inputUnavailable ? "unavailable" : "not-allowed"}
-          className="shrink-0 border-t border-border/60 bg-background px-3 py-1.5 text-center text-[12.5px] leading-snug text-foreground"
+          data-reason={ownership.viewOnlyReason}
+          className="flex shrink-0 flex-wrap items-center justify-center gap-x-2 gap-y-1 border-t border-border/60 bg-background px-3 py-1.5 text-center text-[12.5px] leading-snug text-foreground"
         >
-          {meta.inputUnavailable
-            ? "View only: this machine cannot accept keyboard or mouse input. Check remote desktop hosting on that machine, then reconnect."
-            : "View only: keyboard and mouse control is not allowed on this connection."}
+          <span>{viewOnlyText(ownership.viewOnlyReason)}</span>
+          {ownership.canTake ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              data-testid="rd-view-only-take"
+              className="h-9 px-2.5 text-[12px] md:h-7 md:text-[11.5px]"
+              disabled={ownership.pending}
+              onClick={ownership.takeControl}
+            >
+              Take control
+            </Button>
+          ) : null}
         </div>
       ) : null}
     </div>

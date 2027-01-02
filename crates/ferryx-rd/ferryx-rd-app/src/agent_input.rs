@@ -24,6 +24,9 @@ pub const MAX_KEY_HOLD_MS: u64 = 5_000;
 pub const MAX_TYPE_DELAY_MS: u64 = 500;
 pub const MAX_DRAG_DURATION_MS: u64 = 10_000;
 pub const MAX_TOTAL_STEP_DELAY_MS: u64 = 15_000;
+/// Most input events handed to a backend in one call, which bounds what a failed call leaves
+/// unconfirmed.
+pub const INPUT_BATCH_EVENTS: usize = 256;
 
 fn default_click_count() -> u32 {
     1
@@ -859,6 +862,47 @@ pub fn parse_hotkey_string(hotkey: &str) -> Result<(InputKey, Modifiers), AgentI
 /// Resolves a parsed key to its host keycode, failing explicitly when no mapping exists.
 ///
 /// A missing mapping must never fall back to `0`: that is the macOS keycode for `A`.
+pub(crate) fn split_utf16_unit_chunks(text: &str, max_units: usize) -> Vec<&str> {
+    if text.is_empty() || max_units == 0 {
+        return Vec::new();
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    let mut units = 0;
+    for (idx, ch) in text.char_indices() {
+        let ch_units = ch.len_utf16();
+        if units > 0 && units + ch_units > max_units {
+            chunks.push(&text[start..idx]);
+            start = idx;
+            units = 0;
+        }
+        units += ch_units;
+    }
+    if start < text.len() {
+        chunks.push(&text[start..]);
+    }
+    chunks
+}
+
+/// How many leading characters of a typed `text` the first `events` input events delivered.
+/// A mapped ASCII key is a down and an up, and its down already types it; any other character
+/// is one event per UTF-16 unit.
+pub(crate) fn typed_chars_delivered(text: &str, events: usize) -> usize {
+    let mut used = 0;
+    text.chars()
+        .take_while(|ch| {
+            let (cost, needed) = match synthesize_ascii_char(*ch) {
+                Some((key, _)) if crate::input::InputKeyMap::to_macos(key).is_some() => (2, 1),
+                Some(_) => (0, 0),
+                None => (ch.len_utf16(), ch.len_utf16()),
+            };
+            let delivered = used + needed <= events;
+            used += cost;
+            delivered
+        })
+        .count()
+}
+
 fn require_macos_keycode(key: InputKey, name: &str) -> Result<u16, AgentInputError> {
     crate::input::InputKeyMap::to_macos(key)
         .ok_or_else(|| AgentInputError::UnmappableKey(name.to_string()))
@@ -1260,9 +1304,12 @@ pub fn convert_agent_action_to_steps(
                 let mut total_sleep_ms = 0u64;
                 let mut unicode_run = String::new();
                 let flush_unicode = |run: &mut String, out: &mut Vec<InputStep>| {
-                    if !run.is_empty() {
-                        out.push(InputStep::UnicodeText(std::mem::take(run)));
-                    }
+                    out.extend(
+                        split_utf16_unit_chunks(run, INPUT_BATCH_EVENTS)
+                            .into_iter()
+                            .map(|chunk| InputStep::UnicodeText(chunk.to_owned())),
+                    );
+                    run.clear();
                 };
                 for ch in text.chars() {
                     if let Some((k, mods)) = synthesize_ascii_char(ch) {

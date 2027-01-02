@@ -3477,6 +3477,8 @@ pub fn create_app_with_options<R: tauri::Runtime>(
             invoke.message.command(),
             "cmd_rd_connect"
                 | "cmd_rd_input"
+                | "cmd_rd_take_control"
+                | "cmd_rd_release_control"
                 | "cmd_rd_special_key"
                 | "cmd_rd_set_stream_options"
                 | "cmd_rd_send_clipboard"
@@ -3515,6 +3517,8 @@ pub fn create_app_with_options<R: tauri::Runtime>(
             let handler: Box<tauri::ipc::InvokeHandler<R>> = Box::new(tauri::generate_handler![
                 crate::ipc::remote_desktop::commands::cmd_rd_connect,
                 crate::ipc::remote_desktop::commands::cmd_rd_input,
+                crate::ipc::remote_desktop::commands::cmd_rd_take_control,
+                crate::ipc::remote_desktop::commands::cmd_rd_release_control,
                 crate::ipc::remote_desktop::commands::cmd_rd_special_key,
                 crate::ipc::remote_desktop::commands::cmd_rd_set_stream_options,
                 crate::ipc::remote_desktop::commands::cmd_rd_send_clipboard,

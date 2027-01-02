@@ -27,6 +27,7 @@ fn video_chunks_reassemble_out_of_order_and_from_orphans() {
         width: 640,
         height: 360,
         is_key_frame: true,
+        screen_idle: false,
         total_chunks: 2,
         total_size: 10,
     };
@@ -55,6 +56,7 @@ fn video_reassembly_enforces_protocol_caps() {
         width: 1,
         height: 1,
         is_key_frame: false,
+        screen_idle: false,
         total_chunks: MAX_CHUNKS_PER_FRAME + 1,
         total_size: 1,
     };
@@ -67,6 +69,7 @@ fn video_reassembly_enforces_protocol_caps() {
         width: 1,
         height: 1,
         is_key_frame: false,
+        screen_idle: false,
         total_chunks: 1,
         total_size: MAX_FRAME_BYTES + 1,
     };
@@ -103,6 +106,7 @@ fn orphan_header(frame_id: u32) -> FrameHeader {
         width: 1,
         height: 1,
         is_key_frame: false,
+        screen_idle: false,
         total_chunks: 1,
         total_size: 3,
     }

@@ -87,10 +87,31 @@ pub struct RdDisplayModes {
     pub modes: Vec<RdDisplayMode>,
 }
 
+/// Who owns input on the host. An empty `owner_id` means nobody does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RdControlOwner {
+    pub owner_id: String,
+    pub is_you: bool,
+}
+
+impl From<ferryx_rd_proto::ControlOwnerChanged> for RdControlOwner {
+    fn from(change: ferryx_rd_proto::ControlOwnerChanged) -> Self {
+        Self {
+            owner_id: change.owner_id,
+            is_you: change.is_you,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RdSessionMeta {
+    /// The path carrying media (`"direct"` or `"relay"`), or the last known one.
     pub route: String,
+    /// Why `route` is in use; `None` until the session is first ready.
+    #[serde(default)]
+    pub route_reason: Option<String>,
     pub host_name: String,
     pub displays: Vec<RdDisplayInfo>,
     pub active_display: u8,
@@ -110,6 +131,9 @@ pub struct RdSessionMeta {
     pub input_allowed: bool,
     /// The host cannot inject input at all, so allowing it there would change nothing.
     pub input_unavailable: bool,
+    /// `None` from a host without control ownership.
+    #[serde(default)]
+    pub control_owner: Option<RdControlOwner>,
     pub audio_available: bool,
     pub audio_muted: bool,
     pub display_modes: Vec<RdDisplayModes>,
@@ -1187,6 +1211,7 @@ mod tests {
     fn meta_audio_and_clipboard_messages_encode_wire_headers() {
         let meta = RdSessionMeta {
             route: "direct".to_owned(),
+            route_reason: Some("direct upgraded".to_owned()),
             host_name: "Studio".to_owned(),
             displays: vec![RdDisplayInfo {
                 index: 0,
@@ -1210,6 +1235,10 @@ mod tests {
             clipboard_allowed: true,
             input_allowed: true,
             input_unavailable: false,
+            control_owner: Some(RdControlOwner {
+                owner_id: "guest".into(),
+                is_you: true,
+            }),
             audio_available: true,
             audio_muted: false,
             display_modes: vec![RdDisplayModes {
@@ -1230,6 +1259,8 @@ mod tests {
         };
         let encoded_meta = encode_meta_message(&meta);
         assert_eq!(encoded_meta[0], FRAME_KIND_META);
+        let json: serde_json::Value = serde_json::from_slice(&encoded_meta[1..]).unwrap();
+        assert_eq!(json["routeReason"], "direct upgraded");
         let decoded: RdSessionMeta = serde_json::from_slice(&encoded_meta[1..]).expect("meta json");
         assert_eq!(decoded, meta);
 

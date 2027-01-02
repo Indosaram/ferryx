@@ -826,6 +826,7 @@ describe("commands", () => {
     expect(rdMetaRendersSame(base, { ...clone(), rttMs: null })).toBe(false);
     expect(rdMetaRendersSame(base, { ...clone(), fps: 59 })).toBe(false);
     expect(rdMetaRendersSame(base, { ...clone(), inputAllowed: false })).toBe(false);
+    expect(rdMetaRendersSame(base, { ...clone(), controlOwner: { ownerId: null, isYou: false } })).toBe(false);
     expect(rdMetaRendersSame(base, { ...clone(), displayModeError: "unsupported" })).toBe(false);
 
     const diffDisplay = clone();

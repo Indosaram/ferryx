@@ -159,6 +159,7 @@ tool_ids! {
     ViewportReset => "browser.viewport.reset",
     OpenFile => "editor.open_file",
     OpenInboundUrl => "app.open_inbound_url",
+    OpenRemoteDesktopShare => "app.open_remote_desktop_share",
 }
 
 impl fmt::Display for ToolId {
@@ -327,6 +328,8 @@ impl ToolId {
             Self::OpenFile => spec(self, S::File, false, None, false),
             // The OS handing a link to the running app (Ferryx as the default browser).
             Self::OpenInboundUrl => spec(self, S::Interact, false, None, false),
+            // `rd share open`: the host still decides what the share lets the viewer do.
+            Self::OpenRemoteDesktopShare => spec(self, S::Interact, false, None, false),
         }
     }
 }
