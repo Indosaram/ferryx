@@ -8,7 +8,11 @@ import type { Stores } from "./stores";
 import { isUnknown, NO_CONNECTION, NO_TARGET, post, read } from "./wire";
 
 export type Refusal = "empty" | "noTarget" | "offline" | "tooLong" | "unresolved" | "busy" | "notStored" | "viewOnly" | "noAgent" | "refused";
-export type Origin = { readonly from: "box" } | { readonly from: "held"; readonly id: string } | { readonly from: "app" };
+export type Origin = { readonly from: "box" } | { readonly from: "held"; readonly id: string }
+  /** The transcript or a command: the message box stays as it is. */
+  | { readonly from: "app" }
+  /** The first message of a chat that was started with one. */
+  | { readonly from: "first" };
 export type SendResult = { readonly state: "sent" } | { readonly state: "unknown" } | { readonly state: "refused"; readonly why: Refusal };
 export type CheckResult = "arrived" | "notFound" | "offline";
 
@@ -72,9 +76,11 @@ export function createDelivery({ stores, lane, transcript, facts, now, newId }: 
       if (again && !reply.ok && reply.code === "REQUEST_CONFLICT") reply = { ok: false, code: "OPERATION_OUTCOME_UNKNOWN", message: "" };
       if (reply.ok || !isUnknown(reply)) {
         const ok = reply.ok;
+        const waiting = outbox.read(target).some((row) => row.id === id);
         await texts.together(() => {
           outbox.remove(target, id);
-          if (!ok) restore(target, text, origin);
+          // Not when the person signed out meanwhile: then it is gone from the outbox too.
+          if (!ok && waiting) restore(target, text, origin);
         }).catch(() => console.warn("The end of a send could not be stored"));
       }
     } finally {
@@ -116,6 +122,7 @@ export function createDelivery({ stores, lane, transcript, facts, now, newId }: 
           outbox.add(target, message);
           if (origin.from === "box") drafts.set(target, "");
           if (origin.from === "held") held.remove(target, origin.id);
+          if (origin.from === "first") outbox.setFirst(at.machine, at.session.sessionId, null);
           // The same words held earlier are this message.
           const twin = held.read(target).find((row) => row.text.trim() === text);
           if (twin && origin.from === "box") held.remove(target, twin.id);

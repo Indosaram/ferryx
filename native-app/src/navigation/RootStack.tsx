@@ -8,6 +8,7 @@ import { type FilesParams, useFileScreens } from "../features/files/screens";
 import { type PreviewParams, usePreviewScreens } from "../features/preview/screens";
 import { type MachineParams, useMachineScreens } from "../features/machines/screens";
 import { type HomeParams, MachineWorktrees, useHomeScreens } from "../features/home/screens";
+import { type ChatSheetParams, useChatSheets } from "../features/chat/controls/screens";
 import { useWorktreeScreens, type WorktreeScreensOptions } from "../features/worktrees/screens";
 import { internalBuild } from "../internalBuild";
 import { BuildInfoScreen } from "../screens/BuildInfoScreen";
@@ -15,7 +16,7 @@ import { strings } from "../strings";
 import { Row, RowGroup, useStackOptions } from "../ui";
 import { type GalleryParams, useGalleryScreens } from "../ui/gallery/screens";
 
-export type RootStackParamList = GalleryParams & AccountParams & MachineParams & HomeParams & FilesParams & PreviewParams & BrowserParams;
+export type RootStackParamList = GalleryParams & AccountParams & MachineParams & HomeParams & FilesParams & PreviewParams & BrowserParams & ChatSheetParams;
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
 
@@ -33,6 +34,7 @@ export function RootStack({ notices }: { notices: readonly string[] }) {
   const files = useFileScreens();
   const preview = usePreviewScreens();
   const browser = useBrowserScreens();
+  const chat = useChatSheets();
   const internal = useInternalScreens();
   return (
     <Stack.Navigator screenOptions={useStackOptions()}>
@@ -45,6 +47,7 @@ export function RootStack({ notices }: { notices: readonly string[] }) {
         {files}
         {preview}
         {browser}
+        {chat}
         {signedIn ? account : null}
         {internal}
       </Stack.Group>

@@ -52,7 +52,7 @@ export function Suggestions({ items, onPick }: { items: readonly Suggestion[]; o
   );
 }
 
-export type Notice = { readonly text: string; readonly problem: boolean; readonly action?: { readonly label: string; readonly onPress: () => void } };
+export type Notice = { readonly text: string; readonly problem: boolean; readonly action?: { readonly label: string; readonly onPress: () => void }; /** The screen knows how to open it. */ readonly offer?: "newChat" };
 
 export function NoticeLine({ notice, onDismiss }: { notice: Notice; onDismiss?: () => void }) {
   return (

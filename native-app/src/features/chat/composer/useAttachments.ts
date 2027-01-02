@@ -19,16 +19,17 @@ export function useAttachments({ current, files, onFiles, onProblem }: Options) 
   const [uploading, setUploading] = useState(0);
   const say = strings.chatWriting.files;
 
-  const add = useCallback(async (picked: readonly PickedFile[]) => {
+  const add = useCallback(async (picked: readonly PickedFile[]): Promise<boolean> => {
     const fits = picked.filter(({ size }) => size <= MAX_FILE_BYTES);
     const large = picked.find((file) => !fits.includes(file));
     if (large) onProblem(say.tooLarge(large.name));
-    if (fits.length === 0) return;
+    if (fits.length === 0) return false;
     setUploading((count) => count + fits.length);
     const result = await uploadFiles(current(), fits, files());
     setUploading((count) => count - fits.length);
     if (result.files.length > 0) onFiles(result.files);
     if (result.problem) onProblem(result.problem);
+    return result.files.length === picked.length;
   }, [current, files, onFiles, onProblem, say]);
 
   const from = useCallback(async (source: PickSource) => {

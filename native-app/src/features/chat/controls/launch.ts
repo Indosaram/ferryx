@@ -20,7 +20,7 @@ export type Launched =
   /** It may run: the sessions of the worktree tell. */
   | { readonly state: "unknown"; readonly message: string };
 
-type Where = { readonly computer: Computer; readonly name: string; readonly node: WorktreeNode };
+export type Where = { readonly computer: Computer; readonly name: string; readonly node: WorktreeNode };
 
 async function create({ computer, node }: Where, startup: Startup, say: { readonly unknown: string; refused(code: string): string }): Promise<Launched> {
   const { capabilities } = computer.state();

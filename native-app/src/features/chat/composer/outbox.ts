@@ -21,6 +21,9 @@ const isOutgoing = (row: unknown): row is Outgoing => {
   return typeof id === "string" && typeof text === "string" && typeof at === "number" && (kind === "message" || kind === "queue") && typeof repeated === "boolean";
 };
 
+/** What is written for a chat that does not exist yet, by the worktree it will start in. */
+export const newChatPlace = (machine: string, worktree: string): ReferenceTargetRef => ({ target: { hostId: `new-${machine.replace(/\|/g, "-")}`, ownerId: "", epoch: "", backendSessionId: worktree.replace(/\|/g, "-") } });
+
 export function createOutbox(storage: TextStorage) {
   const keyOf = (target: ReferenceTargetRef) => OUTBOX_PREFIX + referenceDraftKey(target);
   const read = (target: ReferenceTargetRef): readonly Outgoing[] => {

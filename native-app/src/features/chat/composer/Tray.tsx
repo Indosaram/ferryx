@@ -1,6 +1,6 @@
 // What waits above the message box: messages without an answer, messages held on this phone, and
 // messages that the computer sends after the turn.
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { Alert, StyleSheet, View } from "react-native";
 
 import { strings } from "../../../strings";
@@ -46,7 +46,7 @@ export function Unconfirmed({ message, onCheck, onAgain, onEdit, onDiscard }: Un
   );
 }
 
-function Message({ text, note, children }: { text: string; note?: string; children: React.ReactNode }) {
+function Message({ text, note, children }: { text: string; note?: string; children: ReactNode }) {
   return (
     <View style={styles.row}>
       <View style={styles.words}>
@@ -88,20 +88,18 @@ export function Held({ rows, onSend, onEdit, onRemove }: HeldProps) {
   );
 }
 
-type QueueProps = { rows: readonly QueuedRow[]; running: boolean; onSendNow: (row: QueuedRow) => void; onInterrupt: (row: QueuedRow) => void; onRetry: (row: QueuedRow) => void; onEdit: (row: QueuedRow, text: string) => Promise<boolean>; onRemove: (row: QueuedRow) => void };
+type QueueProps = { rows: readonly QueuedRow[]; running: boolean; asking: boolean; editing: string | null; onEditing: (id: string | null) => void; onSendNow: (row: QueuedRow) => void; onInterrupt: (row: QueuedRow) => void; onRetry: (row: QueuedRow) => void; onEdit: (row: QueuedRow, text: string) => Promise<boolean>; onRemove: (row: QueuedRow) => void };
 
 const NOTES = { queued: say.queue.waiting, sending: say.queue.sending, unknown: say.queue.unknown, failed: say.queue.failed } as const;
 
-export function Queue({ rows, running, onSendNow, onInterrupt, onRetry, onEdit, onRemove }: QueueProps) {
-  const [editing, setEditing] = useState<{ id: string; text: string } | null>(null);
-  const [saving, setSaving] = useState(false);
+export function Queue({ rows, running, asking, editing, onEditing, onSendNow, onInterrupt, onRetry, onEdit, onRemove }: QueueProps) {
   const { colors } = useTheme();
   if (rows.length === 0) return null;
   const actionsOf = (row: QueuedRow): readonly MenuAction[] => [
     ...(row.state === "queued" ? [
-      { label: say.queue.sendNow, icon: "send", onSelect: () => onSendNow(row) } as const,
-      ...(running ? [{ label: say.queue.interrupt, icon: "stop", onSelect: () => onInterrupt(row) } as const] : []),
-      { label: say.queue.edit, icon: "edit", onSelect: () => setEditing({ id: row.id, text: row.text }) } as const,
+      { label: say.queue.sendNow, icon: "send", disabled: asking, onSelect: () => onSendNow(row) } as const,
+      ...(running ? [{ label: say.queue.interrupt, icon: "stop", disabled: asking, onSelect: () => onInterrupt(row) } as const] : []),
+      { label: say.queue.edit, icon: "edit", onSelect: () => onEditing(row.id) } as const,
     ] : [{ label: say.queue.retry, icon: "refresh", onSelect: () => onRetry(row) } as const]),
     { label: say.queue.remove, icon: "delete", destructive: true, onSelect: () => onRemove(row) },
   ];
@@ -109,27 +107,34 @@ export function Queue({ rows, running, onSendNow, onInterrupt, onRetry, onEdit, 
     <View testID="queue" style={[styles.list, { borderColor: colors.border }]}>
       <Text variant="secondary" accessibilityRole="header" style={styles.note}>{say.queue.title(rows.length)}</Text>
       {rows.map((row) =>
-        editing?.id === row.id ? (
-          <View key={row.id} style={styles.edit}>
-            <View style={styles.field}><TextField testID="queue-edit" label={say.queue.edit} multiline autoFocus value={editing.text} onChangeText={(text) => setEditing({ id: row.id, text })} /></View>
-            <View style={styles.actions}>
-              <Button label={say.queue.save} kind="primary" busy={saving} disabled={editing.text.trim() === ""} onPress={() => {
-                setSaving(true);
-                // A change that was refused stays in the field.
-                void onEdit(row, editing.text.trim()).then((saved) => {
-                  setSaving(false);
-                  if (saved) setEditing(null);
-                });
-              }} />
-              <Button label={say.queue.cancel} disabled={saving} onPress={() => setEditing(null)} />
-            </View>
-          </View>
+        editing === row.id ? (
+          <Edit key={row.id} row={row} onSave={(text) => onEdit(row, text)} onDone={() => onEditing(null)} />
         ) : (
           <Message key={row.id} text={row.text} note={row.reason || NOTES[row.state]}>
             {row.state === "sending" ? <Loading label={say.queue.sending} inline /> : <MenuButton testID={`queue-more:${row.id}`} label={say.queue.more} actions={actionsOf(row)} />}
           </Message>
         ),
       )}
+    </View>
+  );
+}
+
+function Edit({ row, onSave, onDone }: { row: QueuedRow; onSave: (text: string) => Promise<boolean>; onDone: () => void }) {
+  const [text, setText] = useState(row.text);
+  const [saving, setSaving] = useState(false);
+  const save = async () => {
+    setSaving(true);
+    // A change that was refused stays in the field.
+    if (await onSave(text.trim())) return onDone();
+    setSaving(false);
+  };
+  return (
+    <View style={styles.edit}>
+      <View style={styles.field}><TextField testID="queue-edit" label={say.queue.edit} multiline autoFocus value={text} onChangeText={setText} /></View>
+      <View style={styles.actions}>
+        <Button testID="queue-save" label={say.queue.save} kind="primary" busy={saving} disabled={text.trim() === ""} onPress={() => void save()} />
+        <Button label={say.queue.cancel} disabled={saving} onPress={onDone} />
+      </View>
     </View>
   );
 }

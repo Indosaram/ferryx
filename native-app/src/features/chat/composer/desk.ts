@@ -12,7 +12,9 @@ export type Desk = {
   change(control: Control, valueId: string): void;
   /** Puts a saved draft where the person writes. */
   insert(text: string): void;
-  saveDraft(): Promise<boolean>;
+  /** What is written there now, and taking it away. */
+  readonly draft: string;
+  clear(): void;
 };
 
 const desks = new Map<string, Desk>();

@@ -38,6 +38,7 @@ export function useDraft(place: ReferenceTargetRef, stores: Stores) {
         setCaret(range.start);
         setMove(undefined);
       },
+      bodyNow: () => now().body,
       caretNow: () => Math.min(at.current, now().body.length),
       type: (text: string) => stores.drafts.set(place, join({ named: now().named, body: text })),
       /** A change that the person did not type. */
