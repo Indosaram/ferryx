@@ -45,7 +45,7 @@ private const val FLING = 0.15f
 private const val STILL_MS = 100L
 
 internal class TouchTracker(private val actions: TouchActions) {
-  private enum class Mode { NONE, UNDECIDED, SCROLL, PAN, SWIPE, TWO, PINCH, SELECT, HANDLE }
+  private enum class Mode { NONE, SYSTEM, UNDECIDED, SCROLL, PAN, SWIPE, TWO, PINCH, SELECT, HANDLE }
 
   private var mode = Mode.NONE
   private var start = listOf<Touch>()
@@ -60,7 +60,7 @@ internal class TouchTracker(private val actions: TouchActions) {
   val canHold get() = mode == Mode.UNDECIDED
 
   /** Whether the fingers do something that only the terminal may have. */
-  val drags get() = mode != Mode.NONE && mode != Mode.UNDECIDED
+  val drags get() = mode != Mode.NONE && mode != Mode.SYSTEM && mode != Mode.UNDECIDED
 
   /** The first finger. [precise]: a mouse or a pen. [pans]: the screen is wider than the view. */
   fun began(touch: Touch, time: Long, precise: Boolean = false, handle: Handle? = null, pans: Boolean = false) {
@@ -79,7 +79,7 @@ internal class TouchTracker(private val actions: TouchActions) {
 
   /** One more finger; [touches] are all of them. */
   fun joined(touches: List<Touch>) {
-    if (touches.size != 2 || mode == Mode.HANDLE || mode == Mode.SELECT || precise) return
+    if (touches.size != 2 || mode == Mode.SYSTEM || mode == Mode.HANDLE || mode == Mode.SELECT || precise) return
     start = touches
     last = touches
     velocity = 0f
@@ -94,7 +94,7 @@ internal class TouchTracker(private val actions: TouchActions) {
 
   fun moved(touches: List<Touch>, time: Long) {
     when (mode) {
-      Mode.NONE -> return
+      Mode.NONE, Mode.SYSTEM -> return
       Mode.UNDECIDED -> decide(touches[0])
       Mode.TWO -> decideTwo(touches)
       else -> Unit
@@ -115,11 +115,11 @@ internal class TouchTracker(private val actions: TouchActions) {
     }
     mode = when {
       abs(y) >= abs(x) -> Mode.SCROLL
-      start[0].x <= EDGE -> Mode.NONE
+      start[0].x <= EDGE -> Mode.SYSTEM
       pans -> Mode.PAN
       else -> Mode.SWIPE
     }
-    if (mode != Mode.NONE) actions.dragStarted()
+    if (mode != Mode.SYSTEM) actions.dragStarted()
   }
 
   private fun decideTwo(touches: List<Touch>) {
@@ -140,7 +140,8 @@ internal class TouchTracker(private val actions: TouchActions) {
 
   private fun follow(touches: List<Touch>, time: Long) {
     when (mode) {
-      Mode.SCROLL -> {
+      // The middle of more fingers is somewhere else, which is no movement.
+      Mode.SCROLL -> if (touches.size == last.size) {
         val distance = middleY(touches) - middleY(last)
         val took = time - lastTime
         velocity = when {

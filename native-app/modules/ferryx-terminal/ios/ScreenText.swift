@@ -40,6 +40,7 @@ extension Line {
   func offset(at column: Int) -> Int? {
     var offset = 0
     for span in spans {
+      if column < span.column { return nil }
       if column < span.column + span.cells { return offset + (span.isLetters ? column - span.column : 0) }
       offset += span.text.utf16.count
     }

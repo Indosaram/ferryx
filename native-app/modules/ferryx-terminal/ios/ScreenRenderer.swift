@@ -19,7 +19,10 @@ struct Marks {
   private(set) var current: Cell?
 
   mutating func set(matches: [Match], current: Cell?) {
-    self.matches = Dictionary(grouping: matches, by: \.text)
+    self.matches = Dictionary(grouping: matches, by: \.text).mapValues { same in
+      var seen = Set<[Int]>()
+      return same.filter { seen.insert([$0.first, $0.last]).inserted }
+    }
     self.current = current
   }
 }

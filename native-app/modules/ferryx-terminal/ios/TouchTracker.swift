@@ -45,7 +45,7 @@ private let flingSpeed: CGFloat = 0.15
 private let stillMilliseconds = 100.0
 
 final class TouchTracker {
-  private enum Mode { case none, undecided, scroll, pan, swipe, two, pinch, select, handle }
+  private enum Mode { case none, system, undecided, scroll, pan, swipe, two, pinch, select, handle }
 
   private weak var actions: TouchActions?
   private var mode = Mode.none
@@ -79,7 +79,7 @@ final class TouchTracker {
 
   /// One more finger; `touches` are all of them.
   func joined(_ touches: [Touch]) {
-    if touches.count != 2 || mode == .handle || mode == .select || precise { return }
+    if touches.count != 2 || mode == .system || mode == .handle || mode == .select || precise { return }
     start = touches
     last = touches
     velocity = 0
@@ -94,7 +94,7 @@ final class TouchTracker {
 
   func moved(_ touches: [Touch], time: Double) {
     switch mode {
-    case .none: return
+    case .none, .system: return
     case .undecided: decide(touches[0])
     case .two: decideTwo(touches)
     default: break
@@ -116,7 +116,7 @@ final class TouchTracker {
     if abs(y) >= abs(x) {
       mode = .scroll
     } else if start[0].x <= edge {
-      mode = .none
+      mode = .system
       return
     } else {
       mode = pans ? .pan : .swipe
@@ -143,6 +143,8 @@ final class TouchTracker {
   private func follow(_ touches: [Touch], time: Double) {
     switch mode {
     case .scroll:
+      // The middle of more fingers is somewhere else, which is no movement.
+      if touches.count != last.count { return }
       let distance = middleY(touches) - middleY(last)
       let took = time - lastTime
       if took >= stillMilliseconds {
@@ -172,7 +174,7 @@ final class TouchTracker {
       if abs(x) >= swipeDistance && abs(x) > abs(touch.y - start[0].y) { actions?.swiped(forward: x < 0) }
     case .pinch: actions?.scaleEnded()
     case .select, .handle: actions?.selectionEnded()
-    case .none, .pan, .two: break
+    case .none, .system, .pan, .two: break
     }
   }
 

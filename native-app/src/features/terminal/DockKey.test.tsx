@@ -1,9 +1,12 @@
 import { act, fireEvent, render, screen } from "@testing-library/react-native";
 import { AppState, type AppStateStatus } from "react-native";
 
-import { DockKey } from "./DockKey";
+import { createMemoryThemeStorage, ThemeProvider } from "../../ui";
+import { DockKey, type DockKeyProps } from "./DockKey";
 
+const storage = createMemoryThemeStorage();
 const touch = { nativeEvent: { pageX: 0, pageY: 0 } };
+const Key = (props: Omit<DockKeyProps, "label">) => <ThemeProvider storage={storage}><DockKey label="Left" {...props} /></ThemeProvider>;
 const key = () => screen.getByLabelText("Left");
 const pass = (ms: number) => act(async () => jest.advanceTimersByTime(ms));
 
@@ -20,7 +23,7 @@ it("a held key stops when the app goes away", async () => {
     return { remove: () => void listeners.delete(listener as (state: AppStateStatus) => void) } as ReturnType<typeof AppState.addEventListener>;
   });
   const onPress = jest.fn();
-  await render(<DockKey label="Left" repeats onPress={onPress} />);
+  await render(<Key repeats onPress={onPress} />);
   await fireEvent(key(), "responderGrant", touch);
   await pass(380);
   await act(async () => listeners.forEach((listener) => listener("inactive")));
@@ -30,7 +33,7 @@ it("a held key stops when the app goes away", async () => {
 
 it("a touch whose end was never told does not repeat beside the next one", async () => {
   const onPress = jest.fn();
-  await render(<DockKey label="Left" repeats onPress={onPress} />);
+  await render(<Key repeats onPress={onPress} />);
   await fireEvent(key(), "responderGrant", touch);
   await fireEvent(key(), "responderGrant", touch);
   await pass(380);
@@ -41,9 +44,9 @@ it("a touch whose end was never told does not repeat beside the next one", async
 
 it("holding does what it means when the time is up", async () => {
   const [before, now] = [jest.fn(), jest.fn()];
-  await render(<DockKey label="Left" onPress={() => undefined} onHold={{ afterMs: 300, run: before }} />);
+  await render(<Key onPress={() => undefined} onHold={{ afterMs: 300, run: before }} />);
   await fireEvent(key(), "responderGrant", touch);
-  await screen.rerender(<DockKey label="Left" onPress={() => undefined} onHold={{ afterMs: 300, run: now }} />);
+  await screen.rerender(<Key onPress={() => undefined} onHold={{ afterMs: 300, run: now }} />);
   await pass(300);
   expect([before, now].map((run) => run.mock.calls.length)).toEqual([0, 1]);
 });

@@ -241,7 +241,7 @@ export function Terminal({ link, target, onCustomizeKeys, onNeighbour, onBackToC
         <KeyDock
           {...keys}
           config={config}
-          onPack={(activePackId) => void saveConfig({ ...config, activePackId })}
+          onPack={(activePackId) => void saveConfig((now) => ({ ...now, activePackId }))}
           onCustomize={onCustomizeKeys}
           expanded={dock === "all"}
           onExpanded={(all) => setDock(all ? "all" : "keys")}

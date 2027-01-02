@@ -28,7 +28,7 @@ internal class Marks(
   val current: Cell? = null
 ) {
   /** Output may move a row: a match is marked on every row that still reads as it did. */
-  val matches: Map<String, List<Match>> = matches.groupBy { it.text }
+  val matches: Map<String, List<Match>> = matches.distinctBy { Triple(it.text, it.first, it.last) }.groupBy { it.text }
 }
 
 private var symbols: Typeface? = null

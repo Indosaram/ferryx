@@ -24,8 +24,11 @@ export function useTerminalSession(link: Link, { kind, sessionId, daemonEpoch }:
   const engine = useEngine();
   const [session, setSession] = useState<TerminalSession | null>(null);
   const [size, setSize] = useState<TerminalGeometry | null>(null);
+  /** The session that is open now. Callbacks of an older render must reach it too. */
+  const live = useRef<TerminalSession | null>(null);
   const first = useRef(size);
-  const early = useRef("");
+  const early = useRef({ sessionId, text: "" });
+  if (early.current.sessionId !== sessionId) early.current = { sessionId, text: "" };
   const known = size !== null;
   useEffect(() => {
     if (!known || !first.current) return;
@@ -42,10 +45,13 @@ export function useTerminalSession(link: Link, { kind, sessionId, daemonEpoch }:
       { followsHost },
     );
     mine.fit(first.current, false);
-    if (early.current) mine.send(early.current);
-    early.current = "";
+    if (early.current.text) mine.send(early.current.text);
+    early.current.text = "";
+    live.current = mine;
     setSession(mine);
     return () => {
+      first.current = mine.size();
+      live.current = null;
       setSession(null);
       mine.close();
     };
@@ -55,13 +61,13 @@ export function useTerminalSession(link: Link, { kind, sessionId, daemonEpoch }:
     session,
     view: useSyncExternalStore(session?.subscribe ?? noChanges, () => session?.view() ?? null),
     fit(next, borrowed) {
-      if (session) return session.fit(next, borrowed);
+      if (live.current) return live.current.fit(next, borrowed);
       first.current = next;
       setSize(next);
     },
     send(text) {
-      if (session) session.send(text);
-      else early.current += text;
+      if (live.current) live.current.send(text);
+      else early.current.text += text;
     },
   };
 }

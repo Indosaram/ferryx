@@ -30,8 +30,9 @@ struct Viewport {
   }
 
   /// After the view, the letters or the screen changed their size.
-  mutating func fit(_ screen: Screen?, width: CGFloat, cellWidth: CGFloat) {
-    left = screen.map { min(left, most($0.cols, cellWidth, width)) } ?? 0
+  mutating func fit(_ screen: Screen?, in size: CGSize, cellWidth: CGFloat, cellHeight: CGFloat) {
+    if screen.map({ most($0.rows, cellHeight, size.height) == 0 }) ?? true { follow() }
+    left = screen.map { min(left, most($0.cols, cellWidth, size.width)) } ?? 0
   }
 
   /// Shows the cursor again.

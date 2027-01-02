@@ -15,10 +15,11 @@ internal data class CellRange(val start: Cell, val end: Cell) {
 /** Where a search found something: cells [first] to [last] of a row that reads [text]. */
 internal data class Match(val row: Int, val text: String, val first: Int, val last: Int)
 
-/** The place in [Line.text] of the character that is drawn at [column], or null right of the text. */
+/** The place in [Line.text] of the character that is drawn at [column], or null where there is none. */
 internal fun Line.offsetAt(column: Int): Int? {
   var offset = 0
   for (span in spans) {
+    if (column < span.column) return null
     if (column < span.column + span.cells) {
       return offset + if (span.isLetters) column - span.column else 0
     }

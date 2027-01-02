@@ -34,7 +34,8 @@ internal class Viewport {
   }
 
   /** After the view, the letters or the screen changed their size. */
-  fun fit(screen: Screen?, width: Int, cellWidth: Int) {
+  fun fit(screen: Screen?, width: Int, height: Int, cellWidth: Int, cellHeight: Int) {
+    if (screen == null || most(screen.rows, cellHeight, height) == 0f) follow()
     left = if (screen == null) 0f else left.coerceIn(0f, most(screen.cols, cellWidth, width))
   }
 

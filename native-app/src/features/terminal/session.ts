@@ -248,6 +248,8 @@ export function createTerminalSession(link: Link, target: TerminalTarget, handle
       geometry = next;
       resize();
     },
+    /** What the program was given, or will be. */
+    size: () => geometry,
     /** Negative for earlier output. Waits for a socket, but does not pile up. */
     scroll(rows: number) {
       scrolled = Math.max(-MAX_SCROLL_ROWS, Math.min(MAX_SCROLL_ROWS, scrolled + rows));

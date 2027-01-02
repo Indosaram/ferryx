@@ -184,7 +184,7 @@ class ScreenFixturesTest {
     assertEquals(30f, viewport.left)
     viewport.dragSideways(-30f, tall(0), 60, 10)
     assertEquals(40f, viewport.left)
-    viewport.fit(tall(0), 80, 10)
+    viewport.fit(tall(0), 80, 100, 10, 10)
     assertEquals(20f, viewport.left)
   }
 }

@@ -64,6 +64,8 @@ public final class TerminalView: ExpoView, UITextInput {
   private var field = NSMutableString()
   private var selection = NSRange(location: 0, length: 0)
   private var marked: NSRange?
+  /// The language of the keyboard that marked it.
+  private var markedIn: String?
   private var sink = InputSink()
 
   // What the view takes from the system; tests put their own in place.
@@ -159,7 +161,7 @@ public final class TerminalView: ExpoView, UITextInput {
   }
 
   private func lettersChanged() {
-    viewport.fit(screen, width: bounds.width, cellWidth: renderer.cellWidth)
+    viewport.fit(screen, in: bounds.size, cellWidth: renderer.cellWidth, cellHeight: renderer.cellHeight)
     reportGeometry()
     setNeedsDisplay()
   }
@@ -202,7 +204,7 @@ public final class TerminalView: ExpoView, UITextInput {
     // A selection stands for its text. Output that changes it must not be copied in its place.
     if let range = marks.selection, previous?.text(in: range) != next.text(in: range) { select(nil) }
     screen = next
-    if previous?.cols != next.cols { viewport.fit(next, width: bounds.width, cellWidth: renderer.cellWidth) }
+    if previous?.cols != next.cols || previous?.rows != next.rows { viewport.fit(next, in: bounds.size, cellWidth: renderer.cellWidth, cellHeight: renderer.cellHeight) }
     if previous?.bracketedPaste != next.bracketedPaste || previous?.search != next.search {
       onModes(["bracketedPaste": next.bracketedPaste, "search": next.search])
     }
@@ -301,6 +303,7 @@ public final class TerminalView: ExpoView, UITextInput {
       stopRepeating()
       stopFling()
       hold?.invalidate()
+      fingers.removeAll()
       tracker.cancelled()
       select(nil)
     }
@@ -313,7 +316,7 @@ public final class TerminalView: ExpoView, UITextInput {
     super.layoutSubviews()
     if bounds.size == laidOut { return }
     laidOut = bounds.size
-    viewport.fit(screen, width: bounds.width, cellWidth: renderer.cellWidth)
+    viewport.fit(screen, in: bounds.size, cellWidth: renderer.cellWidth, cellHeight: renderer.cellHeight)
     reportGeometry()
     setNeedsDisplay()
   }
@@ -566,9 +569,10 @@ public final class TerminalView: ExpoView, UITextInput {
   /// Marked text a keyboard has not yet turned into Japanese or Chinese. A Korean syllable is what the
   /// user typed, and Latin text that was sent as it was typed is the program's already.
   /// A word of a keyboard that converts nothing is what the user typed too.
-  private var holdsUnconverted: Bool {
+  private var holdsUnconverted: Bool { holdsUnconverted(of: keyboardLanguage()) }
+  private func holdsUnconverted(of language: String?) -> Bool {
     guard let marked, !sink.pending.isEmpty, !isKorean(field.substring(with: marked)) else { return false }
-    return converts(language: keyboardLanguage(), deviceLanguages: deviceLanguages())
+    return converts(language: language, deviceLanguages: deviceLanguages())
   }
 
   public override func resignFirstResponder() -> Bool {
@@ -628,6 +632,7 @@ public final class TerminalView: ExpoView, UITextInput {
   /// Another keyboard cannot go on with what the last one composed.
   @objc private func inputModeChanged() {
     guard isFirstResponder, field.length > 0 else { return }
+    if holdsUnconverted(of: markedIn) { return clearField() }
     marked = nil
     send(sink.finish(field as String))
     redrawCursorRow()
@@ -745,8 +750,12 @@ public final class TerminalView: ExpoView, UITextInput {
     let range = marked ?? selection
     let text = markedText ?? ""
     field.replaceCharacters(in: range, with: text)
-    marked = text.isEmpty ? nil : NSRange(location: range.location, length: (text as NSString).length)
-    selection = NSRange(location: range.location + selectedRange.location, length: selectedRange.length)
+    let length = (text as NSString).length
+    marked = text.isEmpty ? nil : NSRange(location: range.location, length: length)
+    markedIn = keyboardLanguage()
+    // A keyboard may name no place, or one outside of its text.
+    let start = min(selectedRange.location, length)
+    selection = NSRange(location: range.location + start, length: min(selectedRange.length, length - start))
     fieldEdited()
   }
 
@@ -789,7 +798,8 @@ public final class TerminalView: ExpoView, UITextInput {
   }
 
   public func characterRange(byExtending position: UITextPosition, in direction: UITextLayoutDirection) -> UITextRange? {
-    guard let offset = (position as? Position)?.offset else { return nil }
+    // The position may be from before the field got shorter.
+    guard let offset = (position as? Position).map({ min($0.offset, field.length) }) else { return nil }
     return direction == .left || direction == .up
       ? Range(NSRange(location: 0, length: offset))
       : Range(NSRange(location: offset, length: field.length - offset))

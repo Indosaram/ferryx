@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { type GestureResponderEvent, StyleSheet, View, type ViewStyle } from "react-native";
+import { AppState, type GestureResponderEvent, StyleSheet, View, type ViewStyle } from "react-native";
 
 import { haptic, Icon, type IconName, Text, TOUCH, useTheme } from "../../ui";
 import { SWIPE_UP } from "./keys";
@@ -35,9 +35,9 @@ export function DockKey({ label, name = label, icon, onPress, repeats = false, o
   /** The touch already did something else. */
   const spent = useRef(false);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
-  /** Repeats call what the key does now, not what it did when it was touched. */
-  const press = useRef(onPress);
-  useEffect(() => void (press.current = onPress));
+  /** Repeating and holding do what the key does now, not what it did when it was touched. */
+  const now = useRef({ onPress, onHold });
+  useEffect(() => void (now.current = { onPress, onHold }));
   useEffect(() => () => clearTimeout(timer.current), []);
 
   const act = (run: () => void) => {
@@ -48,15 +48,16 @@ export function DockKey({ label, name = label, icon, onPress, repeats = false, o
     setPressed(true);
     from.current = nativeEvent.pageY;
     spent.current = false;
+    clearTimeout(timer.current);
     if (onHold) {
       timer.current = setTimeout(() => {
         spent.current = true;
-        act(onHold.run);
+        if (now.current.onHold) act(now.current.onHold.run);
       }, onHold.afterMs);
     } else if (repeats) {
       const again = () => {
         spent.current = true;
-        press.current();
+        now.current.onPress();
         timer.current = setTimeout(again, REPEAT_MS);
       };
       timer.current = setTimeout(again, REPEAT_DELAY_MS);
@@ -74,6 +75,12 @@ export function DockKey({ label, name = label, icon, onPress, repeats = false, o
     if (acts && !spent.current) act(onPress);
     spent.current = true;
   };
+  useEffect(() => {
+    if (!pressed) return;
+    // The system may take the touch along with the screen and not say so.
+    const app = AppState.addEventListener("change", (next) => next !== "active" && end(false));
+    return () => app.remove();
+  }, [pressed]);
   const ink = state === "on" ? "onPrimary" : state === "once" ? "link" : "text";
 
   return (

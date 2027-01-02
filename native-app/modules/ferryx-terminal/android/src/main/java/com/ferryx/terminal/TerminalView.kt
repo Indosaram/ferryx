@@ -160,7 +160,7 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
   }
 
   private fun lettersChanged() {
-    viewport.fit(screen, width, renderer.cellWidth)
+    viewport.fit(screen, width, height, renderer.cellWidth, renderer.cellHeight)
     reportGeometry()
     menu.move()
     invalidate()
@@ -202,7 +202,7 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
     val selected = selection
     if (selected != null && previous?.textIn(selected) != next.textIn(selected)) select(null)
     screen = next
-    if (previous?.cols != next.cols) viewport.fit(next, width, renderer.cellWidth)
+    if (previous?.cols != next.cols || previous?.rows != next.rows) viewport.fit(next, width, height, renderer.cellWidth, renderer.cellHeight)
     if (previous?.bracketedPaste != next.bracketedPaste || previous?.search != next.search) {
       emitModes(mapOf("bracketedPaste" to next.bracketedPaste, "search" to next.search))
     }
@@ -249,7 +249,7 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
 
   override fun onSizeChanged(width: Int, height: Int, oldWidth: Int, oldHeight: Int) {
     super.onSizeChanged(width, height, oldWidth, oldHeight)
-    viewport.fit(screen, width, renderer.cellWidth)
+    viewport.fit(screen, width, height, renderer.cellWidth, renderer.cellHeight)
     menu.move()
     reportGeometry()
   }

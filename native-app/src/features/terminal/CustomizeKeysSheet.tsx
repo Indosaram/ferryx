@@ -19,21 +19,20 @@ const PRESETS: readonly Omit<CustomKey, "id">[] = [
 
 /** The row of favorite keys: what is in it and in which order. */
 export function CustomizeKeysSheet({ navigation }: NativeStackScreenProps<TerminalParams, "TerminalKeys">) {
-  const [config, save] = useDockConfig();
+  const [{ favorites }, save] = useDockConfig();
   const [label, setLabel] = useState("");
   const [sequence, setSequence] = useState("");
   const [error, setError] = useState<string>();
   const [lost, setLost] = useState(false);
   const say = strings.terminal.customize;
-  const change = async (next: DockConfig | null) => setLost(!(await save(next)));
-  const { favorites } = config;
+  const change = async (next: (now: DockConfig) => DockConfig | null) => setLost(!(await save(next)));
   const add = () => {
     const checked = validateCustomKeyInput(label, sequence);
     if (!checked.ok) return setError(checked.error);
     setError(undefined);
     setLabel("");
     setSequence("");
-    void change(addFavoriteKey(config, checked.entry));
+    void change((now) => addFavoriteKey(now, checked.entry));
   };
   return (
     <Sheet title={say.title} onClose={navigation.goBack} scrolls>
@@ -46,9 +45,9 @@ export function CustomizeKeysSheet({ navigation }: NativeStackScreenProps<Termin
                 <Text numberOfLines={1}>{key.label}</Text>
                 {key.chordLabel === undefined || key.chordLabel === key.label ? null : <Text variant="caption" color="textSecondary" numberOfLines={1}>{key.chordLabel}</Text>}
               </View>
-              <IconButton icon="send" label={`${say.moveUp}: ${key.label}`} disabled={index === 0} onPress={() => void change(reorderFavoriteKey(config, key.id, "up"))} />
-              <IconButton icon="arrowDown" label={`${say.moveDown}: ${key.label}`} disabled={index === favorites.length - 1} onPress={() => void change(reorderFavoriteKey(config, key.id, "down"))} />
-              <IconButton icon="delete" color="danger" label={`${say.remove}: ${key.label}`} onPress={() => void change(removeFavoriteKey(config, key.id))} />
+              <IconButton icon="send" label={`${say.moveUp}: ${key.label}`} disabled={index === 0} onPress={() => void change((now) => reorderFavoriteKey(now, key.id, "up"))} />
+              <IconButton icon="arrowDown" label={`${say.moveDown}: ${key.label}`} disabled={index === favorites.length - 1} onPress={() => void change((now) => reorderFavoriteKey(now, key.id, "down"))} />
+              <IconButton icon="delete" color="danger" label={`${say.remove}: ${key.label}`} onPress={() => void change((now) => removeFavoriteKey(now, key.id))} />
             </View>
           ))}
         </RowGroup>
@@ -61,11 +60,11 @@ export function CustomizeKeysSheet({ navigation }: NativeStackScreenProps<Termin
         </RowGroup>
         <RowGroup title={say.presets}>
           {PRESETS.filter((preset) => !favorites.some((key) => key.sequence === preset.sequence)).map((preset) => (
-            <Row key={preset.label} icon="add" title={preset.label} value={preset.chordLabel === preset.label ? undefined : preset.chordLabel} onPress={() => void change(addFavoriteKey(config, preset))} />
+            <Row key={preset.label} icon="add" title={preset.label} value={preset.chordLabel === preset.label ? undefined : preset.chordLabel} onPress={() => void change((now) => addFavoriteKey(now, preset))} />
           ))}
         </RowGroup>
         <RowGroup>
-          <Row icon="undo" title={say.reset} destructive onPress={() => void change(null)} />
+          <Row icon="undo" title={say.reset} destructive onPress={() => void change(() => null)} />
         </RowGroup>
       </Screen>
     </Sheet>

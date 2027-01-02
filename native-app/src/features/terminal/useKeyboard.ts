@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
-import { KeyboardEvents } from "react-native-keyboard-controller";
+import { KeyboardController, KeyboardEvents } from "react-native-keyboard-controller";
 
 /** How much of the window the keyboard covers from below, as soon as it starts to move; 0 while it is away. */
 export function useKeyboard(): { readonly open: boolean; readonly height: number } {
-  const [height, setHeight] = useState<number | null>(null);
+  const [height, setHeight] = useState<number | null>(() => (KeyboardController.isVisible() ? KeyboardController.state().height : null));
   useEffect(() => {
     const events = [
       KeyboardEvents.addListener("keyboardWillShow", (event) => setHeight(event.height)),

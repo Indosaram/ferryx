@@ -84,6 +84,8 @@ internal class InputSink {
 
   private fun advance(line: String, settled: Int): String {
     var kept = sent.commonPrefixWith(line).length
+    // Two emoji may share the first half of their code.
+    if (kept > 0 && sent[kept - 1].isHighSurrogate()) kept--
     // A backspace removes a letter together with its accents, so a changed accent takes its letter along.
     while (kept in 1..<sent.length && isZeroWidth(sent.codePointAt(kept))) kept = sent.offsetByCodePoints(kept, -1)
     val output = StringBuilder()

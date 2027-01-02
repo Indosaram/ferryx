@@ -144,6 +144,9 @@ final class ScreenFixturesTests: XCTestCase {
     XCTAssertEqual(viewport.dragDown(150, try tall(25), height: 100, cellHeight: 10), 50, "the rest scrolls the host")
     viewport.follow()
     XCTAssertEqual(viewport.top(try tall(29), height: 100, cellHeight: 10), 200)
+    _ = viewport.dragDown(60, try tall(29), height: 100, cellHeight: 10)
+    viewport.fit(try tall(29), in: CGSize(width: 80, height: 1000), cellWidth: 10, cellHeight: 10)
+    XCTAssertEqual(viewport.top(try tall(29), height: 100, cellHeight: 10), 200, "all of the screen was seen")
   }
 
   func testAGapBeforeTextIsNoLetter() throws {
@@ -167,7 +170,7 @@ final class ScreenFixturesTests: XCTestCase {
     XCTAssertEqual(viewport.left, 30)
     viewport.dragSideways(-30, screen, width: 60, cellWidth: 10)
     XCTAssertEqual(viewport.left, 40)
-    viewport.fit(screen, width: 80, cellWidth: 10)
+    viewport.fit(screen, in: CGSize(width: 80, height: 100), cellWidth: 10, cellHeight: 10)
     XCTAssertEqual(viewport.left, 20)
   }
 }
