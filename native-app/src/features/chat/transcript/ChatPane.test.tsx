@@ -3,7 +3,7 @@ import { AccessibilityInfo, Linking } from "react-native";
 
 import { strings } from "../../../strings";
 import { webViews } from "../../testing/webview";
-import { pressInList } from "../../testing/phone";
+import { layOut, pressInList } from "../../testing/phone";
 import { answer } from "../../worktrees/testing";
 import { answered, composed, disk, openChat, PICTURE, said, tool, words } from "./testing";
 
@@ -18,6 +18,13 @@ jest.mock("./ChatPane", () => {
   const actual = jest.requireActual<typeof import("./ChatPane")>("./ChatPane");
   const { FakeComposer } = jest.requireActual<typeof import("./testing")>("./testing");
   return { ...actual, ChatPane: (props: Parameters<typeof actual.ChatPane>[0]) => <actual.ChatPane {...props} composer={FakeComposer} /> };
+});
+
+const mockList: { current: { scrollToOffset(to: object): unknown; scrollToEnd(to: object): unknown } | null } = { current: null };
+jest.mock("@legendapp/list/react-native", () => {
+  const actual = jest.requireActual<typeof import("@legendapp/list/react-native")>("@legendapp/list/react-native");
+  const LegendList = ({ ref, ...props }: { ref: { current: unknown } }) => <actual.LegendList {...(props as never)} ref={(list) => void (ref.current = mockList.current = list)} />;
+  return { ...actual, LegendList };
 });
 
 const say = strings.chat;
@@ -111,6 +118,23 @@ describe("the phone's own copy", () => {
     await first.phone.settled();
     expect(disk.size).toBe(1);
     first.phone.app.show(true);
+    await act(async () => first.phone.navigation.goBack());
+    await first.phone.settled();
+    expect(screen.queryByText("kept words")).toBeNull();
+    // Nothing comes from the computer now.
+    first.world.routes = { "/api/v1/capabilities": () => new Promise(() => {}), "/api/v1/reference-chat/one/history": () => new Promise(() => {}) };
+    await pressInList(screen.getByTestId("session:one"));
+    await first.phone.settled();
+    await layOut("transcript");
+    seen("kept words");
+    screen.getByTestId("stored");
+    expect(screen.queryByLabelText(say.loading)).toBeNull();
+    first.world.routes = {};
+    await first.write([said("u1", "kept words"), answered("a1", [words("new words")])]);
+    await first.phone.pass(60_000);
+    await first.phone.settled();
+    seen("new words");
+    expect(screen.queryByTestId("stored")).toBeNull();
   });
 });
 
@@ -222,13 +246,13 @@ describe("work", () => {
     await openChat(turn([tool("bash", { input: "x", output: "start", outputPayload: { ref: "p", byteLength: 2048, digest: "d", truncated: true } }), words("between"), tool("bash", { input: "y", outputRef: "gone" })]), {
       routes: { "/api/v1/reference-chat/one/payload": (query) => answer(query.get("ref") === "p" ? { status: "truncated", kind: "output", body: "start middle", byteLength: 2048, digest: "d", cap: 1024, truncated: true } : { error: { code: "NOT_FOUND" } }, query.get("ref") === "p" ? 200 : 404) },
     });
-    await press("tool-row");
+    await pressInList(screen.getByLabelText("Ran bash x"));
     seen(say.tool.whole("2 KB"));
     await press("load-output");
     await act(async () => undefined);
     seen("start middle");
     seen(say.tool.truncated("1 KB"));
-    await press("tool-row", 1);
+    await pressInList(screen.getByLabelText("Ran bash y"));
     seen(say.tool.load);
     await press("load-output");
     await act(async () => undefined);
@@ -339,12 +363,14 @@ describe("markdown", () => {
 
   it("links to files open the file at its line, others leave the app, and strange ones are refused", async () => {
     const opened = jest.spyOn(Linking, "openURL").mockResolvedValue(undefined);
+    // A press event of the test library needs a responder, which a text inside another text does not show.
+    const follow = (text: string) => act(async () => screen.getByText(text).props.onPress());
     const { phone } = await answerWith("[code](src/a.ts:12) [site](https://a.test/) [bad](javascript:alert)");
-    await fireEvent.press(screen.getByText("site"));
+    await follow("site");
     expect(opened).toHaveBeenCalledWith("https://a.test/");
-    await fireEvent.press(screen.getByText("bad"));
+    await follow("bad");
     expect(opened).toHaveBeenCalledTimes(1);
-    await fireEvent.press(screen.getByText("code"));
+    await follow("code");
     expect(phone.navigation.getCurrentRoute()).toMatchObject({ name: "FileViewer", params: { path: "src/a.ts", line: 12, place: { sessionId: "one" } } });
   });
 });
@@ -367,6 +393,13 @@ describe("pictures", () => {
     expect(screen.queryByTestId("picture-viewer")).toBeNull();
   });
 
+  it("holding a picture opens it with its actions", async () => {
+    await openChat([answered("a1", [{ kind: "image", mediaType: "image/png", ref: "i1" }])]);
+    await fireEvent(screen.getByTestId("image-i1"), "longPress");
+    screen.getByTestId("picture-copy");
+    screen.getByTestId("picture-share");
+  });
+
   it("a picture that is gone says so", async () => {
     await openChat([answered("a1", [{ kind: "image", mediaType: "image/png", ref: "i1" }])], { routes: { "/api/v1/reference-chat/one/image": () => ({ status: 404, headers: {}, body: new TextEncoder().encode("{}") }) } });
     seen(say.image.failed);
@@ -386,6 +419,15 @@ describe("reading", () => {
     await fireEvent.press(screen.getByTestId("scroll-to-end"));
     await scroll(2_300);
     expect(screen.queryByTestId("scroll-to-end")).toBeNull();
+  });
+
+  it("the page keys of a keyboard move by most of a screen", async () => {
+    await openChat([said("u1", "hi"), answered("a1", [words("hello")])]);
+    const moved = jest.spyOn(mockList.current!, "scrollToOffset").mockResolvedValue(undefined);
+    await scroll(1_000);
+    await fireEvent(screen.getByTestId("session"), "keyDown", { nativeEvent: { key: "PageUp" } });
+    await fireEvent(screen.getByTestId("session"), "keyDown", { nativeEvent: { key: "PageDown" } });
+    expect(moved.mock.calls.map(([to]) => (to as { offset: number }).offset)).toEqual([405, 1_595]);
   });
 
   it("earlier messages come on demand until the beginning", async () => {
