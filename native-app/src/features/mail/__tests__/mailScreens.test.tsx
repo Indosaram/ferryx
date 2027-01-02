@@ -171,11 +171,11 @@ describe("SmartInboxScreen", () => {
     await layOut("smart-inbox-screen");
     const toggle = () => view.getByTestId("smart-section-toggle-newsletter");
     expect(toggle()).toBeCollapsed();
-    expect(view.getByTestId("smart-section-avatars-newsletter")).toBeTruthy();
+    expect(view.getByTestId("smart-section-avatars-newsletter", { includeHiddenElements: true })).toBeTruthy();
 
     await openRow("smart-section-toggle-newsletter");
     expect(toggle()).toBeExpanded();
-    expect(view.queryByTestId("smart-section-avatars-newsletter")).toBeNull();
+    expect(view.queryByTestId("smart-section-avatars-newsletter", { includeHiddenElements: true })).toBeNull();
     expect(onCollapsedChange).toHaveBeenCalledWith({ newsletter: false, promotion: true });
   });
 });
