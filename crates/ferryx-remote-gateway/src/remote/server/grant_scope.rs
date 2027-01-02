@@ -25,7 +25,13 @@ pub fn scoped_route_allowed(method: &axum::http::Method, path: &str) -> bool {
         "/api/v1/push/",
         "/api/push/",
     ];
+    // Search and read page the whole host's history index, which no session grant can bound.
+    // Only the per-session `/api/v1/agent-history/{sessionId}` route checks the grant.
+    const HOST_WIDE: [&str; 2] = ["/api/v1/agent-history/search", "/api/v1/agent-history/read"];
     const READS: [&str; 2] = ["/api/v1/sessions", "/api/v1/workspace/state"];
+    if HOST_WIDE.contains(&path) {
+        return false;
+    }
     let read = method == axum::http::Method::GET || method == axum::http::Method::OPTIONS;
     ANY.contains(&path)
         || path == crate::remote::api_catalog::LLMS_TXT_PATH
@@ -47,8 +53,26 @@ pub async fn scoped_device_middleware(
     {
         return next.run(request).await;
     }
-    // A ticketed request was already checked when its ticket was issued.
-    if let Some(token) = extract_token(request.headers()) {
+    // Every credential a route may accept: the bearer header, the legacy `?token=` query and a
+    // socket ticket, which may have been minted before the owner scoped the device.
+    let query = request.uri().query().unwrap_or_default();
+    let tokens: Vec<String> = extract_token(request.headers())
+        .into_iter()
+        .chain(
+            url::form_urlencoded::parse(query.as_bytes()).filter_map(|(key, value)| {
+                match key.as_ref() {
+                    "token" => Some(value.into_owned()),
+                    "ticket" => state
+                        .socket_tickets
+                        .lock()
+                        .get(value.as_ref())
+                        .map(|(token, _, _)| token.clone()),
+                    _ => None,
+                }
+            }),
+        )
+        .collect();
+    for token in tokens {
         if let Ok(device) = state.auth_manager.validate_token_async(&token).await {
             if device.access_scope == DeviceAccessScope::Machine && state.grant_scoped(&device) {
                 return grant_refusal_response(
@@ -77,6 +101,9 @@ mod tests {
             assert!(scoped_route_allowed(&Method::GET, path), "{path}");
         }
         assert!(scoped_route_allowed(&Method::GET, "/api/v1/sessions"));
+        for path in ["/api/v1/agent-history/search", "/api/v1/agent-history/read"] {
+            assert!(!scoped_route_allowed(&Method::GET, path), "{path}");
+        }
         assert!(!scoped_route_allowed(&Method::POST, "/api/v1/sessions"));
         for path in [
             "/api/v1/exec/jobs",

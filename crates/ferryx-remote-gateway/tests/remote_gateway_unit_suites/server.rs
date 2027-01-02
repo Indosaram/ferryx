@@ -104,6 +104,8 @@ mod events_socket_lease_tests;
 mod file_read_session_base_tests;
 #[path = "server/gateway_capability_name_tests.rs"]
 mod gateway_capability_name_tests;
+#[path = "grant_scope_tests.rs"]
+mod grant_scope_tests;
 #[path = "server/install_progress_tests.rs"]
 mod install_progress_tests;
 #[path = "p19_insecure_direct_tests.rs"]
