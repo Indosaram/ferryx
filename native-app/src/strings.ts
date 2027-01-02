@@ -309,6 +309,7 @@ export const strings = {
     testSent: "Test alert sent. It should appear on this phone in a moment.",
     testReachedNone: "The computer could not reach this phone. Turn phone alerts off and on again.",
     openSettings: "Settings",
+    notAllowed: "Without the permission, no alert can appear on this phone. Turn phone alerts on again to allow it.",
     problems: {
       build: "This build of Ferryx cannot receive alerts.",
       denied: "Notifications are turned off for Ferryx. Allow them in the settings of this phone.",

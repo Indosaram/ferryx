@@ -39,11 +39,12 @@ internal object PushReceiver {
   }
 
   fun newToken(context: Context, token: String) {
-    // A failure of mail must not keep the computers from hearing of it.
+    onToken?.invoke()
     try {
       mail(context)?.onNewToken(context.applicationContext, token)
-    } finally {
-      onToken?.invoke()
+    } catch (error: Exception) {
+      // It would end the process, before the computers hear of the token. Mail asks for it at its next start.
+      Log.e(TAG, "mail did not take the new token", error)
     }
   }
 
@@ -52,7 +53,7 @@ internal object PushReceiver {
     when (val push = Push.open(envelope, ledger) { grant -> sealKey(context, grant) }) {
       is Push.Alert -> post(context, push.tag, push.title, push.body, push.link, push.grant, push.loudness, push.conversation)
       is Push.Mail -> mail(context)?.onSealed(context.applicationContext, push.alert) ?: post(context, push.tag, GENERIC_TITLE, GENERIC_BODY)
-      is Push.Generic -> post(context, push.tag, GENERIC_TITLE, GENERIC_BODY)
+      Push.Generic -> post(context, Push.NO_TAG, GENERIC_TITLE, GENERIC_BODY)
       is Push.Withdraw -> manager(context).cancel(push.tag, Push.NOTIFICATION_ID)
       Push.Nothing -> Unit
     }

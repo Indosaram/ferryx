@@ -94,6 +94,14 @@ describe("turning alerts on", () => {
     expect(screen.queryByText(/Notifications are turned off/)).toBeNull();
   });
 
+  it("says what a first refusal means while Android would ask again", async () => {
+    phonePush.permission = "ask";
+    phonePush.answer = "ask";
+    await settingsOf();
+    await press("phone-alerts");
+    expect(screen.getByText(/Turn phone alerts on again to allow it/)).toBeTruthy();
+  });
+
   it("passes on what Apple said", async () => {
     phonePush.tokenError = "no valid aps-environment entitlement";
     await settingsOf();
@@ -212,6 +220,36 @@ describe("the registration", () => {
     await settled();
     expect(asked("apns")).toMatchObject([{ token: "token-2", sealKeyB64: "known-key" }]);
     expect([data.alerts("studio").token, phonePush.calls]).toEqual(["token-2", []]);
+  });
+
+  it("follows a token that comes while a computer still waits for the last one", async () => {
+    let answerFirst = (_: ResponseLike) => {};
+    const replies = [new Promise<ResponseLike>((resolve) => (answerFirst = resolve)), Promise.resolve(answer({ ok: true, grant: "grant-1" }))];
+    const { asked, data, settled } = await phoneWith({ "/api/v1/push/apns": () => replies.shift()! }, { stored: { ...SIGNED_IN, ...ON } });
+    for (const token of ["token-2", "token-3"]) {
+      phonePush.token = token;
+      await act(async () => phonePush.emit("token"));
+      await settled();
+    }
+    await act(async () => answerFirst(answer({ ok: true, grant: "grant-1" })));
+    await settled();
+    expect(asked("apns")).toMatchObject([{ token: "token-2" }, { token: "token-3" }]);
+    expect(data.alerts("studio").token).toBe("token-3");
+  });
+
+  it("does nothing more for a computer that came too late", async () => {
+    const studio = openComputer(ROUTES);
+    let open = (_: typeof studio.connection) => {};
+    const phone = await openPhone({
+      stored: { ...SIGNED_IN, ...ON, "ferryx.remote.pushToken.studio": "token-0" }, computers: [computer("studio")],
+      open: () => new Promise((resolve) => (open = resolve)),
+    });
+    const warnings = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    await phone.pass(61_000);
+    await act(async () => open(studio.connection));
+    await phone.settled();
+    expect(studio.asked.filter(({ path }) => path === "/api/v1/push/apns")).toEqual([]);
+    warnings.mockRestore();
   });
 
   it("ends with the sign-out, with its key and its choices", async () => {

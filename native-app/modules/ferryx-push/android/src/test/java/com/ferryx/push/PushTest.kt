@@ -40,24 +40,24 @@ class PushTest {
 
   @Test fun `a replayed alert shows nothing of itself, also after a restart`() {
     assertTrue(open(vector("alert")) is Push.Alert)
-    assertEquals(Push.Generic(TAG), open(vector("alert")))
+    assertEquals(Push.Generic, open(vector("alert")))
   }
 
   @Test fun `a changed envelope, another key and no envelope show nothing of it`() {
     for ((field, value) in listOf("seq" to 44, "kind" to "finished", "structural_key" to "x", "id" to "other", "ct" to vector("clear").getString("ct"))) {
       val changed = JSONObject(vector("alert").toString()).put(field, value)
-      assertTrue(field, open(changed) is Push.Generic)
+      assertTrue(field, open(changed) == Push.Generic)
     }
-    assertTrue(open(JSONObject(vector("alert").toString()).put("grant", "stranger")) is Push.Generic)
-    assertTrue(open(null) is Push.Generic)
-    assertTrue(Push.open("{not json", ledger) { key } is Push.Generic)
+    assertTrue(open(JSONObject(vector("alert").toString()).put("grant", "stranger")) == Push.Generic)
+    assertTrue(open(null) == Push.Generic)
+    assertTrue(Push.open("{not json", ledger) { key } == Push.Generic)
     // None of them may use up the number of the genuine one.
     assertTrue(open(vector("alert")) is Push.Alert)
   }
 
   @Test fun `an alert is not shown when the ledger cannot be stored`() {
     File(folder.root, "push").writeText("in the way")
-    assertEquals(Push.Generic(TAG), open(vector("alert")))
+    assertEquals(Push.Generic, open(vector("alert")))
   }
 
   @Test fun `only a genuine and new withdrawal takes an alert away`() {
@@ -80,7 +80,7 @@ class PushTest {
 
   @Test fun `words that are no JSON show nothing of themselves`() {
     val shown = open(seal(1, "secret"))
-    assertTrue(shown is Push.Generic)
+    assertTrue(shown == Push.Generic)
     assertFalse(shown.toString().contains("secret"))
   }
 

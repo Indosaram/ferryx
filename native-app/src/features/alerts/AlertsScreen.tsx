@@ -70,11 +70,13 @@ function AlertSettings({ target, leave }: { target: Target; leave: () => void })
     try {
       await work();
     } catch (error) {
-      // A refused permission has its own note, with the way to the settings.
-      if (!(error instanceof AlertError && error.problem === "denied")) setProblem(reasonOf(error));
+      // A permission that only the settings can give has its own note.
+      const asked = error instanceof AlertError && error.problem === "denied";
+      if (!asked) setProblem(reasonOf(error));
+      else if ((await permission.look()) !== "denied") setProblem(say.notAllowed);
       haptic("error");
     } finally {
-      permission.look();
+      void permission.look();
       setChosen(null);
     }
   };
@@ -192,13 +194,22 @@ function ChoiceRow<T>({ title, options, value, disabled, onChoose, testID }: Cho
 }
 
 /** Read again when the person comes back from the system's settings. */
-function usePermission(): { now: PushPermission | null; look: () => void } {
+function usePermission(): { now: PushPermission | null; look: () => Promise<PushPermission | null> } {
   const { app } = useEngine();
   const [now, setNow] = useState<PushPermission | null>(null);
-  const look = useCallback(() => void push.permission().then(setNow, (error: Error) => console.warn("The alert permission could not be read", error.message)), []);
+  const look = useCallback(async () => {
+    try {
+      const known = await push.permission();
+      setNow(known);
+      return known;
+    } catch (error) {
+      console.warn("The alert permission could not be read", (error as Error).message);
+      return null;
+    }
+  }, []);
   useEffect(() => {
-    look();
-    return app.subscribe((visible) => visible && look());
+    void look();
+    return app.subscribe((visible) => void (visible && look()));
   }, [app, look]);
   return { now, look };
 }

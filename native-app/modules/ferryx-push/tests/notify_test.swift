@@ -49,6 +49,7 @@ private struct Phone {
         let content = UNMutableNotificationContent()
         content.title = "From the server"
         content.body = "From the server"
+        content.subtitle = "From the server"
         content.sound = .default
         content.userInfo = userInfo
         var shown: [UNNotificationContent] = []
@@ -83,9 +84,10 @@ struct NotifyTest {
         check(shown.title == words["title"] as? String && shown.body == words["body"] as? String, "a sealed alert shows its own words")
         check(shown.userInfo["url"] as? String == alert["expectedUrl"] as? String, "it leads to its own link")
         check(shown.userInfo["ferryx_grant"] as? String == Phone.grant && shown.threadIdentifier == "decision:sess-abc:tool_approval", "it names its computer and its group")
+        check(shown.subtitle == "", "the server adds no words of its own")
         check(shown.interruptionLevel == .timeSensitive, "it is as loud as it says")
-        shown = phone.show(["envelope": envelope("alert"), "url": "/?panel=mail"])
-        check(shown.title == "Ferryx" && shown.body == Phone.generic && shown.userInfo["url"] == nil, "a replay shows nothing of itself")
+        shown = phone.show(["envelope": envelope("alert"), "url": "/?panel=mail", "ferryx_grant": "x"])
+        check(shown.title == "Ferryx" && shown.body == Phone.generic && shown.userInfo["url"] == nil && shown.userInfo["ferryx_grant"] == nil, "a replay shows nothing of itself")
 
         phone = Phone(key: key)
         for (field, value) in [("seq", 44), ("kind", "finished"), ("structural_key", "x"), ("ct", envelope("clear")["ct"]!), ("grant", "stranger")] as [(String, Any)] {
@@ -115,7 +117,9 @@ struct NotifyTest {
         check(phone.show(["ferryx": ["kind": "gmail-changed"]]).title == "From the server" && mail.signals == 1, "it gets the signals of the relay")
         check(phone.show(["ferryx": ["kind": "sealed-envelope"], "envelope": try phone.seal(52, #"{"title":"T","loudness":"passive"}"#)]).title == "T", "the relay can pass a sealed alert on")
         mail.takes = false
-        check(phone.show(["ferryx": ["kind": "renew"]]).title == "From the server", "a signal nobody takes keeps its own text")
+        shown = phone.show(["ferryx": ["kind": "renew"], "url": "/?panel=decision", "ferryx_grant": "x"])
+        check(shown.title == "From the server", "a signal nobody takes keeps its own text")
+        check(shown.userInfo["url"] == nil && shown.userInfo["ferryx_grant"] == nil, "a signal does not say where a tap leads")
 
         // A handler that never answers, then the end of the time.
         final class Stuck: NotifyMailHandler {

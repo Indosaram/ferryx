@@ -27,8 +27,9 @@ export function useAlertTaps(openMail?: (url: string) => void): void {
       if (link.panel === "mail") openMail?.(link.url);
       else setWaiting({ link, grant: tap.grant });
     };
-    const tapped = push.addListener("tap", () => void take());
-    void take();
+    const look = () => void take().catch((error: Error) => console.warn("A tapped alert could not be read", error.message));
+    const tapped = push.addListener("tap", look);
+    look();
     return () => tapped.remove();
   }, [openMail]);
 

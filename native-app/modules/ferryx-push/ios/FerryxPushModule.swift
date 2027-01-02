@@ -45,7 +45,7 @@ public class FerryxPushModule: Module {
     .runOnQueue(.main)
 
     AsyncFunction("ensureSealKey") { (grant: String) -> String in
-      SealedPush.base64URLEncode(try PushStore.ensureKey(grant: grant))
+      SealedPush.base64URLEncode(try PushStore.device(ownLedger: true).ensureKey(grant: grant))
     }
 
     AsyncFunction("resetLedger") { (grant: String) in

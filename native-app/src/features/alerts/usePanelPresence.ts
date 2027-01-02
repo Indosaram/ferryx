@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 
 import { push } from "../../../modules/ferryx-push";
 import { useEngine } from "../../connection/ConnectionProvider";
@@ -18,12 +18,12 @@ export function usePanelPresence(connection: LiveConnection | null, shown: boole
   const { app } = useEngine();
   const { clock } = useAccount();
   const privacySilence = usePhoneData((data) => data.privacySilence());
+  /** In order, also across a change of the props: "hidden" must not overtake the "visible" after it. */
+  const reports = useRef<Promise<void>>(Promise.resolve());
   useEffect(() => {
     if (!connection || !shown) return;
-    let reports: Promise<void> = Promise.resolve();
-    // In order, or "visible" could overtake "hidden".
     const report = (visible: boolean) => {
-      reports = reports
+      reports.current = reports.current
         .then(async () => reportPresence(connection, { visible, screenCaptured: await push.captured(), privacySilence }))
         .catch((error: unknown) => console.warn("The computer does not know what this phone shows", faultOf(error).code));
     };

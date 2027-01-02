@@ -23,6 +23,7 @@ final class PushCenter: NSObject, UNUserNotificationCenterDelegate {
   var listener: ((Event) -> Void)?
   private var token: Token?
   private var waiters: [Waiter] = []
+  private var timeout: DispatchWorkItem?
   private var tap: [String: String]?
 
   func start() {
@@ -41,6 +42,15 @@ final class PushCenter: NSObject, UNUserNotificationCenterDelegate {
     if let token { return answer(.success(token)) }
     waiters.append(answer)
     UIApplication.shared.registerForRemoteNotifications()
+    guard waiters.count == 1 else { return }
+    // iOS says nothing while it cannot reach Apple.
+    let timeout = DispatchWorkItem { [weak self] in self?.settle(.failure(NoAnswer())) }
+    self.timeout = timeout
+    DispatchQueue.main.asyncAfter(deadline: .now() + 30, execute: timeout)
+  }
+
+  private struct NoAnswer: LocalizedError {
+    var errorDescription: String? { "Apple's push service did not answer. Check the connection of this phone." }
   }
 
   func registered(_ data: Data) {
@@ -61,6 +71,7 @@ final class PushCenter: NSObject, UNUserNotificationCenterDelegate {
   private func settle(_ result: Result<Token, Error>) {
     let waiting = waiters
     waiters = []
+    timeout?.cancel()
     waiting.forEach { $0(result) }
   }
 

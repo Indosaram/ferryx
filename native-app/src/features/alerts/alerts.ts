@@ -69,6 +69,8 @@ export function createAlerts({ push, data, engine, clock }: Ports) {
   const { provider } = push;
   let disposed = false;
   let renewing = false;
+  /** Another token came while computers still got the last one. */
+  let renewAgain = false;
   /** One change at a time for a computer, so that the last one wins on both sides. */
   const turns = new Map<string, Promise<unknown>>();
   let grants = grantsNow();
@@ -112,14 +114,16 @@ export function createAlerts({ push, data, engine, clock }: Ports) {
   /** Runs `work` with a connection of its own, unless none opens within `ms`. */
   async function reach(target: Target, ms: number, work: (connection: LiveConnection) => Promise<void>): Promise<void> {
     const hold = engine.take(target);
+    const opening = opened(hold.link);
     let stop = () => {};
     try {
       const late = new Promise<never>((_, reject) => {
         stop = clock.after(ms, () => reject(new AlertError("failed", "the computer did not answer in time")));
       });
-      await Promise.race([opened(hold.link).then(work), late]);
+      await Promise.race([opening.connection.then(work), late]);
     } finally {
       stop();
+      opening.cancel();
       hold.release();
     }
   }
@@ -197,6 +201,7 @@ export function createAlerts({ push, data, engine, clock }: Ports) {
     /** Gives every computer with alerts on the token this phone has now. */
     async renew(): Promise<void> {
       const on = () => data.alertHosts().filter((hostId) => data.alerts(hostId).on);
+      if (renewing) renewAgain = true;
       if (renewing || !provider || on().length === 0) return;
       renewing = true;
       try {
@@ -218,6 +223,9 @@ export function createAlerts({ push, data, engine, clock }: Ports) {
       } finally {
         renewing = false;
       }
+      if (!renewAgain) return;
+      renewAgain = false;
+      if (!disposed) await this.renew();
     },
 
     dispose(): void {
@@ -227,19 +235,20 @@ export function createAlerts({ push, data, engine, clock }: Ports) {
   };
 }
 
-function opened(link: Link): Promise<LiveConnection> {
-  return new Promise((resolve, reject) => {
+/** The connection of `link` once it has one. Cancelled, it never comes. */
+function opened(link: Link): { connection: Promise<LiveConnection>; cancel: () => void } {
+  let stop = () => {};
+  const connection = new Promise<LiveConnection>((resolve, reject) => {
     const look = () => {
-      const connection = link.connection();
+      const open = link.connection();
       const { phase } = link.state();
-      if (!connection && phase.name !== "stopped") return false;
+      if (!open && phase.name !== "stopped") return;
       stop();
-      if (connection) resolve(connection);
+      if (open) resolve(open);
       else if (phase.name === "stopped") reject(phase.fault);
-      return true;
     };
-    let stop = () => {};
-    if (look()) return;
-    stop = link.subscribe(() => void look());
+    stop = link.subscribe(look);
+    look();
   });
+  return { connection, cancel: () => stop() };
 }

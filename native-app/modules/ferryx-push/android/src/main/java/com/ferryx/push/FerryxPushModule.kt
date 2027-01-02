@@ -8,21 +8,18 @@ import android.os.Build
 import android.provider.Settings
 import androidx.core.app.NotificationManagerCompat
 import com.ferryx.mobile.NotificationTapBridge
-import com.ferryx.mobile.PushPayloadDecoder
 import expo.modules.interfaces.permissions.PermissionsStatus
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.exception.CodedException
 import expo.modules.kotlin.exception.Exceptions
+import expo.modules.kotlin.functions.Queues
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
-import java.io.File
 import java.lang.reflect.InvocationTargetException
-import java.security.MessageDigest
-import java.security.SecureRandom
 
 /** What the alert settings and the tap need from the system (modules/ferryx-push/index.ts). */
 class FerryxPushModule : Module() {
-  /** Arrived while JavaScript ran, or the one that started the app. */
+  /** Arrived while JavaScript ran. Main thread. */
   private var tap: Map<String, String>? = null
 
   override fun definition() = ModuleDefinition {
@@ -64,19 +61,16 @@ class FerryxPushModule : Module() {
       mapOf("token" to token, "sandbox" to false)
     }
 
-    AsyncFunction("ensureSealKey") { grant: String ->
-      val fresh = ByteArray(PushPayloadDecoder.KEY_LEN).also(SecureRandom()::nextBytes)
-      NotificationTapBridge.ensurePushSealKey(context(), grant, PushPayloadDecoder.base64UrlEncode(fresh))
-    }
+    AsyncFunction("ensureSealKey") { grant: String -> PushKeys.ensure(context(), grant) }
 
     AsyncFunction("resetLedger") { grant: String -> NotificationTapBridge.resetPushSeqLedger(context(), grant) }
 
-    AsyncFunction("forgetSealKey") { grant: String -> forgetSealKey(grant) }
+    AsyncFunction("forgetSealKey") { grant: String -> PushKeys.forget(context(), grant) }
 
     AsyncFunction("takeTap") {
       // The activity of a start by tap still has its intent.
       (tap ?: PushTap.take(appContext.currentActivity?.intent)).also { tap = null }
-    }
+    }.runOnQueue(Queues.MAIN)
 
     // Android tells nobody that the screen is recorded.
     AsyncFunction("captured") { false }
@@ -116,13 +110,5 @@ class FerryxPushModule : Module() {
       )
     }
     if (ask) permissions.askForPermissions(answer, permission) else permissions.getPermissions(answer, permission)
-  }
-
-  /** The file where NotificationTapBridge keeps the key of a grant; it has no way to remove one. */
-  private fun forgetSealKey(grant: String) {
-    val name = MessageDigest.getInstance("SHA-256").digest(PushPayloadDecoder.sealKeyPrefKey(grant).toByteArray())
-      .joinToString("") { "%02x".format(it) }
-    val file = File(context().noBackupFilesDir, "ferryx-push-seal/$name.bin")
-    if (file.exists() && !file.delete()) throw CodedException("PUSH_KEY_KEPT", "the seal key could not be removed", null)
   }
 }

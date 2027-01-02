@@ -29,8 +29,9 @@ final class NotificationService: UNNotificationServiceExtension {
         let kind = (content.userInfo["ferryx"] as? [String: Any])?["kind"] as? String
         if let kind, kind != "sealed-envelope" {
             // A signal of the relay. Its own text names nobody, and stands unless mail knows better.
-            begin(deliver, fallback: content)
-            if mail?.handle(content, deliver: { self.finish($0) }) != true { finish(content) }
+            let signal = Self.unaddressed(content)
+            begin(deliver, fallback: signal)
+            if mail?.handle(signal, deliver: { self.finish($0) }) != true { finish(signal) }
             return
         }
         let envelope = PushStore.envelope(in: content.userInfo)
@@ -56,7 +57,7 @@ final class NotificationService: UNNotificationServiceExtension {
     }
 
     override func serviceExtensionTimeWillExpire() {
-        if mail?.expire() != true { finish(fallback) }
+        if mail?.expire() != true { finish(nil) }
     }
 
     private func deliverMail(_ key: String, _ payload: DecryptedPushPayload, generic: UNNotificationContent) {
@@ -83,17 +84,19 @@ final class NotificationService: UNNotificationServiceExtension {
         self.fallback = fallback
     }
 
-    /// iOS takes one answer; the first one wins.
-    private func finish(_ content: UNNotificationContent) {
+    /// iOS takes one answer; the first one wins. Nil stands for the fallback.
+    private func finish(_ content: UNNotificationContent?) {
         lock.lock()
         let deliver = self.deliver
+        let shown = content ?? fallback
         self.deliver = nil
         lock.unlock()
-        deliver?(content)
+        deliver?(shown)
     }
 
     private static func alert(_ payload: DecryptedPushPayload, _ envelope: SealedEnvelope, _ content: UNNotificationContent) -> UNNotificationContent {
         let shown = copy(content)
+        shown.subtitle = ""
         shown.title = text(payload.title) ?? "Ferryx"
         shown.body = text(payload.body) ?? "Open Ferryx to view details."
         shown.threadIdentifier = envelope.structural_key
@@ -118,12 +121,17 @@ final class NotificationService: UNNotificationServiceExtension {
     }
 
     private static func generic(_ content: UNNotificationContent) -> UNNotificationContent {
-        let shown = copy(content)
+        let shown = unaddressed(content)
         shown.title = "Ferryx"
         shown.subtitle = ""
         shown.body = "You have a new update. Open Ferryx to view."
-        // Only what was verified may decide where a tap leads.
-        shown.userInfo["url"] = nil
+        return shown
+    }
+
+    /// Only what was verified may decide where a tap leads, and which alerts belong together.
+    private static func unaddressed(_ content: UNNotificationContent) -> UNMutableNotificationContent {
+        let shown = copy(content)
+        for field in ["url", "ferryx_grant", "structural_key"] { shown.userInfo[field] = nil }
         return shown
     }
 

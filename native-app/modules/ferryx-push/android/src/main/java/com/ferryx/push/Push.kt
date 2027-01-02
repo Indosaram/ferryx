@@ -25,8 +25,8 @@ internal sealed class Push {
   /** Another device answered: the alert goes away. */
   data class Withdraw(val tag: String) : Push()
 
-  /** Could not be opened or verified. */
-  data class Generic(val tag: String) : Push()
+  /** Could not be opened or verified. It has no tag: a forged one must not replace the alert it names. */
+  data object Generic : Push()
 
   /** Nothing to show, such as a withdrawal that is not genuine. */
   data object Nothing : Push()
@@ -35,13 +35,13 @@ internal sealed class Push {
 
   companion object {
     const val NOTIFICATION_ID = 4100
-    private const val NO_TAG = "ferryx-default"
+    const val NO_TAG = "ferryx-default"
 
     /** Opens the sealed envelope of a push. [key] is asked for the seal key of a computer's grant. */
     fun open(envelopeJson: String?, ledgerFile: File, key: (String) -> ByteArray?): Push {
-      val envelope = envelopeJson?.let(::envelope) ?: return Generic(NO_TAG)
+      val envelope = envelopeJson?.let(::envelope) ?: return Generic
       val tag = envelope.structuralKey.ifBlank { NO_TAG }
-      val refused = if (envelope.kind == "clear") Nothing else Generic(tag)
+      val refused = if (envelope.kind == "clear") Nothing else Generic
       val sealKey = key(envelope.grant) ?: return refused
       val opened = try {
         PushPayloadDecoder.SeqLedger.withLock {

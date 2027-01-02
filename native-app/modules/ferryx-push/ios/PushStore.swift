@@ -95,16 +95,18 @@ struct PushStore {
             ?? (try? read(FerryxSharedConstants.keychainMasterKeyAccount))
     }
 
-    /// The key the computer of `grant` seals with, made on first use.
-    static func ensureKey(grant: String) throws -> Data {
+    /// The key the computer of `grant` seals with, made on first use. The computer counts its alerts
+    /// from 1 for a new one, so the ledger starts over first.
+    func ensureKey(grant: String) throws -> Data {
         let account = FerryxSharedConstants.sealKeyAccount(grant: grant)
-        if let known = try read(account) { return known }
+        if let known = try Self.read(account) { return known }
+        try resetLedger(grant: grant)
         var key = Data(count: SealedPush.keyLength)
         let random = key.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, $0.count, $0.baseAddress!) }
         guard random == errSecSuccess else { throw PushSealError.invalidKey }
         // One of another length cannot be used and would be in the way.
-        SecItemDelete(query(account) as CFDictionary)
-        var item = query(account)
+        SecItemDelete(Self.query(account) as CFDictionary)
+        var item = Self.query(account)
         item[kSecValueData as String] = key
         // The extension runs while the phone is locked.
         item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
@@ -113,10 +115,13 @@ struct PushStore {
         return key
     }
 
+    /// The one key of older installs goes too: it would still open alerts of this computer.
     static func forgetKey(grant: String) throws {
-        let status = SecItemDelete(query(FerryxSharedConstants.sealKeyAccount(grant: grant)) as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else {
-            throw PushSealError.storage("keychain \(status)")
+        for account in [FerryxSharedConstants.sealKeyAccount(grant: grant), FerryxSharedConstants.keychainMasterKeyAccount] {
+            let status = SecItemDelete(query(account) as CFDictionary)
+            guard status == errSecSuccess || status == errSecItemNotFound else {
+                throw PushSealError.storage("keychain \(status)")
+            }
         }
     }
 }

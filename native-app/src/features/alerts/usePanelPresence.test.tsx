@@ -42,5 +42,19 @@ it("tells the computer while decisions are shown, and that they are gone", async
   expect(reports()).toEqual([{ ...shown, visible: false, screenCaptured: true }]);
   await act(async () => mockClock.advance(90_000));
   expect(reports()).toEqual([]);
+  // Gone and back at once, while the computer is slow: the last word is that it is shown.
+  let answerFirst = () => {};
+  const fetch = jest.spyOn(studio.connection, "fetch").mockImplementationOnce(async () => {
+    await new Promise<void>((resolve) => (answerFirst = resolve));
+    return { status: 204, headers: {}, body: new Uint8Array() };
+  });
+  await act(async () => app.show(true));
+  await view.rerender(tree(true));
+  await view.rerender(tree(false));
+  await view.rerender(tree(true));
+  await act(settle);
+  await act(async () => answerFirst());
+  await act(settle);
+  expect(fetch.mock.calls.map(([, init]) => JSON.parse(init!.body as string).visible)).toEqual([true, false, true]);
   warnings.mockRestore();
 });
