@@ -7,7 +7,7 @@ import { releaseFilePreview } from "../lib/filePreviewTabRegistry";
 import { onPaneContinuityGained } from "../lib/paneContinuity";
 import { pairedSessionOwnersVersion, subscribePairedSessionOwners } from "../lib/pairedSessionOwners";
 import { isPairedProxySessionId } from "../lib/remoteProject";
-import { onLocalPanesChanged, onPairedHostPanesChanged } from "../lib/tauri";
+import { onLocalPanesChanged, onPairedHostPanesChanged, onWorkspaceLayoutChanged } from "../lib/tauri";
 import type { RegisteredProject } from "../lib/types";
 import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
 import { createLayoutDocument, forgetAdoptedOwners, layoutContentRoot, type LayoutDocument } from "./layoutDocument";
@@ -239,10 +239,28 @@ export function useLayoutSync({
       if (cancelled) unlisten?.();
       else stopWatchingPanes = unlisten;
     }).catch((error: unknown) => console.warn("Pane changes are not observed", error));
+    // A broken event stream may mean the owner restarted at the same revision with a new start id;
+    // break any parked long-poll so the loop reads fresh under 5 s instead of waiting for timeout.
+    let stopWatchingLayouts: (() => void) | null = null;
+    const ownerHost = isPaired ? hostId : null;
+    const ownerId = isPaired ? remoteWorkspaceId : workspaceId;
+    void onWorkspaceLayoutChanged(({ hostId: changedHost, workspaceId: changedWorkspace, worktreeKey }) => {
+      if (changedWorkspace === null) {
+        if (changedHost === null || changedHost === ownerHost) loop?.readAgain?.();
+        return;
+      }
+      if (changedHost === ownerHost && changedWorkspace === ownerId && worktreeKey === null) {
+        loop?.readAgain?.();
+      }
+    }).then((unlisten) => {
+      if (cancelled) unlisten();
+      else stopWatchingLayouts = unlisten;
+    }).catch((error: unknown) => console.warn("Layout changes are not observed", error));
     return () => {
       cancelled = true;
       stopWatchingSupport();
       stopWatchingPanes?.();
+      stopWatchingLayouts?.();
       runningRef.current = null;
       leave?.();
     };

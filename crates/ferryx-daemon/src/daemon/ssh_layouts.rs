@@ -92,6 +92,8 @@ fn pending_parts(id: &str) -> Option<(&str, &str)> {
 pub(super) struct SshDocuments {
     /// (paired host id, generation, `ssh:` workspace id) -> the target's workspace id.
     workspaces: HashMap<(String, u64, String), String>,
+    /// Paired host id -> `ssh:` workspace ids linked to that host.
+    host_workspaces: HashMap<String, HashSet<String>>,
     /// Documents whose copy kept here was compared with the target's: (paired host id, generation,
     /// the target's workspace id, document).
     compared: HashSet<(String, u64, String, DocumentKey)>,
@@ -122,11 +124,66 @@ impl SshDocuments {
     }
 
     pub(super) fn forget_workspace(&mut self, workspace_id: &str) {
+        self.workspaces
+            .retain(|(_, _, ssh_workspace_id), _| ssh_workspace_id != workspace_id);
+        self.host_workspaces.retain(|_, workspaces| {
+            workspaces.remove(workspace_id);
+            !workspaces.is_empty()
+        });
         self.pending
             .retain(|_, pane| pane.workspace_id != workspace_id);
         self.checks.retain(|key, _| key.0 != workspace_id);
         self.probing.unlinked.remove(workspace_id);
         self.compared.retain(|(_, _, _, key)| key.0 != workspace_id);
+    }
+
+    /// Translates a paired host's layout change announcement into `workspace_layout_changed`
+    /// events for any `ssh:` workspace forwarded to `host_id`.
+    pub(super) fn layout_change_events(
+        &self,
+        host_id: &str,
+        change: Option<&crate::paired_host::fleet_watcher::PairedLayoutChange>,
+    ) -> Vec<crate::daemon::protocol::DaemonRemoteEvent> {
+        let mut workspaces = HashSet::new();
+        let (worktree_key, revision) = match change {
+            Some(change) => {
+                for ((entry_host, _, ssh_workspace_id), remote_workspace_id) in &self.workspaces {
+                    if entry_host == host_id && remote_workspace_id == &change.workspace_id {
+                        workspaces.insert(ssh_workspace_id.as_str());
+                    }
+                }
+                // Managed SSH worktrees (`wt:<slug>`) can be stored under an `ext:` key on the
+                // target, so an `ext:` announcement wakes every parked worktree of the workspace.
+                let worktree_key = change
+                    .worktree_key
+                    .as_deref()
+                    .filter(|key| !key.starts_with("ext:"));
+                (worktree_key, change.revision)
+            }
+            None => {
+                if let Some(known) = self.host_workspaces.get(host_id) {
+                    workspaces.extend(known.iter().map(String::as_str));
+                }
+                for (entry_host, _, ssh_workspace_id) in self.workspaces.keys() {
+                    if entry_host == host_id {
+                        workspaces.insert(ssh_workspace_id.as_str());
+                    }
+                }
+                (None, 0)
+            }
+        };
+        let mut workspaces: Vec<&str> = workspaces.into_iter().collect();
+        workspaces.sort_unstable();
+        workspaces
+            .into_iter()
+            .map(|workspace_id| {
+                super::pane_continuity::announce::workspace_layout_changed_event(
+                    workspace_id,
+                    worktree_key,
+                    revision,
+                )
+            })
+            .collect()
     }
 }
 
@@ -487,11 +544,18 @@ impl DaemonSessionService {
             .find(|host| reaches_by_ssh(host, &aliases, &project.host_id));
         {
             let mut documents = self.ssh_documents.lock();
-            let unlinked = &mut documents.probing.unlinked;
-            if linked.is_some() {
-                unlinked.remove(workspace_id);
+            if let Some(view) = &linked {
+                documents.probing.unlinked.remove(workspace_id);
+                documents
+                    .host_workspaces
+                    .entry(view.host_id.clone())
+                    .or_default()
+                    .insert(workspace_id.to_owned());
             } else {
-                unlinked.insert(workspace_id.to_owned(), ssh_host);
+                documents
+                    .probing
+                    .unlinked
+                    .insert(workspace_id.to_owned(), ssh_host);
             }
         }
         match linked {
@@ -1685,6 +1749,29 @@ impl DaemonSessionService {
         })
     }
 
+    /// Translates a paired host's layout change announcement into `workspace_layout_changed`
+    /// events for any `ssh:` workspace forwarded to that host.
+    pub(crate) fn announce_ssh_layout_change(
+        &self,
+        host_id: &str,
+        change: Option<&crate::paired_host::fleet_watcher::PairedLayoutChange>,
+    ) {
+        let events = self
+            .ssh_documents
+            .lock()
+            .layout_change_events(host_id, change);
+        for event in events {
+            let _ = self.remote_event_tx.send(event);
+        }
+    }
+
+    /// Tells windows to read `workspace_id` again once its SSH machine has been linked.
+    pub(super) fn announce_ssh_workspace_read_again(&self, workspace_id: &str) {
+        let _ = self.remote_event_tx.send(
+            super::pane_continuity::announce::workspace_layout_changed_event(workspace_id, None, 0),
+        );
+    }
+
     pub fn write_view<'a>(
         &'a self,
         workspace_id: &'a str,
@@ -1743,5 +1830,110 @@ impl DaemonSessionService {
                 },
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SshDocuments;
+    use crate::paired_host::fleet_watcher::PairedLayoutChange;
+
+    #[test]
+    fn ssh_layout_change_events_translate_target_changes_and_reconnects() {
+        let mut documents = SshDocuments::default();
+        documents.workspaces.insert(
+            (
+                "host-a".to_owned(),
+                1,
+                "ssh:box-a:/srv/repo".to_owned(),
+            ),
+            "remote-ws-1".to_owned(),
+        );
+        documents
+            .host_workspaces
+            .entry("host-a".to_owned())
+            .or_default()
+            .insert("ssh:box-a:/srv/unmapped".to_owned());
+        documents.workspaces.insert(
+            (
+                "host-b".to_owned(),
+                1,
+                "ssh:box-b:/srv/repo".to_owned(),
+            ),
+            "remote-ws-1".to_owned(),
+        );
+
+        let direct = documents.layout_change_events(
+            "host-a",
+            Some(&PairedLayoutChange {
+                workspace_id: "remote-ws-1".to_owned(),
+                worktree_key: Some("main".to_owned()),
+                revision: 7,
+            }),
+        );
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].event, "workspace_layout_changed");
+        assert_eq!(
+            direct[0].payload,
+            serde_json::json!({
+                "workspaceId": "ssh:box-a:/srv/repo",
+                "worktreeKey": "main",
+                "revision": "7",
+            })
+        );
+
+        // An `ext:` worktree key on the target may correspond to a desktop's `wt:<slug>`, so it
+        // wakes every parked worktree of the `ssh:` workspace.
+        let remapped = documents.layout_change_events(
+            "host-a",
+            Some(&PairedLayoutChange {
+                workspace_id: "remote-ws-1".to_owned(),
+                worktree_key: Some("ext:deadbeef".to_owned()),
+                revision: 8,
+            }),
+        );
+        assert_eq!(remapped.len(), 1);
+        assert_eq!(
+            remapped[0].payload,
+            serde_json::json!({
+                "workspaceId": "ssh:box-a:/srv/repo",
+                "worktreeKey": null,
+                "revision": "8",
+            })
+        );
+
+        // A stream reconnect (`None`) wakes every `ssh:` workspace linked to that host, including
+        // one that has not yet resolved its remote workspace id.
+        let reconnect = documents.layout_change_events("host-a", None);
+        assert_eq!(reconnect.len(), 2);
+        assert_eq!(
+            reconnect[0].payload,
+            serde_json::json!({
+                "workspaceId": "ssh:box-a:/srv/repo",
+                "worktreeKey": null,
+                "revision": "0",
+            })
+        );
+        assert_eq!(
+            reconnect[1].payload,
+            serde_json::json!({
+                "workspaceId": "ssh:box-a:/srv/unmapped",
+                "worktreeKey": null,
+                "revision": "0",
+            })
+        );
+
+        // Forgetting a workspace stops further announcements for it.
+        documents.forget_workspace("ssh:box-a:/srv/repo");
+        assert!(documents
+            .layout_change_events(
+                "host-a",
+                Some(&PairedLayoutChange {
+                    workspace_id: "remote-ws-1".to_owned(),
+                    worktree_key: Some("main".to_owned()),
+                    revision: 9,
+                }),
+            )
+            .is_empty());
     }
 }

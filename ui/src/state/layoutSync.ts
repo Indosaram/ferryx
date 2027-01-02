@@ -1472,6 +1472,8 @@ export type LayoutSyncLoop = {
   localChanged: () => void;
   /** The owner's session list changed: a pane in it may still need a tab. */
   panesChanged: () => void;
+  /** Breaks a parked long-poll and reads the document fresh without an `after` revision. */
+  readAgain: () => void;
   /** Publishes now; resolves once this publish settled. */
   flush: () => Promise<void>;
   revision: () => number;
@@ -3616,6 +3618,12 @@ export function createLayoutSyncLoop({
     },
     localChanged,
     panesChanged,
+    readAgain() {
+      if (stopped) return;
+      unread = true;
+      readAgain?.();
+      paused?.();
+    },
     flush,
     revision: () => known?.revision ?? 0,
     memory,

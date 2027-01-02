@@ -337,6 +337,9 @@ impl DaemonSessionService {
                 .lock()
                 .probing
                 .settle_probe(&host, &asked);
+            if matches!(asked, Ok(LinkAnswer::Linked)) {
+                service.announce_ssh_workspace_read_again(&workspace);
+            }
             if let Err(error) = asked {
                 tracing::debug!(error = %error.message, "Could not ask an SSH machine for its Ferryx");
             }
