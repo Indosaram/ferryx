@@ -26,7 +26,10 @@ export function stepsOf(parts: readonly Part[]): ReadonlyMap<number, readonly St
         return [[index, [{ kind: "tool", key: part.id || String(index), part, tasks: own }]]];
       }
       if (part.kind !== "taskResult") return [];
-      return [[index, part.tasks.filter(({ parentCallId }) => !parentCallId || !callers.has(parentCallId)).map((task) => ({ kind: "task", key: `${index}/${task.id}`, task }))]];
+      const orphan = part.tasks
+        .filter(({ parentCallId }) => !parentCallId || !callers.has(parentCallId))
+        .map((task): Step => ({ kind: "task", key: `${index}/${task.id}`, task }));
+      return orphan.length > 0 ? [[index, orphan]] : [];
     }),
   );
 }
@@ -113,8 +116,13 @@ export function usageLine(meta: TurnMeta | null | undefined): string | null {
 }
 
 /** The model call that answered last: what the conversation holds now. */
-export const contextTokensOf = (turns: readonly { readonly meta?: TurnMeta | null }[]): number | null =>
-  turns.findLast(({ meta }) => meta?.usage?.contextTokens)?.meta?.usage?.contextTokens ?? null;
+export const contextTokensOf = (turns: readonly { readonly meta?: TurnMeta | null }[]): number | null => {
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const tokens = turns[i]?.meta?.usage?.contextTokens;
+    if (tokens) return tokens;
+  }
+  return null;
+};
 
 export function taskLine({ agent, model, durationMs, turns, toolCalls, tokens }: TaskResult, worked: (ms: number) => string): string {
   const say = strings.chat.task;

@@ -1,4 +1,4 @@
-import { memo, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { StyleSheet, View } from "react-native";
 
 import { strings } from "../../../../strings";
@@ -16,6 +16,9 @@ export const MermaidBlock = memo(function MermaidBlock({ source }: { source: str
   const { colors } = useTheme();
   const [view, setView] = useState<"diagram" | "source" | "failed">("diagram");
   const [large, setLarge] = useState(false);
+  useEffect(() => {
+    setView((current) => (current === "failed" ? "diagram" : current));
+  }, [source]);
   const say = strings.chat.diagram;
   const content = { kind: "text", text: source, name: "diagram", language: "mermaid", line: null } as const;
   const fail = () => {

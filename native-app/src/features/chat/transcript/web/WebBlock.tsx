@@ -1,6 +1,6 @@
 import * as Crypto from "expo-crypto";
-import { useMemo, useState } from "react";
-import { PixelRatio, StyleSheet } from "react-native";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { AppState, PixelRatio, StyleSheet } from "react-native";
 import { WebView } from "react-native-webview";
 
 import { strings } from "../../../../strings";
@@ -49,6 +49,16 @@ export function WebBlock({ testID, content, page, style = "", guess, large = fal
   const key = JSON.stringify([content, fontSize]);
   const [height, setHeight] = useState(heights.get(key) ?? guess);
   const [restarts, setRestarts] = useState(0);
+  const pendingRestart = useRef(false);
+  useEffect(() => {
+    const subscription = AppState.addEventListener("change", (next) => {
+      if (next === "active" && pendingRestart.current) {
+        pendingRestart.current = false;
+        setRestarts((count) => count + 1);
+      }
+    });
+    return () => subscription.remove();
+  }, []);
   const html = useMemo(
     () => pageHtml({
       content: (JSON.parse(key) as [PageDocument])[0],
@@ -70,7 +80,17 @@ export function WebBlock({ testID, content, page, style = "", guess, large = fal
     else if (event.on === "failed") onFailed?.();
   };
   // The system may end the process of a page to get memory back.
-  const restart = () => (restarts < RESTARTS ? setRestarts(restarts + 1) : onFailed?.());
+  const restart = () => {
+    if (restarts >= RESTARTS) {
+      onFailed?.();
+      return;
+    }
+    if (AppState.currentState !== "active") {
+      pendingRestart.current = true;
+      return;
+    }
+    setRestarts((count) => count + 1);
+  };
   return (
     <WebView<object>
       key={`${restarts}/${scheme}`}

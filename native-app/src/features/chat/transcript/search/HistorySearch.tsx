@@ -11,6 +11,7 @@ import { type Hit, type HitPage, isTag, type Message, PROVIDERS, type Query, rea
 
 const say = strings.chat.history;
 const when = (at: number) => new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" }).format(at);
+const MAX_PAGES = 20;
 
 export type HistorySearchProps = {
   requests: Requests;
@@ -145,13 +146,15 @@ function Conversation({ requests, canRead, hit, onSession }: Pick<HistorySearchP
     try {
       // The match may be far into the conversation: it is read up to there at once.
       const seen = new Set<string>();
+      let pages = 0;
       do {
         if (now.next) seen.add(now.next);
         const page = await readConversation(requests, entryKey!, now.next);
         if (over.current) return;
+        pages += 1;
         // A computer that names a place again would be read for ever.
         now = { messages: [...now.messages, ...page.messages], next: page.next && seen.has(page.next) ? null : page.next, state: "loading" };
-      } while (until !== null && now.next && !now.messages.some(({ id }) => id === until));
+      } while (until !== null && now.next && pages < MAX_PAGES && !now.messages.some(({ id }) => id === until));
       setRead({ ...now, state: "ready" });
     } catch {
       if (!over.current) setRead({ ...now, state: "failed" });
@@ -159,11 +162,11 @@ function Conversation({ requests, canRead, hit, onSession }: Pick<HistorySearchP
   };
   useEffect(() => {
     over.current = false;
-    if (readable) void load(read, message);
+    if (readable) void load({ messages: [], next: null, state: "loading" }, message);
     return () => {
       over.current = true;
     };
-  }, [entryKey, readable]);
+  }, [entryKey, message, readable]);
 
   const open = async () => {
     setSession("opening");

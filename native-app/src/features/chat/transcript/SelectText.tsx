@@ -17,6 +17,7 @@ export function SelectText({ message, onQuote, onClose }: { message: MessageText
   const { colors, scheme } = useTheme();
   const { bottom } = useSafeAreaInsets();
   const [{ start, end }, select] = useState({ start: 0, end: 0 });
+  const [, resync] = useState(0);
   const [copied, copy] = useCopy();
   const part = message.text.slice(start, end);
   const chosen = part.trim() !== "";
@@ -34,6 +35,11 @@ export function SelectText({ message, onQuote, onClose }: { message: MessageText
         contextMenuHidden={false}
         keyboardAppearance={scheme}
         selectionColor={colors.primary}
+        onChangeText={(next) => {
+          if (next === message.text) return;
+          select({ start: 0, end: 0 });
+          resync((count) => count + 1);
+        }}
         onSelectionChange={({ nativeEvent }) => select(nativeEvent.selection)}
         style={[styles.text, typeScale.body, { color: colors.text }]}
       />

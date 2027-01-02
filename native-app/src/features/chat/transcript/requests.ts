@@ -121,7 +121,8 @@ export function createChatRequests(link: Pick<Link, "connection">, sessionId: st
     /** The conversation that the agent of the session writes. Null where the computer names none or two. */
     async providerSession(signal?: AbortSignal): Promise<string | null> {
       const { body } = await json("/api/v1/sessions", signal);
-      const rows = Array.isArray(body) ? body : isRecord(body) && Array.isArray(body.sessions) ? body.sessions : [];
+      const rows = Array.isArray(body) ? body : isRecord(body) && Array.isArray(body.sessions) ? body.sessions : null;
+      if (!rows) throw new ChatRefused("MALFORMED_RESPONSE");
       return providerSessionOf(rows, sessionId);
     },
     payload: (target: ReferenceTargetRef, ref: string | PayloadRef, signal?: AbortSignal): Promise<PayloadResult> =>

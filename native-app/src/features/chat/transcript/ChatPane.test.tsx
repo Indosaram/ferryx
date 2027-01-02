@@ -1,5 +1,5 @@
 import { act, fireEvent, screen, within } from "@testing-library/react-native";
-import { AccessibilityInfo, Linking } from "react-native";
+import { AccessibilityInfo, Linking, Platform } from "react-native";
 
 import { strings } from "../../../strings";
 import { webViews } from "../../testing/webview";
@@ -218,6 +218,24 @@ describe("messages", () => {
     await fireEvent.press(screen.getByTestId("quote-selection"));
     expect(composed.calls).toEqual([["quote", { messageId: "u1", text: "two" }]]);
     expect(screen.queryByTestId("select-text")).toBeNull();
+  });
+
+  it("keeps the message text intact when Android tries to edit the selection field", async () => {
+    await openChat([said("u1", "one two three")]);
+    const os = Platform.OS;
+    Object.defineProperty(Platform, "OS", { value: "android", configurable: true });
+    try {
+      await fireEvent(screen.getByText("one two three"), "longPress");
+      const field = screen.getByTestId("selectable");
+      expect(field.props.onChangeText).toBeInstanceOf(Function);
+      await act(async () => field.props.onSelectionChange({ nativeEvent: { selection: { start: 4, end: 7 } } }));
+      await fireEvent.changeText(screen.getByTestId("selectable"), "one three");
+      expect(screen.getByTestId("selectable").props.value).toBe("one two three");
+      await fireEvent.press(screen.getByTestId("copy-selection"));
+      expect(mockCopied).toHaveBeenCalledWith("one two three");
+    } finally {
+      Object.defineProperty(Platform, "OS", { value: os, configurable: true });
+    }
   });
 });
 

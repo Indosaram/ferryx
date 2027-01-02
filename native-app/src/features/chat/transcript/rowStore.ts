@@ -21,6 +21,7 @@ export function createRowStore() {
       const same = next.length === keys.length && next.every(({ key }, index) => key === keys[index]);
       if (!same) keys = next.map(({ key }) => key);
       for (const row of next) if (before.get(row.key) !== row) for (const listener of rowListeners.get(row.key) ?? []) listener();
+      for (const key of before.keys()) if (!rows.has(key)) for (const listener of rowListeners.get(key) ?? []) listener();
       if (!same) for (const listener of listListeners) listener();
     },
     subscribeKeys(listener: () => void) {
