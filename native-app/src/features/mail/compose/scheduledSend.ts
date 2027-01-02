@@ -59,7 +59,7 @@ export function parseCancelScheduledSendAnswer(raw: unknown): CancelScheduledSen
 
 /** Parses `HandoffState` from remote computer RPCs, defaulting unknown states to `"uncertain"`. */
 export function parseHandoffState(raw: unknown): HandoffState {
-  if (!isRecord(raw)) return { state: "uncertain" };
+  if (!isRecord(raw)) return { state: "uncertain", scheduled_at: null, error: null };
   const state: HandoffStateName =
     typeof raw.state === "string" && VALID_HANDOFF_STATES.has(raw.state)
       ? (raw.state as HandoffStateName)
