@@ -36,8 +36,7 @@ mod macos {
         }
     }
 
-    /// Guards every `SFSpeechRecognizer` entry point so unsigned/unbundled processes (such as
-    /// `cargo test` binaries) never trigger a macOS TCC `SIGABRT` for a missing usage description.
+    /// Returns `true` when the main bundle declares `NSSpeechRecognitionUsageDescription`.
     pub(super) fn has_speech_usage_description() -> bool {
         autoreleasepool(|_| {
             NSBundle::mainBundle()
@@ -46,11 +45,34 @@ mod macos {
         })
     }
 
-    fn speech_recognizer_class() -> Option<&'static AnyClass> {
+    /// Returns `true` only when running inside a real macOS `.app` bundle with a non-empty
+    /// `CFBundleIdentifier` (mirroring `ferryx_notify::permission::macos::has_bundle_identity`).
+    pub(super) fn has_bundle_identity() -> bool {
+        autoreleasepool(|_| {
+            let bundle = NSBundle::mainBundle();
+            let Some(bundle_id) = bundle.bundleIdentifier() else {
+                return false;
+            };
+            if bundle_id.to_string().is_empty() {
+                return false;
+            }
+            let path_str = bundle.bundlePath().to_string();
+            path_str.ends_with(".app") || path_str.contains(".app/")
+        })
+    }
+
+    /// Guards every `SFSpeechRecognizer` entry point so unbundled processes (such as `cargo test`
+    /// binaries, where `tauri-build` embeds `__TEXT,__info_plist` without a `.app` bundle
+    /// identity) never trigger a macOS TCC prompt or `SIGABRT`.
+    pub(super) fn has_bundled_speech_support() -> bool {
+        has_bundle_identity() && has_speech_usage_description()
+    }
+
+    pub(super) fn speech_recognizer_class() -> Option<&'static AnyClass> {
         AnyClass::get(c"SFSpeechRecognizer")
     }
 
-    fn url_request_class() -> Option<&'static AnyClass> {
+    pub(super) fn url_request_class() -> Option<&'static AnyClass> {
         AnyClass::get(c"SFSpeechURLRecognitionRequest")
     }
 
@@ -68,11 +90,11 @@ mod macos {
         }
     }
 
-    struct AppleSpeechBackend;
+    pub(super) struct AppleSpeechBackend;
 
     impl PlatformSpeechBackend for AppleSpeechBackend {
         fn supported(&self) -> bool {
-            has_speech_usage_description()
+            has_bundled_speech_support()
                 && speech_recognizer_class().is_some()
                 && url_request_class().is_some()
         }
@@ -348,7 +370,12 @@ pub fn install_platform_speech_backend() {
 
 #[cfg(all(test, target_os = "macos", feature = "desktop", feature = "hub"))]
 mod tests {
-    use super::macos::{has_speech_usage_description, map_auth_status};
+    use ferryx_hub_runtime::voice_call::PlatformSpeechBackend;
+
+    use super::macos::{
+        has_bundled_speech_support, has_speech_usage_description, map_auth_status,
+        speech_recognizer_class, url_request_class, AppleSpeechBackend,
+    };
 
     #[test]
     fn maps_apple_speech_authorization_statuses() {
@@ -360,7 +387,13 @@ mod tests {
     }
 
     #[test]
-    fn test_binary_without_info_plist_guards_against_tcc_abort() {
-        assert!(!has_speech_usage_description());
+    fn speech_framework_classes_and_info_plist_are_linked_while_unbundled_tests_guard_tcc() {
+        assert!(speech_recognizer_class().is_some());
+        assert!(url_request_class().is_some());
+        assert!(has_speech_usage_description());
+        assert!(!has_bundled_speech_support());
+        let backend = AppleSpeechBackend;
+        assert!(!backend.supported());
+        assert_eq!(backend.auth_status(), "unsupported");
     }
 }
