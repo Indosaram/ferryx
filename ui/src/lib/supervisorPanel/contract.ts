@@ -38,8 +38,6 @@ export interface PendingPrompt {
   command: string | null;
   options: string[];
   screenRevision: string | null;
-  /** The option a typed answer goes to, when the prompt takes one. */
-  customOptionIndex?: number;
   origin?: PromptOrigin;
   replaceKey?: string;
   blocking?: boolean;
@@ -156,11 +154,8 @@ export interface ActionEntry {
 export interface Escalation {
   sessionRef: SessionRef;
   prompt: PendingPrompt;
-  /**
-   * Index into `prompt.options`; absent when the supervisor recommends none (a spend offer with
-   * no option that declines it). Then nothing answers it in one tap.
-   */
-  recommendedIndex?: number;
+  /** Mandatory: index into `prompt.options`. */
+  recommendedIndex: number;
   reason: string;
   createdAtMs: number;
 }
@@ -283,7 +278,7 @@ export interface AnswerRequest {
 export type PanelEvent =
   | { type: 'panel.decision'; sessionRef: SessionRef; decision: Escalation | null }
   | { type: 'panel.action'; action: ActionEntry }
-  | { type: 'panel.session'; session: FleetSession }
+  | { type: 'panel.session'; session?: FleetSession }
   | { type: 'panel.sessionRemoved'; sessionRef: SessionRef }
   | { type: 'panel.resync'; reason: string; skipped?: number | null; sessionRef?: SessionRef | null }
   | { type: 'panel.rules'; rules: StandingRule[] }
