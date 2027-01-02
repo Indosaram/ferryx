@@ -69,4 +69,28 @@ describe("inspectThemeRoleAtElement for Maho Browser surfaces", () => {
     expect(inspectThemeRoleAtElement(document.getElementById("np")!)?.primaryRole).toBe("surfaceRaised");
     expect(inspectThemeRoleAtElement(document.getElementById("agent")!)?.primaryRole).toBe("surfaceRaised");
   });
+
+  it("maps docked Library to sidebar, overlay Library to surfaceOverlay, and selected rail item to sidebarRowSelected", () => {
+    document.body.innerHTML = `
+      <div data-maho-library="true">
+        <button type="button" class="maho-library-rail__item" aria-selected="true"><span id="docked-selected">Archive</span></button>
+        <div id="docked-body">Docked</div>
+      </div>
+      <div data-maho-library="true" data-maho-library-overlay="true">
+        <button type="button" class="maho-library-rail__item" aria-selected="true"><span id="overlay-selected">Spaces</span></button>
+        <div id="overlay-body">Overlay</div>
+      </div>
+    `;
+    expect(inspectThemeRoleAtElement(document.getElementById("docked-body")!)?.primaryRole).toBe("sidebar");
+    expect(inspectThemeRoleAtElement(document.getElementById("docked-selected")!)?.primaryRole).toBe("sidebarRowSelected");
+    expect(inspectThemeRoleAtElement(document.getElementById("docked-selected")!)?.roles).toContain("sidebar");
+
+    const overlayBody = inspectThemeRoleAtElement(document.getElementById("overlay-body")!);
+    expect(overlayBody?.primaryRole).toBe("surfaceOverlay");
+    expect(overlayBody?.roles).not.toContain("sidebar");
+
+    const overlaySelected = inspectThemeRoleAtElement(document.getElementById("overlay-selected")!);
+    expect(overlaySelected?.primaryRole).toBe("sidebarRowSelected");
+    expect(overlaySelected?.roles).toContain("surfaceOverlay");
+  });
 });

@@ -488,6 +488,11 @@
   cursor: grab;
 }
 
+.maho-tab-row:hover .maho-tab-row__grip,
+.maho-tab-row:focus-within .maho-tab-row__grip {
+  opacity: 0.7;
+}
+
 .maho-tab-row .maho-tab-row__grip:focus-visible {
   opacity: 1;
 }
@@ -1370,8 +1375,12 @@
 
 .maho-canvas__divider:hover,
 .maho-canvas__divider:focus-visible {
-  outline: none;
   background-color: var(--surface-hover, var(--accent));
+}
+
+.maho-canvas__divider:focus-visible {
+  outline: 1.5px solid var(--ring);
+  outline-offset: -1.5px;
 }
 
 /* The Mini Pane is Peek's floating card: `position: fixed`, so this overlay must not reserve a

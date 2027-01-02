@@ -121,9 +121,17 @@
   color: var(--muted-foreground);
 }
 
-.maho-contents-header__more-item:hover:not(:disabled),
-.maho-contents-header__more-item:focus-visible {
+.maho-contents-header__more-item:hover:not(:disabled) {
+  background-color: var(--surface-hover, var(--accent));
+}
+
+.maho-contents-header__more-item:focus:not(:focus-visible) {
   outline: none;
+}
+
+.maho-contents-header__more-item:focus-visible {
+  outline: 1.5px solid var(--ring);
+  outline-offset: -1.5px;
   background-color: var(--surface-hover, var(--accent));
 }
 
@@ -186,7 +194,7 @@
   cursor: default;
 }
 
-.maho-contents-header__button:focus {
+.maho-contents-header__button:focus:not(:focus-visible) {
   outline: none;
 }
 
@@ -270,7 +278,7 @@
   background-color: var(--accent);
 }
 
-.maho-contents-header__host:focus {
+.maho-contents-header__host:focus:not(:focus-visible) {
   outline: none;
 }
 
@@ -330,7 +338,7 @@
   color: var(--accent-foreground, var(--foreground));
 }
 
-.maho-contents-header__ask:focus {
+.maho-contents-header__ask:focus:not(:focus-visible) {
   outline: none;
 }
 
@@ -441,7 +449,7 @@
   color: var(--foreground);
 }
 
-.maho-search-pill.maho-canvas__empty-pill:focus {
+.maho-search-pill.maho-canvas__empty-pill:focus:not(:focus-visible) {
   outline: none;
 }
 
@@ -632,7 +640,7 @@
   opacity: 0.9;
 }
 
-.maho-canvas__session-error .maho-search-pill:focus {
+.maho-canvas__session-error .maho-search-pill:focus:not(:focus-visible) {
   outline: none;
 }
 
@@ -697,7 +705,7 @@
   background-color: var(--ring);
 }
 
-.maho-canvas__divider:focus {
+.maho-canvas__divider:focus:not(:focus-visible) {
   outline: none;
 }
 
