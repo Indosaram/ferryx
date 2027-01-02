@@ -1,9 +1,12 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { CheckCircle2, Mic, Radio, Trash2 } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { CheckCircle2, Download, Mic, Radio, Trash2 } from "lucide-react";
 
 import { invoke } from "@tauri-apps/api/core";
 
 import {
+  DEFAULT_CODEX_LIVE_MODEL,
+  DEFAULT_GEMINI_LIVE_MODEL,
+  DEFAULT_OPENAI_LIVE_MODEL,
   liveVoiceSettingsProviderLabel,
   type LiveVoiceCapabilities,
   type LiveVoiceKeyStates,
@@ -12,6 +15,13 @@ import {
   type SpeechKeyState,
 } from "../../lib/liveVoiceClient";
 import { plainError, type PlainError } from "../../lib/userFacingError";
+import {
+  VOICE_SETTINGS_CHANGED_EVENT,
+  type LocalSttSettingsSnapshot,
+  type LocalSttStatus,
+  type SttEnginePreference,
+  type VoiceCallStatus,
+} from "../../lib/voiceCall";
 import { Button } from "../ui/button";
 import { ErrorNote } from "../ui/ErrorNote";
 import { Input } from "../ui/input";
@@ -19,10 +29,19 @@ import { SettingRow, SettingsGroup, SettingsHeading } from "./primitives";
 
 interface VoiceStatus {
   readonly available: boolean;
-  readonly sttSource: "key" | "codex" | null;
+  readonly sttSource: VoiceCallStatus["sttSource"];
+  readonly sttEngine?: string;
+  readonly localSttAvailable?: boolean;
   readonly speakAvailable: boolean;
   readonly speakReason: string | null;
 }
+
+const LOCALE_OPTIONS: ReadonlyArray<{ readonly value: string; readonly label: string }> = [
+  { value: "", label: "Auto" },
+  { value: "ko-KR", label: "한국어 (Korean)" },
+  { value: "en-US", label: "English (US)" },
+  { value: "ja-JP", label: "日本語 (Japanese)" },
+];
 
 type SaveState =
   | { readonly kind: "idle" }
@@ -40,63 +59,178 @@ function resolveActiveLiveProvider(caps: LiveVoiceCapabilities | null): LiveVoic
   return caps.defaultProvider;
 }
 
+function appleSpeechStatusLabel(status: LocalSttStatus): string {
+  if (status.appleSpeechAuthorized || status.appleSpeechAuthStatus === "authorized") {
+    return "Authorized";
+  }
+  if (status.appleSpeechAuthStatus === "not_determined") {
+    return "Permission required";
+  }
+  if (status.appleSpeechAuthStatus === "restricted") {
+    return "Restricted";
+  }
+  if (status.appleSpeechAuthStatus === "denied") {
+    return "Denied";
+  }
+  return "Unavailable";
+}
+
+function defaultLiveModelForProvider(provider: LiveVoiceProvider | null): string {
+  switch (provider) {
+    case "gemini":
+      return DEFAULT_GEMINI_LIVE_MODEL;
+    case "codex":
+      return DEFAULT_CODEX_LIVE_MODEL;
+    case "openai":
+    default:
+      return DEFAULT_OPENAI_LIVE_MODEL;
+  }
+}
+
+function isLiveModelCompatibleWithProvider(model: string, provider: LiveVoiceProvider): boolean {
+  const lower = model.trim().toLowerCase();
+  const looksGemini = lower.startsWith("gemini") || lower.startsWith("models/gemini");
+  return provider === "gemini" ? looksGemini : !looksGemini;
+}
+
+function notifyVoiceSettingsChanged(): void {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event(VOICE_SETTINGS_CHANGED_EVENT));
+  }
+}
+
 export function VoiceSection() {
+  const mountedRef = useRef(true);
+  const localSttInFlightRef = useRef(false);
+  const liveInFlightRef = useRef(false);
+  const whisperPathDirtyRef = useRef(false);
+  const customSttUrlDirtyRef = useRef(false);
+  const liveModelDirtyRef = useRef(false);
+
   const [keyState, setKeyState] = useState<SpeechKeyState | null>(null);
   const [voice, setVoice] = useState<VoiceStatus | null>(null);
   const [draft, setDraft] = useState("");
   const [save, setSave] = useState<SaveState>({ kind: "idle" });
 
+  const [localStt, setLocalStt] = useState<LocalSttStatus | null>(null);
+  const [whisperPathDraft, setWhisperPathDraft] = useState("");
+  const [customSttUrlDraft, setCustomSttUrlDraft] = useState("");
+  const [localSttBusy, setLocalSttBusy] = useState(false);
+  const [downloadingModelId, setDownloadingModelId] = useState<string | null>(null);
+  const [removingModelId, setRemovingModelId] = useState<string | null>(null);
+  const [localSttError, setLocalSttError] = useState<PlainError | null>(null);
+
   const [liveCaps, setLiveCaps] = useState<LiveVoiceCapabilities | null>(null);
   const [liveKeys, setLiveKeys] = useState<LiveVoiceKeyStates | null>(null);
   const [openaiDraft, setOpenaiDraft] = useState("");
   const [geminiDraft, setGeminiDraft] = useState("");
+  const [liveModelDraft, setLiveModelDraft] = useState("");
   const [liveBusy, setLiveBusy] = useState(false);
   const [liveError, setLiveError] = useState<PlainError | null>(null);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const applyLocalSttSnapshot = useCallback(
+    (
+      next: LocalSttStatus,
+      options?: { readonly syncWhisperPath?: boolean; readonly syncCustomUrl?: boolean },
+    ) => {
+      if (!mountedRef.current) return;
+      setLocalStt(next);
+      if (options?.syncWhisperPath || !whisperPathDirtyRef.current) {
+        setWhisperPathDraft(next.settings.whisperCliPath ?? "");
+        whisperPathDirtyRef.current = false;
+      }
+      if (options?.syncCustomUrl || !customSttUrlDirtyRef.current) {
+        setCustomSttUrlDraft(next.settings.customSttBaseUrl ?? "");
+        customSttUrlDirtyRef.current = false;
+      }
+    },
+    [],
+  );
+
+  const applyLiveCapsSnapshot = useCallback(
+    (next: LiveVoiceCapabilities, options?: { readonly syncModel?: boolean }) => {
+      if (!mountedRef.current) return;
+      setLiveCaps(next);
+      if (options?.syncModel || !liveModelDirtyRef.current) {
+        setLiveModelDraft(next.settings.model ?? "");
+        liveModelDirtyRef.current = false;
+      }
+    },
+    [],
+  );
+
   const readKeyState = useCallback(async () => {
     try {
-      setKeyState(await invoke<SpeechKeyState>("cmd_voice_call_key_state"));
+      const next = await invoke<SpeechKeyState>("cmd_voice_call_key_state");
+      if (mountedRef.current) setKeyState(next);
     } catch {
-      setKeyState(null);
+      if (mountedRef.current) setKeyState((prev) => prev);
     }
   }, []);
 
   const readStatus = useCallback(async () => {
     try {
-      setVoice(await invoke<VoiceStatus>("cmd_voice_call_status"));
+      const next = await invoke<VoiceStatus>("cmd_voice_call_status");
+      if (mountedRef.current) setVoice(next);
     } catch {
-      setVoice(null);
+      if (mountedRef.current) setVoice((prev) => prev);
     }
   }, []);
 
-  const readLiveCapabilities = useCallback(async () => {
-    try {
-      setLiveCaps(await invoke<LiveVoiceCapabilities>("cmd_voice_live_capabilities"));
-    } catch {
-      setLiveCaps(null);
-    }
-  }, []);
+  const readLocalSttStatus = useCallback(
+    async (options?: { readonly syncWhisperPath?: boolean; readonly syncCustomUrl?: boolean }) => {
+      try {
+        const next = await invoke<LocalSttStatus>("cmd_voice_stt_local_status");
+        applyLocalSttSnapshot(next, options);
+      } catch {
+        // Keep the last known snapshot on transient refresh failures instead of unmounting the section.
+      }
+    },
+    [applyLocalSttSnapshot],
+  );
+
+  const readLiveCapabilities = useCallback(
+    async (options?: { readonly syncModel?: boolean }) => {
+      try {
+        const next = await invoke<LiveVoiceCapabilities>("cmd_voice_live_capabilities");
+        applyLiveCapsSnapshot(next, options);
+      } catch {
+        // Preserve prior capabilities snapshot on transient refresh errors.
+      }
+    },
+    [applyLiveCapsSnapshot],
+  );
 
   const readLiveKeyStates = useCallback(async () => {
     try {
-      setLiveKeys(await invoke<LiveVoiceKeyStates>("cmd_voice_live_key_states"));
+      const next = await invoke<LiveVoiceKeyStates>("cmd_voice_live_key_states");
+      if (mountedRef.current) setLiveKeys(next);
     } catch {
-      setLiveKeys(null);
+      // Preserve prior key states on transient refresh errors.
     }
   }, []);
 
   useEffect(() => {
     void readKeyState();
     void readStatus();
-    void readLiveCapabilities();
+    void readLocalSttStatus({ syncWhisperPath: true, syncCustomUrl: true });
+    void readLiveCapabilities({ syncModel: true });
     void readLiveKeyStates();
-  }, [readKeyState, readLiveCapabilities, readLiveKeyStates, readStatus]);
+  }, [readKeyState, readLiveCapabilities, readLiveKeyStates, readLocalSttStatus, readStatus]);
 
   const submit = useCallback(
     async (value: string) => {
       setSave({ kind: "saving" });
       try {
         const next = await invoke<SpeechKeyState>("cmd_voice_call_set_key", { apiKey: value });
+        if (!mountedRef.current) return;
         setKeyState(next);
         setDraft("");
         setSave(next.saved ? { kind: "saved", source: "your key" } : { kind: "idle" });
@@ -105,7 +239,9 @@ export function VoiceSection() {
         await readStatus();
         void readLiveCapabilities();
         void readLiveKeyStates();
+        notifyVoiceSettingsChanged();
       } catch (error) {
+        if (!mountedRef.current) return;
         const lead =
           value.trim() === ""
             ? "Couldn't remove the speech API key."
@@ -116,19 +252,147 @@ export function VoiceSection() {
     [readLiveCapabilities, readLiveKeyStates, readStatus],
   );
 
+  const saveLocalSttSettings = useCallback(
+    async (patch: Partial<LocalSttSettingsSnapshot>) => {
+      if (!localStt || localSttInFlightRef.current) return;
+      const next: LocalSttSettingsSnapshot = {
+        ...localStt.settings,
+        ...patch,
+      };
+      localSttInFlightRef.current = true;
+      setLocalSttBusy(true);
+      setLocalSttError(null);
+      try {
+        const updated = await invoke<LocalSttStatus | undefined>("cmd_voice_stt_set_settings", {
+          engine: next.engine,
+          locale: next.locale,
+          whisperCliPath: next.whisperCliPath,
+          whisperModel: next.whisperModel,
+          customSttBaseUrl: next.customSttBaseUrl,
+        });
+        if (!mountedRef.current) return;
+        const syncOpts = {
+          syncWhisperPath: "whisperCliPath" in patch,
+          syncCustomUrl: "customSttBaseUrl" in patch,
+        };
+        if (updated && typeof updated === "object" && "settings" in updated) {
+          applyLocalSttSnapshot(updated, syncOpts);
+        } else {
+          await readLocalSttStatus(syncOpts);
+        }
+        await readStatus();
+        notifyVoiceSettingsChanged();
+      } catch (error) {
+        if (mountedRef.current) {
+          setLocalSttError(plainError(error, "Couldn't update local dictation settings."));
+        }
+      } finally {
+        localSttInFlightRef.current = false;
+        if (mountedRef.current) setLocalSttBusy(false);
+      }
+    },
+    [applyLocalSttSnapshot, localStt, readLocalSttStatus, readStatus],
+  );
+
+  const requestAppleSpeechPermission = useCallback(async () => {
+    if (localSttInFlightRef.current) return;
+    localSttInFlightRef.current = true;
+    setLocalSttBusy(true);
+    setLocalSttError(null);
+    try {
+      const updated = await invoke<LocalSttStatus | undefined>(
+        "cmd_voice_stt_request_apple_permission",
+      );
+      if (!mountedRef.current) return;
+      if (updated && typeof updated === "object" && "settings" in updated) {
+        applyLocalSttSnapshot(updated);
+      } else {
+        await readLocalSttStatus();
+      }
+      await readStatus();
+      notifyVoiceSettingsChanged();
+    } catch (error) {
+      if (mountedRef.current) {
+        setLocalSttError(plainError(error, "Couldn't request Apple Speech permission."));
+      }
+    } finally {
+      localSttInFlightRef.current = false;
+      if (mountedRef.current) setLocalSttBusy(false);
+    }
+  }, [applyLocalSttSnapshot, readLocalSttStatus, readStatus]);
+
+  const downloadWhisperModel = useCallback(
+    async (modelId: string) => {
+      if (localSttInFlightRef.current) return;
+      localSttInFlightRef.current = true;
+      setDownloadingModelId(modelId);
+      setLocalSttError(null);
+      try {
+        await invoke("cmd_voice_stt_download_whisper_model", { modelId });
+        if (!mountedRef.current) return;
+        await Promise.all([readLocalSttStatus(), readStatus()]);
+        notifyVoiceSettingsChanged();
+      } catch (error) {
+        if (mountedRef.current) {
+          setLocalSttError(plainError(error, "Couldn't download the Whisper model."));
+        }
+      } finally {
+        localSttInFlightRef.current = false;
+        if (mountedRef.current) setDownloadingModelId(null);
+      }
+    },
+    [readLocalSttStatus, readStatus],
+  );
+
+  const removeWhisperModel = useCallback(
+    async (modelId: string) => {
+      if (localSttInFlightRef.current) return;
+      localSttInFlightRef.current = true;
+      setRemovingModelId(modelId);
+      setLocalSttError(null);
+      try {
+        const updated = await invoke<LocalSttStatus | undefined>(
+          "cmd_voice_stt_remove_whisper_model",
+          { modelId },
+        );
+        if (!mountedRef.current) return;
+        if (updated && typeof updated === "object" && "settings" in updated) {
+          applyLocalSttSnapshot(updated);
+        } else {
+          await readLocalSttStatus();
+        }
+        await readStatus();
+        notifyVoiceSettingsChanged();
+      } catch (error) {
+        if (mountedRef.current) {
+          setLocalSttError(plainError(error, "Couldn't remove the Whisper model."));
+        }
+      } finally {
+        localSttInFlightRef.current = false;
+        if (mountedRef.current) setRemovingModelId(null);
+      }
+    },
+    [applyLocalSttSnapshot, readLocalSttStatus, readStatus],
+  );
+
   const saveProviderKey = useCallback(
     async (provider: "openai" | "gemini", apiKey: string) => {
+      if (liveInFlightRef.current) return;
+      liveInFlightRef.current = true;
       setLiveBusy(true);
       setLiveError(null);
       try {
         await invoke("cmd_voice_live_set_provider_key", { provider, apiKey });
+        if (!mountedRef.current) return;
         if (provider === "openai") setOpenaiDraft("");
         else setGeminiDraft("");
         await Promise.all([readLiveKeyStates(), readLiveCapabilities()]);
         if (provider === "openai") {
           await Promise.all([readKeyState(), readStatus()]);
         }
+        notifyVoiceSettingsChanged();
       } catch (error) {
+        if (!mountedRef.current) return;
         const lead =
           apiKey.trim() === ""
             ? provider === "openai"
@@ -139,32 +403,38 @@ export function VoiceSection() {
               : "Couldn't save the Gemini API key.";
         setLiveError(plainError(error, lead));
       } finally {
-        setLiveBusy(false);
+        liveInFlightRef.current = false;
+        if (mountedRef.current) setLiveBusy(false);
       }
     },
     [readKeyState, readLiveCapabilities, readLiveKeyStates, readStatus],
   );
 
   const saveLiveSettings = useCallback(
-    async (next: {
-      readonly provider: LiveVoiceProviderPreference;
-      readonly voice: string | null;
-      readonly model: string | null;
-    }) => {
+    async (
+      next: {
+        readonly provider: LiveVoiceProviderPreference;
+        readonly voice: string | null;
+        readonly model: string | null;
+      },
+      options?: { readonly syncModel?: boolean },
+    ) => {
+      if (liveInFlightRef.current) return;
+      liveInFlightRef.current = true;
       setLiveBusy(true);
       setLiveError(null);
       try {
         await invoke("cmd_voice_live_set_settings", next);
-        await readLiveCapabilities();
+        if (!mountedRef.current) return;
+        await readLiveCapabilities({ syncModel: options?.syncModel });
+        notifyVoiceSettingsChanged();
       } catch (error) {
-        setLiveError(
-          plainError(
-            error,
-            "Couldn't update live voice settings.",
-          ),
-        );
+        if (mountedRef.current) {
+          setLiveError(plainError(error, "Couldn't update live voice settings."));
+        }
       } finally {
-        setLiveBusy(false);
+        liveInFlightRef.current = false;
+        if (mountedRef.current) setLiveBusy(false);
       }
     },
     [readLiveCapabilities],
@@ -172,6 +442,10 @@ export function VoiceSection() {
 
   const saved = keyState?.saved === true;
   const codex = voice?.sttSource === "codex";
+  const localActive =
+    voice?.sttSource === "apple_speech" ||
+    voice?.sttSource === "whisper_cli" ||
+    voice?.sttSource === "local_server";
 
   const activeLiveProvider = useMemo(() => resolveActiveLiveProvider(liveCaps), [liveCaps]);
   const selectedProvider: LiveVoiceProviderPreference = liveCaps?.settings.provider ?? "auto";
@@ -189,6 +463,13 @@ export function VoiceSection() {
   const availableVoices = voiceProviderCapability?.voices ?? [];
   const selectedVoice =
     liveCaps?.settings.voice && availableVoices.includes(liveCaps.settings.voice) ? liveCaps.settings.voice : "";
+  const savedLiveModel = liveCaps?.settings.model ?? "";
+  const liveModelDirty = liveModelDraft.trim() !== savedLiveModel;
+  liveModelDirtyRef.current = liveModelDirty;
+  const defaultLiveModelPlaceholder =
+    voiceProviderCapability?.model && voiceProviderCapability.model !== liveCaps?.settings.model
+      ? voiceProviderCapability.model
+      : defaultLiveModelForProvider(voiceProviderCapability?.provider ?? activeLiveProvider);
 
   const liveBadgeText = activeLiveProvider ? liveVoiceSettingsProviderLabel(activeLiveProvider) : "Turn-by-turn fallback";
   const showLiveSection = liveCaps !== null || liveKeys !== null;
@@ -200,11 +481,20 @@ export function VoiceSection() {
         : liveCaps?.providers.find((entry) => entry.provider === nextProvider) ?? null;
     const keepVoice =
       liveCaps?.settings.voice && nextCap?.voices.includes(liveCaps.settings.voice) ? liveCaps.settings.voice : null;
-    void saveLiveSettings({
-      provider: nextProvider,
-      voice: keepVoice,
-      model: liveCaps?.settings.model ?? null,
-    });
+    const currentModel = liveCaps?.settings.model ?? null;
+    const keepModel =
+      currentModel &&
+      (nextProvider === "auto" || isLiveModelCompatibleWithProvider(currentModel, nextProvider))
+        ? currentModel
+        : null;
+    void saveLiveSettings(
+      {
+        provider: nextProvider,
+        voice: keepVoice,
+        model: keepModel,
+      },
+      { syncModel: keepModel !== currentModel },
+    );
   };
 
   const handleVoiceChange = (value: string) => {
@@ -215,8 +505,27 @@ export function VoiceSection() {
     });
   };
 
+  const handleLiveModelSave = () => {
+    const trimmed = liveModelDraft.trim();
+    void saveLiveSettings(
+      {
+        provider: selectedProvider,
+        voice: liveCaps?.settings.voice ?? null,
+        model: trimmed === "" ? null : trimmed,
+      },
+      { syncModel: true },
+    );
+  };
+
   const openaiLiveKey = liveKeys?.openai ?? null;
   const geminiLiveKey = liveKeys?.gemini ?? null;
+
+  const selectedLocale = localStt?.settings.locale ?? "";
+  const hasCustomLocale =
+    selectedLocale !== "" && !LOCALE_OPTIONS.some((option) => option.value === selectedLocale);
+  const localSttActionsLocked = localSttBusy || downloadingModelId !== null || removingModelId !== null;
+  const whisperPathDirty = whisperPathDraft.trim() !== (localStt?.settings.whisperCliPath ?? "");
+  const customSttUrlDirty = customSttUrlDraft.trim() !== (localStt?.settings.customSttBaseUrl ?? "");
 
   return (
     <>
@@ -235,7 +544,9 @@ export function VoiceSection() {
                 : "Your key is saved on this machine and is never shown again."
               : codex
                 ? "Not needed: your Codex sign-in covers dictation and the realtime voice that speaks replies. A key only replaces the dictation provider."
-                : "Run `codex login` on this machine: dictation and spoken replies (realtime voice) both use that sign-in. A key only replaces the dictation provider."
+                : localActive
+                  ? "Not needed for dictation: local on-device speech recognition is active. A key only replaces cloud dictation."
+                  : "Run `codex login` on this machine: dictation and spoken replies (realtime voice) both use that sign-in. A key only replaces the dictation provider."
           }
         >
           {saved ? (
@@ -291,6 +602,275 @@ export function VoiceSection() {
           <ErrorNote error={save.error} className="px-4 py-2 text-[13px]" />
         ) : null}
       </SettingsGroup>
+
+      {localStt !== null ? (
+        <SettingsGroup
+          title="Local Dictation (STT)"
+          description="Transcribe speech locally without sending audio to the cloud. Works offline with Apple Speech, Whisper CLI, or a local OpenAI-compatible STT server."
+        >
+          <SettingRow
+            label="Dictation engine"
+            description="Auto prefers on-device Apple Speech, local Whisper CLI, or a configured localhost STT server before falling back to cloud dictation."
+          >
+            <select
+              aria-label="Dictation engine"
+              data-testid="local-stt-engine-select"
+              value={localStt.settings.engine}
+              disabled={localSttActionsLocked}
+              onChange={(event) =>
+                void saveLocalSttSettings({ engine: event.target.value as SttEnginePreference })
+              }
+              className="h-8 w-[240px] rounded-md border border-input bg-background px-3 text-[13px] focus:outline-none focus:ring-1 focus:ring-ring"
+            >
+              <option value="auto">Auto (Local first)</option>
+              {localStt.appleSpeechSupported || localStt.settings.engine === "apple_speech" ? (
+                <option value="apple_speech" disabled={!localStt.appleSpeechSupported}>
+                  Apple Speech (On-Device)
+                </option>
+              ) : null}
+              <option value="whisper_cli">Local Whisper CLI</option>
+              <option value="openai">OpenAI / Custom STT</option>
+              <option value="codex">Codex sign-in</option>
+            </select>
+          </SettingRow>
+
+          <SettingRow
+            label="Language"
+            description="Hint the dictation language for faster, more accurate local transcription."
+          >
+            <select
+              aria-label="Dictation language"
+              data-testid="local-stt-locale-select"
+              value={selectedLocale}
+              disabled={localSttActionsLocked}
+              onChange={(event) =>
+                void saveLocalSttSettings({ locale: event.target.value.trim() === "" ? null : event.target.value })
+              }
+              className="h-8 w-[240px] rounded-md border border-input bg-background px-3 text-[13px] focus:outline-none focus:ring-1 focus:ring-ring"
+            >
+              {LOCALE_OPTIONS.map((option) => (
+                <option key={option.value || "auto"} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+              {hasCustomLocale ? <option value={selectedLocale}>{selectedLocale}</option> : null}
+            </select>
+          </SettingRow>
+
+          {localStt.appleSpeechSupported ? (
+            <SettingRow
+              label="Apple Speech"
+              description="Built-in macOS on-device speech recognition with zero extra download."
+            >
+              <div className="flex items-center gap-2">
+                <span
+                  data-testid="apple-speech-auth-badge"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-border bg-background px-2.5 py-0.5 text-[12px] font-medium text-foreground"
+                >
+                  {localStt.appleSpeechAuthorized ? (
+                    <CheckCircle2 className="size-3 text-status-success" aria-hidden />
+                  ) : null}
+                  {appleSpeechStatusLabel(localStt)}
+                </span>
+                {localStt.appleSpeechAuthStatus === "not_determined" ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    data-testid="apple-speech-grant-button"
+                    disabled={localSttActionsLocked}
+                    onClick={() => void requestAppleSpeechPermission()}
+                  >
+                    Grant Apple Speech
+                  </Button>
+                ) : null}
+              </div>
+            </SettingRow>
+          ) : null}
+
+          <SettingRow
+            label="Local Whisper (On-Demand, 0 KB in app bundle)"
+            description={
+              localStt.whisperCliFound
+                ? `Detected whisper-cli at ${localStt.whisperCliPath ?? "PATH"}.`
+                : "whisper-cli not detected. Install via `brew install whisper-cpp` or set a custom binary path."
+            }
+          >
+            <form
+              className="flex items-center gap-2"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (localSttActionsLocked || !whisperPathDirty) return;
+                void saveLocalSttSettings({
+                  whisperCliPath: whisperPathDraft.trim() === "" ? null : whisperPathDraft.trim(),
+                });
+              }}
+            >
+              <Input
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="/opt/homebrew/bin/whisper-cli"
+                aria-label="Whisper CLI path"
+                data-testid="whisper-cli-path-input"
+                disabled={localSttActionsLocked}
+                value={whisperPathDraft}
+                onChange={(event) => {
+                  whisperPathDirtyRef.current =
+                    event.target.value.trim() !== (localStt.settings.whisperCliPath ?? "");
+                  setWhisperPathDraft(event.target.value);
+                }}
+                className="h-8 w-[240px] font-mono text-[13px]"
+              />
+              <Button
+                type="submit"
+                size="sm"
+                data-testid="whisper-cli-path-save"
+                disabled={localSttActionsLocked || !whisperPathDirty}
+              >
+                Save
+              </Button>
+            </form>
+          </SettingRow>
+
+          {localStt.models.length > 0 ? (
+            <div className="border-b border-border/50 px-4 py-3.5 last:border-b-0">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <div>
+                  <div className="text-[14px] font-medium leading-5 text-foreground">Whisper models</div>
+                  <div className="mt-0.5 text-[13px] leading-[19px] text-muted-foreground">
+                    Models are downloaded on demand to{" "}
+                    <span className="font-mono text-[12px]">{localStt.modelsDir}</span>.
+                  </div>
+                </div>
+                <span
+                  data-testid="whisper-cli-status"
+                  className="text-[12px] text-muted-foreground"
+                >
+                  {localStt.whisperCliFound ? "whisper-cli ready" : "whisper-cli missing"}
+                </span>
+              </div>
+              <div role="radiogroup" aria-label="Whisper models" className="flex flex-col gap-2">
+                {localStt.models.map((model) => {
+                  const selected = localStt.settings.whisperModel === model.id;
+                  const isDownloading = downloadingModelId === model.id;
+                  const isRemoving = removingModelId === model.id;
+                  return (
+                    <div
+                      key={model.id}
+                      data-testid={`whisper-model-row-${model.id}`}
+                      className="flex items-center justify-between gap-3 rounded-lg border border-border/60 bg-background/60 px-3 py-2"
+                    >
+                      <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5">
+                        <input
+                          type="radio"
+                          name="local-whisper-model"
+                          data-testid={`whisper-model-radio-${model.id}`}
+                          checked={selected}
+                          disabled={localSttActionsLocked}
+                          onChange={() => void saveLocalSttSettings({ whisperModel: model.id })}
+                          className="accent-primary"
+                        />
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2 text-[13px] font-medium text-foreground">
+                            <span>{model.label}</span>
+                            <span className="text-[12px] font-normal text-muted-foreground">
+                              {model.sizeMb} MB
+                            </span>
+                            {model.installed ? (
+                              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-status-success">
+                                <CheckCircle2 className="size-3" aria-hidden />
+                                Installed
+                              </span>
+                            ) : null}
+                          </div>
+                          <div className="truncate font-mono text-[11px] text-muted-foreground">
+                            {model.fileName}
+                          </div>
+                        </div>
+                      </label>
+                      <div className="shrink-0">
+                        {model.installed ? (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            aria-label={`Remove ${model.label}`}
+                            data-testid={`whisper-model-remove-${model.id}`}
+                            disabled={localSttActionsLocked}
+                            onClick={() => void removeWhisperModel(model.id)}
+                          >
+                            <Trash2 className="size-3.5" aria-hidden />
+                            {isRemoving ? "Removing…" : "Remove"}
+                          </Button>
+                        ) : (
+                          <Button
+                            type="button"
+                            variant="secondary"
+                            size="sm"
+                            aria-label={`Download ${model.label}`}
+                            data-testid={`whisper-model-download-${model.id}`}
+                            disabled={localSttActionsLocked}
+                            onClick={() => void downloadWhisperModel(model.id)}
+                          >
+                            <Download className="size-3.5" aria-hidden />
+                            {isDownloading ? "Downloading…" : "Download"}
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
+
+          <SettingRow
+            label="Local / Custom STT URL"
+            description="OpenAI-compatible transcription endpoint (e.g. whisper-server or mlx-whisper). Localhost URLs work without an API key."
+          >
+            <form
+              className="flex items-center gap-2"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (localSttActionsLocked || !customSttUrlDirty) return;
+                void saveLocalSttSettings({
+                  customSttBaseUrl: customSttUrlDraft.trim() === "" ? null : customSttUrlDraft.trim(),
+                });
+              }}
+            >
+              <Input
+                type="url"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="http://127.0.0.1:8080/v1"
+                aria-label="Local or custom STT base URL"
+                data-testid="local-stt-custom-url-input"
+                disabled={localSttActionsLocked}
+                value={customSttUrlDraft}
+                onChange={(event) => {
+                  customSttUrlDirtyRef.current =
+                    event.target.value.trim() !== (localStt.settings.customSttBaseUrl ?? "");
+                  setCustomSttUrlDraft(event.target.value);
+                }}
+                className="h-8 w-[240px] font-mono text-[13px]"
+              />
+              <Button
+                type="submit"
+                size="sm"
+                data-testid="local-stt-custom-url-save"
+                disabled={localSttActionsLocked || !customSttUrlDirty}
+              >
+                Save
+              </Button>
+            </form>
+          </SettingRow>
+
+          {localSttError ? (
+            <ErrorNote error={localSttError} data-testid="local-stt-error" className="px-4 py-2 text-[13px]" />
+          ) : null}
+        </SettingsGroup>
+      ) : null}
 
       {showLiveSection ? (
         <SettingsGroup
@@ -352,6 +932,40 @@ export function VoiceSection() {
                 </option>
               ))}
             </select>
+          </SettingRow>
+
+          <SettingRow
+            label="Model override"
+            description="Optional realtime model ID override. Leave blank to use the active provider's default model."
+          >
+            <form
+              className="flex items-center gap-2"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (liveModelDirty) handleLiveModelSave();
+              }}
+            >
+              <Input
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder={defaultLiveModelPlaceholder}
+                aria-label="Live voice model override"
+                data-testid="live-voice-model-input"
+                value={liveModelDraft}
+                disabled={liveBusy || !liveCaps}
+                onChange={(event) => setLiveModelDraft(event.target.value)}
+                className="h-8 w-[240px] font-mono text-[13px]"
+              />
+              <Button
+                type="submit"
+                size="sm"
+                data-testid="live-voice-model-save"
+                disabled={liveBusy || !liveCaps || !liveModelDirty}
+              >
+                Save
+              </Button>
+            </form>
           </SettingRow>
 
           <SettingRow

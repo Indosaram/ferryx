@@ -103,6 +103,11 @@ pub struct ReceiverSnapshot {
     pub network_us: Option<LatencyStats>,
     /// Audio source capture to reassembled packet, on the correlated host clock.
     pub audio_capture_to_receive_us: Option<LatencyStats>,
+    /// Viewer-reported wait of a received frame for the decoder. Telemetry only: viewer
+    /// waits never reach the congestion controller.
+    pub viewer_decode_wait_us: Option<LatencyStats>,
+    /// Viewer-reported hold of a decoded frame before it was presented.
+    pub viewer_presentation_hold_us: Option<LatencyStats>,
 }
 
 /// Bounded expiring map with O(1) amortized FIFO TTL eviction instead of
@@ -260,6 +265,8 @@ pub(crate) struct ReceiverStats {
     capture_to_present: LatencyRecorder,
     network: LatencyRecorder,
     audio_network: LatencyRecorder,
+    viewer_decode_wait: LatencyRecorder,
+    viewer_presentation_hold: LatencyRecorder,
     frame_times: ExpiringMap<TimestampStats>,
     frame_arrivals: ExpiringMap<u64>,
 }
@@ -348,6 +355,17 @@ impl ReceiverStats {
                 self.capture_to_present.record_us_at(duration, now);
             }
         }
+    }
+
+    pub(crate) fn record_viewer_timing(
+        &mut self,
+        report: ferryx_rd_proto::ViewerTimingReport,
+        now: Instant,
+    ) {
+        self.viewer_decode_wait
+            .record_us_at(report.decode_wait_us, now);
+        self.viewer_presentation_hold
+            .record_us_at(report.presentation_hold_us, now);
     }
 
     pub(crate) fn record_network(
@@ -456,6 +474,10 @@ impl ReceiverStats {
             capture_to_present_us: self.capture_to_present.stats_at(now, RECEIVER_STATS_WINDOW),
             audio_capture_to_receive_us: self.audio_network.stats_at(now, RECEIVER_STATS_WINDOW),
             network_us: self.network.stats_at(now, RECEIVER_STATS_WINDOW),
+            viewer_decode_wait_us: self.viewer_decode_wait.stats_at(now, RECEIVER_STATS_WINDOW),
+            viewer_presentation_hold_us: self
+                .viewer_presentation_hold
+                .stats_at(now, RECEIVER_STATS_WINDOW),
             abr_target_bitrate: None,
             udp_authenticated_datagrams: self.datagrams,
             udp_authenticated_bytes: self.bytes,
@@ -960,6 +982,72 @@ mod tests {
         let snapshot = stats.snapshot(now);
         assert_eq!(snapshot.capture_to_present_us.unwrap().p50_us, 200);
         assert_eq!(snapshot.network_us.unwrap().p50_us, 50);
+    }
+
+    /// One second of 60 fps video whose frames wait ever longer, either in the viewer or on
+    /// the network. Returns the bitrate after every 200 ms tick was evaluated.
+    fn bitrate_after_growing_delay(viewer_us: u64, network_us: u64) -> (i32, ReceiverSnapshot) {
+        let start = Instant::now();
+        let mut stats = ReceiverStats::default();
+        let mut frames = crate::FrameAssembler::default();
+        let mut abr = crate::AbrController::new(8_000_000, 1_000_000, 8_000_000);
+        let mut now = start;
+        for id in 0..120_u32 {
+            let sent_us = u64::from(id) * 16_667;
+            now = start + Duration::from_micros(sent_us + u64::from(id) * network_us);
+            let header = ferryx_rd_proto::FrameHeader {
+                frame_id: id,
+                width: 2,
+                height: 2,
+                is_key_frame: id == 0,
+                screen_idle: false,
+                total_chunks: 1,
+                total_size: 1,
+            };
+            stats.observe_datagram(id, 16_000, now);
+            frames
+                .push_header(header, (sent_us / 1000) as u32, now)
+                .unwrap();
+            let chunk = ferryx_rd_proto::FrameChunk {
+                frame_id: id,
+                chunk_index: 0,
+                data: vec![0],
+            };
+            assert!(frames.push_chunk(chunk, now).unwrap().is_some());
+            stats.record_viewer_timing(
+                ferryx_rd_proto::ViewerTimingReport {
+                    frame_id: u64::from(id),
+                    decode_wait_us: u64::from(id) * viewer_us,
+                    presentation_hold_us: u64::from(id) * viewer_us / 2,
+                },
+                now,
+            );
+            if id % 12 == 11 {
+                let signals = crate::AbrSignals {
+                    loss_ratio: frames.congestion_loss_ratio(now),
+                    delay_gradient_ms_per_s: frames.delay_gradient_ms_per_s(now),
+                    receive_rate_bps: stats.abr_receive_bps(now),
+                    video_idle: frames.video_idle(),
+                };
+                abr.evaluate_stream(signals, now);
+            }
+        }
+        (abr.current_bitrate(), stats.snapshot(now))
+    }
+
+    #[test]
+    fn viewer_wait_is_reported_but_never_lowers_the_bitrate() {
+        // Each frame waits 30 ms longer than the one before: a decoder falling behind.
+        let (bitrate, snapshot) = bitrate_after_growing_delay(30_000, 0);
+        assert_eq!(bitrate, 8_000_000);
+        assert_eq!(snapshot.viewer_decode_wait_us.unwrap().max_us, 119 * 30_000);
+        assert_eq!(
+            snapshot.viewer_presentation_hold_us.unwrap().max_us,
+            119 * 15_000
+        );
+        // The same signal path does react when the network is what delays frames.
+        let (bitrate, _) = bitrate_after_growing_delay(0, 3_000);
+        assert!(bitrate < 8_000_000);
     }
 
     #[test]

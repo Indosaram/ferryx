@@ -202,6 +202,45 @@ impl RetainedHistory {
         out
     }
 
+    /// Protocol-safe text-only reconstruction (state prelude + text records + non-image pending
+    /// bytes), omitting inline graphics payloads so disk scrollback snapshots keep visual text
+    /// history rather than multi-megabyte image encodings.
+    pub fn replay_text(&self) -> Vec<u8> {
+        let prelude = self.state_prelude();
+        let pending = self.pending();
+        let include_pending = !pending.bytes.is_empty()
+            && !pending.bytes.starts_with(b"\x1b_G")
+            && !pending.bytes.starts_with(b"\x1bPq")
+            && !pending.bytes.starts_with(b"\x1b]1337;File=");
+        let mut body = Vec::with_capacity(
+            self.text_bytes
+                + if include_pending {
+                    pending.bytes.len()
+                } else {
+                    0
+                },
+        );
+        for record in &self.text {
+            body.extend_from_slice(&record.bytes);
+        }
+        if include_pending {
+            body.extend_from_slice(&pending.bytes);
+        }
+        let skip = if self.head_evicted {
+            incomplete_utf8_head(&body)
+        } else {
+            0
+        };
+        if skip > 0 {
+            body.drain(..skip);
+        }
+        strip_replay_queries(&mut body);
+        let mut out = Vec::with_capacity(prelude.len() + body.len());
+        out.extend_from_slice(&prelude);
+        out.extend_from_slice(&body);
+        out
+    }
+
     pub fn records_with_pending<'a>(&'a self, pending: &'a Pending) -> Vec<(u64, &'a [u8])> {
         let mut records: Vec<_> = self
             .text

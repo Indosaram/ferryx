@@ -1,43 +1,41 @@
 ---
 title: "Ferryx vs Tern: Two Rust Terminal Workspaces for Agents"
-description: Tern is Stencil's Rust-native terminal workspace in closed beta, with native blocks and Luau plugins. Compare it with Ferryx on sessions, remote access and licensing.
+description: Tern launched as an MIT open-source Rust terminal workspace with native blocks, Luau plugins and reboot restore. Compare it with Ferryx.
 draft: false
 ---
 
-[Tern](https://stencil.so/tern) is a Rust-native terminal workspace from Stencil, in closed beta, with a session daemon, native "blocks" beside the shell and a Luau plugin SDK. [Ferryx](https://github.com/Indosaram/ferryx) is a source-available desktop terminal workspace built in Rust on Tauri v2 for running several CLI coding agents side by side. Both skip a bundled Chromium and both keep sessions in a daemon; they differ in how far each goes beyond the terminal, and in how you can get them.
+[Tern](https://github.com/stencil-hq/tern) is a Rust-native terminal workspace from Stencil that graduated from closed beta to **MIT open source (1.0)** on 2026-12-20. Its desktop window has no bundled Chromium and draws native blocks (git, files, notebooks, kanban, Mermaid, math, and web) through its Tern Surface Protocol, extended by Luau plugins. [Ferryx](https://github.com/Indosaram/ferryx) is an MIT-licensed desktop terminal workspace in Rust on Tauri v2 with `libghostty-vt`/WGPU terminals, managed git worktrees, and an agent security and remote-desktop stack.
 
-Facts as of 2026-12-08: checked on 2026-12-08 against the [Tern site](https://stencil.so/tern), the [Tern Plugin SDK docs](https://docs.stencil.so/tern/) and its [architecture page](https://docs.stencil.so/tern/concepts/architecture.html), and the [tern-sdk repository](https://github.com/stencil-hq/tern-sdk). Ferryx facts are from [v2026.1203.1](https://github.com/Indosaram/ferryx/releases/latest) and the [product facts](/docs/facts/) page. Anything marked "not stated by the project" was not found in the project's own site, repository or release notes on that day.
+Facts as of 2027-01-02: checked on 2027-01-02 against the [Tern repository](https://github.com/stencil-hq/tern), release [v1.0.8](https://github.com/stencil-hq/tern/releases/tag/v1.0.8) (2026-12-31), the [Tern site](https://stencil.so/tern), and the [Tern docs](https://docs.stencil.so/tern/concepts/architecture.html). Ferryx facts are from [v2026.1229.1](https://github.com/Indosaram/ferryx/releases/tag/v2026.1229.1) and the [product facts](/docs/facts/) page. Anything marked "not stated by the project" was not found in the project's own site, repository or release notes on that day.
 
 ## Availability at a glance
 
 | | Ferryx | Tern |
 | :--- | :--- | :--- |
-| Availability | Public releases on GitHub | Closed beta with a waitlist ([stencil.so/tern](https://stencil.so/tern)) |
-| Platforms | macOS arm64 DMG, Windows x64 (Microsoft Store or installer), Linux AppImage and .deb, headless `ferryx-cli` on Linux | Desktop windows, an iOS client and a web tab are documented ([architecture](https://docs.stencil.so/tern/concepts/architecture.html)); the desktop operating systems are not stated by the project |
-| Shell | Tauri v2 with the OS webview; terminals parsed by libghostty-vt and drawn by WGPU | Rust native workspace, no bundled Chromium ([stencil.so/tern](https://stencil.so/tern)) |
-| Agents | Any CLI agent; status detection ships for <!-- agents:count -->16<!-- /agents:count --> | Shows the omp agent drawn natively ([stencil.so/tern](https://stencil.so/tern)); support for other agent CLIs is not stated by the project |
+| Availability | Public calendar-versioned releases on GitHub and Microsoft Store | Public MIT 1.0 releases on GitHub (`v1.0.8`) and `build.stencil.so/tern` ([repo](https://github.com/stencil-hq/tern), [v1.0.8](https://github.com/stencil-hq/tern/releases/tag/v1.0.8)) |
+| Platforms | macOS arm64 DMG, Windows x64 (Microsoft Store or installer), Linux AppImage and `.deb`, headless `ferryx-cli`, Tauri mobile (store pending) | macOS, Windows and Linux desktop, plus iOS beta and web tab ([repo](https://github.com/stencil-hq/tern), [v1.0.8](https://github.com/stencil-hq/tern/releases/tag/v1.0.8)) |
+| Shell & blocks | Tauri v2 UI shell; `libghostty-vt` FFI + WGPU terminals; on-demand Chromium (CEF) browser tabs | Pure Rust native workspace with no bundled Chromium; native blocks & Tern Surface Protocol ([stencil.so/tern](https://stencil.so/tern)) |
+| Agents | Any CLI agent in PTYs (status detection for <!-- agents:count -->16<!-- /agents:count -->, OSC 7501, 20 resumable); hidden-pane `PaneHost` supervisor | Native `omp` integration drawn over the Surface Protocol ([stencil.so/tern](https://stencil.so/tern)); built-in detection for other CLI agents is not stated by the project |
 | Worktrees | Managed worktrees at `.ferryx-worktrees/<workspace-id>/<slug>`, jailed to the repository root | not stated by the project ([stencil.so/tern](https://stencil.so/tern)) |
-| After a restart | Closing the window keeps sessions; a daemon or host restart ends processes, and supported agents resume their conversation in a new pane | After a reboot every pane comes back in its directory over its old scrollback, with omp mid-conversation ([stencil.so/tern](https://stencil.so/tern)) |
-| Remote and mobile | Authenticated mobile app; relay traffic end-to-end encrypted, plaintext refused by default | `tern remote serve` over QUIC, servers reachable with Tailscale; desktop, iPhone and browser tab share one session ([stencil.so/tern](https://stencil.so/tern)) |
-| License | Ferryx License, source-available; free for individuals and companies under 50 people and USD 5M revenue | App license not stated by the project; the plugin SDK is MIT ([tern-sdk](https://github.com/stencil-hq/tern-sdk)) |
+| After a reboot | Closing the window keeps sessions; daemon handover keeps PTYs across upgrades; after a reboot Ferryx reopens interrupted shells and resumes supported agent conversations without prior visual scrollback | Restores panes in their directory over their prior scrollback, with `omp` mid-conversation ([stencil.so/tern](https://stencil.so/tern)) |
+| Remote & port forwarding | E2E encrypted Noise IK relay + P2P QUIC + saved SSH tunnels; Tauri mobile with native push (store pending) | `tern remote serve` over QUIC with post-quantum encryption (`v1.0.8`), Tailscale support, and click-to-forward remote `localhost` links in your browser ([v1.0.8](https://github.com/stencil-hq/tern/releases/tag/v1.0.8)) |
+| License | MIT License (OSI open source; trademarks in `TRADEMARK.md`) | MIT ([repo](https://github.com/stencil-hq/tern)) |
 
 ## Where the two actually differ
 
-**How much lives beside the shell.** Tern treats the terminal as one block among many: its site lists a browser that its agent can drive, a files block where Markdown edits like a document, a git block with line staging, a SQLite browser, Jupyter notebooks, a kanban board over `TODO.md`, a task manager and screen sharing ([stencil.so/tern](https://stencil.so/tern)). Programs can also describe native UI over the Tern Surface Protocol. Ferryx stays closer to a terminal: panes, splits, native WebView browser tabs and managed worktrees, with files opening as read-only previews.
+**Native blocks & plugins vs. agent operations stack.** Tern treats the terminal as one native block among many — files, line-staging git, SQLite, Jupyter notebooks, kanban, Mermaid diagrams, and Luau plugins with host and window halves ([architecture](https://docs.stencil.so/tern/concepts/architecture.html)). Ferryx focuses on multi-agent operations: root-jailed worktree isolation per agent, status detection across 16 CLIs, a zero-read Agent Vault (`ferryx-vault`), cross-platform P2P remote desktop and computer use (`ferryx-rd`), an agent-drivable Chromium browser (`ferryx-browser` MCP), disposable cloud sandboxes (`ferryx-cli cloud`), and a Slack/Discord/Telegram supervisor.
 
-**Extending it.** Tern plugins are Luau packages with a host half in the session daemon and a window half in each window ([architecture](https://docs.stencil.so/tern/concepts/architecture.html)). Ferryx has no plugin system.
+**Reboot restore and port forwarding.** Tern restores scrollback visually after a reboot and forwards clicked remote `localhost` links straight into your local browser (`v1.0.8`). Ferryx preserves live PTYs across daemon upgrades via handover and automatically reopens shells / resumes 20 CLI agents after a reboot, but does not yet restore prior visual scrollback or one-click desktop `localhost` forwarding.
 
-**Sessions.** Both keep panes in a daemon so a window can quit without killing them. Tern says a reboot brings every pane back with its scrollback. On Ferryx a daemon or host restart ends the processes, and the conversation of a supported agent is resumed in a new pane.
-
-**Getting it.** Tern is in closed beta and admits people from a waitlist. Ferryx publishes builds for macOS, Windows and Linux on its releases page.
+**Licensing.** With Tern's December 2026 MIT 1.0 launch and Ferryx's transition to MIT, both projects are now MIT-licensed open source and installable today.
 
 ## What Tern does better
 
-Tern's native blocks and its Surface Protocol let agents and CLIs draw diagrams, math and live pages without a web stack, and its plugin SDK is documented in depth. Its reboot story, panes back with scrollback, goes further than Ferryx's resume-in-a-new-pane. If you want a git client, notebook and board in the same window as your shell, Tern covers more of that than Ferryx does.
+Tern's pure-native zero-Chromium UI, Surface Protocol for rich native rendering, Luau plugin SDK, post-quantum QUIC remote transport, click-to-forward remote `localhost` links, reboot scrollback preservation, and built-in git/notebook/file blocks make it a standout MIT-licensed workspace for power users.
 
 ## When Tern is the better choice
 
-Pick Tern if you want a scriptable, plugin-driven workspace that replaces several desktop apps and you can wait for a beta invite. Ferryx fits better when you want a build you can install today on all three desktop platforms, managed git worktrees per agent, and status detection for many CLI agents.
+Pick Tern if you want a pure-native, plugin-extensible workspace that replaces git clients, notebooks, and boards beside your shell. Pick Ferryx when you run multiple CLI agents (Claude Code, Codex, Cursor, OpenCode, etc.) in isolated git worktrees and want cross-agent status detection, a zero-read Agent Vault, cross-platform agent computer use, or a multi-channel autonomous supervisor.
 
 ## Where to read next
 

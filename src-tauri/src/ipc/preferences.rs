@@ -42,6 +42,8 @@ pub struct TerminalOverridesRequest {
     pub scrollback: Option<usize>,
     #[serde(default)]
     pub scrollback_compression: Option<bool>,
+    #[serde(default)]
+    pub persist_scrollback_across_reboots: Option<bool>,
 }
 
 impl From<TerminalOverridesRequest> for TerminalPreferenceOverrides {
@@ -53,6 +55,7 @@ impl From<TerminalOverridesRequest> for TerminalPreferenceOverrides {
             shell: request.shell,
             scrollback: request.scrollback,
             scrollback_compression: request.scrollback_compression,
+            persist_scrollback_across_reboots: request.persist_scrollback_across_reboots,
         }
     }
 }
@@ -128,7 +131,14 @@ pub async fn cmd_terminal_preferences<R: Runtime>(
     state: State<'_, NativeTerminalSurfaceHostState>,
 ) -> Result<TerminalPreferences, IpcError> {
     let _theme_sync = THEME_SYNC.lock().await;
-    let imported = run_blocking(|| Ok(reload_terminal_preferences().as_ref().clone())).await?;
+    let mut imported = run_blocking(|| Ok(reload_terminal_preferences().as_ref().clone())).await?;
+    if let Ok(crate::daemon::protocol::DaemonResponse::ScrollbackPersistenceOk { enabled }) =
+        daemon_client
+            .send_request(crate::daemon::protocol::DaemonRequest::GetScrollbackPersistence)
+            .await
+    {
+        imported.persist_scrollback_across_reboots = enabled;
+    }
     rerender_native_sessions(&app, daemon_client.inner(), state.inner()).await?;
     Ok(imported)
 }
@@ -149,12 +159,27 @@ pub async fn cmd_terminal_apply_overrides<R: Runtime>(
     overrides: TerminalOverridesRequest,
 ) -> Result<TerminalPreferences, IpcError> {
     let _theme_sync = THEME_SYNC.lock().await;
+    let persist_scrollback = overrides.persist_scrollback_across_reboots;
     let effective = run_blocking(move || {
         Ok(set_terminal_preference_overrides(overrides.into())
             .as_ref()
             .clone())
     })
     .await?;
+    if let Some(enabled) = persist_scrollback {
+        if let Err(error) = daemon_client
+            .send_request(
+                crate::daemon::protocol::DaemonRequest::SetScrollbackPersistence { enabled },
+            )
+            .await
+        {
+            tracing::warn!(
+                %error,
+                enabled,
+                "Failed to sync persistScrollbackAcrossReboots preference to daemon"
+            );
+        }
+    }
     rerender_native_sessions(&app, daemon_client.inner(), state.inner()).await?;
     Ok(effective)
 }

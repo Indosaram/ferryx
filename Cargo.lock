@@ -3495,7 +3495,7 @@ dependencies = [
 
 [[package]]
 name = "ferryx"
-version = "2026.1231.3"
+version = "2027.102.1"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -4427,6 +4427,7 @@ name = "ferryx-hub-checkpoint"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "ferryx-foundation",
  "ferryx-hub-core",
  "ferryx-hub-engine",
  "ferryx-hub-proto",
@@ -4570,6 +4571,7 @@ dependencies = [
  "chrono-tz",
  "cron",
  "ferryx-calendar",
+ "ferryx-foundation",
  "ferryx-hub-chat",
  "ferryx-hub-proto",
  "ferryx-hub-supervisor",
@@ -5113,6 +5115,7 @@ dependencies = [
  "ferryx-foundation",
  "ferryx-hub-proto",
  "ferryx-paired-host",
+ "ferryx-rd-proto",
  "ferryx-remote-core",
  "ferryx-ssh",
  "ferryx-terminal-types",
@@ -5679,6 +5682,7 @@ name = "ferryx-remote-relay-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "base64 0.23.1",
  "ed25519-dalek 2.2.0",
  "ferryx-daemon-client",
@@ -5686,6 +5690,7 @@ dependencies = [
  "ferryx-paired-host",
  "ferryx-paired-host-runtime",
  "ferryx-remote-core",
+ "ferryx-remote-push",
  "futures-util",
  "parking_lot",
  "rand 0.8.7",

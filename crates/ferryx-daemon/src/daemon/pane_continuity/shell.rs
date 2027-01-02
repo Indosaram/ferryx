@@ -121,6 +121,7 @@ async fn shell_spawn(record: &PaneRecord) -> (SpawnOptions, RestoreSpawn) {
             reason: (!cwd_found && !record.cwd.is_empty()).then(|| REASON_CWD_MISSING.into()),
         },
         notice: Some(notice(record, cwd_found) + shell_gone.as_deref().unwrap_or_default()),
+        preloaded_scrollback: None,
         account_id: None,
     };
     (options, restore)

@@ -593,15 +593,31 @@ impl PairedHostService {
     }
     pub async fn current_generation(&self, host: String, generation: Epoch) -> Result<()> {
         #[cfg(any(test, feature = "test-support"))]
-        {
-            let gate = self.verification_gate.lock().unwrap().take();
-            if let Some((entered, release)) = gate {
-                let _ = entered.send(());
-                let _ = release.await;
-            }
-        }
+        self.pass_verification_gate().await;
         self.run(move |store| store.read_verified(&host, generation).map(|_| ()))
             .await
+    }
+    /// The generation `host` is paired under now; `None` while it is forgotten or revoked.
+    pub async fn paired_generation(&self, host: String) -> Result<Option<Epoch>> {
+        #[cfg(any(test, feature = "test-support"))]
+        self.pass_verification_gate().await;
+        self.run(move |store| {
+            store.sync_with_disk()?;
+            Ok(store
+                .list()
+                .into_iter()
+                .find(|row| row.host_id == host && row.auth_status == inventory::AuthStatus::Paired)
+                .map(|row| row.generation))
+        })
+        .await
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    async fn pass_verification_gate(&self) {
+        let gate = self.verification_gate.lock().unwrap().take();
+        if let Some((entered, release)) = gate {
+            let _ = entered.send(());
+            let _ = release.await;
+        }
     }
     #[cfg(any(test, feature = "test-support"))]
     pub fn test_hold_verification(
@@ -868,6 +884,7 @@ impl PairedHostService {
             Ok(())
         })
         .await?;
+        tracing::info!(host_id = %host_id_clone, generation = expected.0, "paired host forgotten");
         // Synchronously drop the forgotten credential's direct worker and route.
         stop_direct(&GLOBAL_DIRECT_ROUTES, &host_id_clone, expected.0);
         super::relay_mux::evict_host(&host_id_clone);
@@ -908,6 +925,7 @@ impl PairedHostService {
             .await?;
         let mut forgotten_ids = Vec::with_capacity(forgotten.len());
         for (host_id, expected) in forgotten {
+            tracing::info!(%host_id, generation = expected.0, "paired host forgotten");
             // Synchronously drop the forgotten credential's direct worker and route.
             stop_direct(&GLOBAL_DIRECT_ROUTES, &host_id, expected.0);
             super::relay_mux::evict_host(&host_id);
@@ -1024,6 +1042,7 @@ impl PairedHostService {
     /// Publishes a pairing whose capabilities round-trip inside the attach tunnel just reached
     /// the host: marks it online, drops the previous generation's direct route and announces it.
     async fn announce_paired(&self, mut host: HostView) -> HostView {
+        tracing::info!(host_id = %host.host_id, generation = host.generation.0, "paired host paired");
         if self
             .record_reachability(
                 host.host_id.clone(),

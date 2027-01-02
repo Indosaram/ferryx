@@ -48,6 +48,9 @@ pub struct RdConnectOptions {
     pub viewport_height: Option<u32>,
     pub audio_muted: Option<bool>,
     pub audio_volume: Option<f32>,
+    /// The joined share to open, in place of a Machine grant of this device. The host decides
+    /// what the share allows.
+    pub share_grant_id: Option<String>,
 }
 
 /// `cmd_rd_set_options` changes; omitted fields keep their current value.
@@ -175,6 +178,10 @@ fn map_input_session_error(error: ferryx_rd_app::SessionError) -> IpcError {
         ferryx_rd_app::SessionError::PermissionDenied => rd_error(
             RD_PERMISSION_REQUIRED,
             "The host does not allow input from this session",
+        ),
+        ferryx_rd_app::SessionError::OtherViewerInControl => rd_error(
+            RD_PERMISSION_REQUIRED,
+            "Another viewer controls this desktop",
         ),
         other => rd_error(RD_CONNECT_FAILED, other.to_string()),
     }
@@ -489,7 +496,10 @@ where
         ferryx_rd_app::PairingRecord,
         transport::BridgeKind,
         &'static str,
-    ) = if let Some(ssh_host_id) = host_id.strip_prefix(transport::SSH_HOST_PREFIX) {
+    ) = if let (None, Some(ssh_host_id)) = (
+        &options.share_grant_id,
+        host_id.strip_prefix(transport::SSH_HOST_PREFIX),
+    ) {
         let aliases = service
             .ssh_aliases()
             .await
@@ -501,7 +511,7 @@ where
         }) {
             let client = Arc::new(MachineClient::new());
             let body = client
-                .remote_desktop_pair(&service, paired.host_id.clone(), paired.generation)
+                .remote_desktop_pair(&service, paired.host_id.clone(), paired.generation, None)
                 .await
                 .map_err(|error| transport::map_client_error(&error))?;
             let pairing = transport::pairing_record(&body, now_unix_ms())?;
@@ -510,6 +520,7 @@ where
                     &service,
                     paired.host_id.clone(),
                     paired.generation,
+                    None,
                 )
                 .await
                 .map_err(|error| transport::map_client_error(&error))?;
@@ -522,6 +533,7 @@ where
                     service,
                     host_id: paired.host_id,
                     generation: paired.generation,
+                    share: None,
                 },
                 initial_route,
             )
@@ -546,7 +558,10 @@ where
             .into_iter()
             .find(|host| host.host_id == host_id)
             .ok_or_else(|| rd_error(RD_NOT_FOUND, "That paired host is not known"))?;
-        if host.grant_scope != GrantScope::Machine || host.auth_status != AuthStatus::Paired {
+        let share = options.share_grant_id.clone();
+        let machine =
+            host.grant_scope == GrantScope::Machine && host.auth_status == AuthStatus::Paired;
+        if !machine && share.is_none() {
             return Err(rd_error(
                 RD_PERMISSION_REQUIRED,
                 "Remote desktop needs a current Machine pairing with control access",
@@ -554,12 +569,17 @@ where
         }
         let client = Arc::new(MachineClient::new());
         let body = client
-            .remote_desktop_pair(&service, host_id.clone(), host.generation)
+            .remote_desktop_pair(&service, host_id.clone(), host.generation, share.as_deref())
             .await
             .map_err(|error| transport::map_client_error(&error))?;
         let pairing = transport::pairing_record(&body, now_unix_ms())?;
         let first = client
-            .remote_desktop_stream_with_transport(&service, host_id.clone(), host.generation)
+            .remote_desktop_stream_with_transport(
+                &service,
+                host_id.clone(),
+                host.generation,
+                share.as_deref(),
+            )
             .await
             .map_err(|error| transport::map_client_error(&error))?;
         let initial_route = first.transport.route().as_str();
@@ -571,6 +591,7 @@ where
                 service,
                 host_id,
                 generation: host.generation,
+                share,
             },
             initial_route,
         )
@@ -711,6 +732,7 @@ where
             service,
             host_id,
             generation,
+            share,
         } => {
             ferryx_foundation::task::spawn(transport::start_bridge(
                 listener,
@@ -721,6 +743,7 @@ where
                     service,
                     host_id,
                     generation,
+                    share,
                     on_route: Some(Arc::new(move |route| {
                         let _ = route_session
                             .set_abr_profile(viewer::abr_profile_for_route(route.as_str()));
@@ -1186,6 +1209,94 @@ async fn send_clipboard_text_checked(rd_session_id: String, text: String) -> Res
 
 pub async fn clipboard_send(rd_session_id: String, text: String) -> Result<(), IpcError> {
     send_clipboard_text_checked(rd_session_id, text).await
+}
+
+/// The host's answer to a take control request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RdTakeControlResult {
+    pub granted: bool,
+    /// The owner now: this viewer when granted, else whoever keeps it; empty for nobody.
+    pub owner_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RdReleaseControlResult {
+    /// False when this viewer did not own input.
+    pub released: bool,
+}
+
+/// Makes this viewer the only one whose input the host accepts.
+pub async fn take_control(rd_session_id: String) -> Result<RdTakeControlResult, IpcError> {
+    let entry = session_or_not_found(&rd_session_id)?;
+    match request_control(entry, ClientSession::take_control).await? {
+        ControlMessage::TakeControlResponse(response) => Ok(RdTakeControlResult {
+            granted: response.granted,
+            owner_id: response.owner_id,
+        }),
+        _ => Err(unexpected_control_answer()),
+    }
+}
+
+/// Hands input to another viewer; the only one that may drive keeps it.
+pub async fn release_control(rd_session_id: String) -> Result<RdReleaseControlResult, IpcError> {
+    let entry = session_or_not_found(&rd_session_id)?;
+    match request_control(entry, ClientSession::release_control).await? {
+        ControlMessage::ReleaseControlResponse(response) => Ok(RdReleaseControlResult {
+            released: response.released,
+        }),
+        _ => Err(unexpected_control_answer()),
+    }
+}
+
+fn unexpected_control_answer() -> IpcError {
+    rd_error(
+        RD_CONNECT_FAILED,
+        "The remote host answered a different control request",
+    )
+}
+
+/// Sends a control ownership request and waits for the host's answer.
+async fn request_control(
+    entry: Arc<RdSession>,
+    send: fn(&ClientSession) -> Result<(), ferryx_rd_app::SessionError>,
+) -> Result<ControlMessage, IpcError> {
+    run_blocking(move || {
+        let answer = entry.shared.begin_control().ok_or_else(|| {
+            rd_error(
+                RD_CONNECT_FAILED,
+                "A control request is already waiting for the host",
+            )
+        })?;
+        if let Err(error) = send(&entry.session) {
+            entry.shared.clear_control();
+            return Err(match error {
+                ferryx_rd_app::SessionError::Unsupported => rd_error(
+                    RD_UNSUPPORTED,
+                    "The remote host does not support taking control",
+                ),
+                other => rd_error(RD_CONNECT_FAILED, other.to_string()),
+            });
+        }
+        answer
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .map_err(|error| {
+                entry.shared.clear_control();
+                rd_error(
+                    RD_CONNECT_FAILED,
+                    match error {
+                        std::sync::mpsc::RecvTimeoutError::Timeout => {
+                            "Timed out waiting for the host's answer"
+                        }
+                        std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                            "The remote desktop session ended before the host answered"
+                        }
+                    },
+                )
+            })
+    })
+    .await
 }
 
 pub async fn special_key(
@@ -2128,6 +2239,7 @@ mod tests {
             "viewportHeight": 1080,
             "audioMuted": true,
             "audioVolume": 0.25,
+            "shareGrantId": "ab12",
         }))
         .unwrap();
         assert_eq!(connect.playout_mode, Some(PlayoutMode::LatestWins));
@@ -2140,8 +2252,9 @@ mod tests {
             (connect.audio_muted, connect.audio_volume),
             (Some(true), Some(0.25))
         );
+        assert_eq!(connect.share_grant_id.as_deref(), Some("ab12"));
         let empty: RdConnectOptions = serde_json::from_value(serde_json::json!({})).unwrap();
-        assert!(empty.scale_mode.is_none());
+        assert!(empty.scale_mode.is_none() && empty.share_grant_id.is_none());
         let update: RdStreamOptionsUpdate =
             serde_json::from_value(serde_json::json!({ "codec": "h264", "scaleMode": "fit" }))
                 .unwrap();

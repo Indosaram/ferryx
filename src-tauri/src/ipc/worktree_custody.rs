@@ -4,7 +4,7 @@
 #[cfg(feature = "desktop")]
 use crate::ipc::{run_blocking, IpcError};
 #[cfg(feature = "desktop")]
-use crate::worktree::checkpoint::WorktreeCheckpoint;
+use crate::worktree::checkpoint::{RestoreCheckpointResult, WorktreeCheckpoint};
 #[cfg(feature = "desktop")]
 use crate::worktree::{RetirementPurgePreview, WorkspaceRegistry};
 #[cfg(feature = "desktop")]
@@ -43,7 +43,7 @@ pub async fn cmd_worktree_checkpoint_list(
 pub async fn cmd_worktree_checkpoint_restore(
     registry: State<'_, WorkspaceRegistry>,
     request: WorktreeCheckpointRefRequest,
-) -> Result<WorktreeCheckpoint, IpcError> {
+) -> Result<RestoreCheckpointResult, IpcError> {
     let registry = (*registry).clone();
     run_blocking(move || worktree_checkpoint_restore(&registry, &request)).await
 }

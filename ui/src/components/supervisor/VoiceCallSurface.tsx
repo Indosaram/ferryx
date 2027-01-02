@@ -62,6 +62,8 @@ export function VoiceCallSurface({
   port,
   livePort,
   threadId,
+  activeSessionRef,
+  activeSessionTitle,
   onConverse,
   onClose,
 }: {
@@ -71,6 +73,8 @@ export function VoiceCallSurface({
   port: VoiceCallPort | null;
   livePort?: LiveVoicePort | null;
   threadId?: string | null;
+  activeSessionRef?: string | null;
+  activeSessionTitle?: string | null;
   onConverse?: (text: string) => Promise<string>;
   onClose: () => void;
 }) {
@@ -105,6 +109,10 @@ export function VoiceCallSurface({
   const reconnectTargetRef = useRef<"live" | "turn" | null>(null);
   const clientRef = useRef(client);
   clientRef.current = client;
+  const activeSessionRefCurrent = useRef(activeSessionRef);
+  activeSessionRefCurrent.current = activeSessionRef;
+  const activeSessionTitleCurrent = useRef(activeSessionTitle);
+  activeSessionTitleCurrent.current = activeSessionTitle;
   const { dialogRef } = useModalDialog({ onEscape: onClose });
 
   const say = useCallback((who: Line["who"], text: string) => {
@@ -285,9 +293,13 @@ export function VoiceCallSurface({
   const connectLive = useCallback(async () => {
     if (!resolvedLivePort) return;
     try {
+      const sessionRef = activeSessionRefCurrent.current;
+      const sessionTitle = activeSessionTitleCurrent.current;
       const session = await resolvedLivePort.startSession({
         includePendingDecisions: true,
         ...(threadId ? { threadId } : {}),
+        ...(sessionRef ? { activeSessionRef: sessionRef } : {}),
+        ...(sessionTitle ? { activeSessionTitle: sessionTitle } : {}),
       });
       if (!alive.current) {
         void resolvedLivePort.stopSession(session.sessionId).catch(() => undefined);

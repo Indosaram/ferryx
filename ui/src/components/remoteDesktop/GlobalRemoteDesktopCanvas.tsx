@@ -368,6 +368,8 @@ export type GlobalRemoteDesktopCanvasProps = {
   onSelectHost: (hostId: string | null) => void;
   /** Puts a host in a pane beside the focused terminal; omitted where no pane tree exists. */
   onOpenBesideTerminal?: (hostId: string) => void;
+  /** Horizontal macOS traffic-light overhang (px) when the canvas sits directly beside the Activity Bar. */
+  trafficLightClearancePx?: number;
 };
 
 /**
@@ -381,6 +383,7 @@ export function GlobalRemoteDesktopCanvas({
   activeHostId,
   onSelectHost,
   onOpenBesideTerminal,
+  trafficLightClearancePx = 0,
 }: GlobalRemoteDesktopCanvasProps) {
   const state = useSyncExternalStore(remoteDesktopStore.subscribe, remoteDesktopStore.getState, remoteDesktopStore.getState);
   const sessions = useMemo(() => openRemoteDesktopSessions(state), [state]);
@@ -417,6 +420,7 @@ export function GlobalRemoteDesktopCanvas({
           tabs[nextIndex]?.click();
         }}
         className="flex h-11 min-w-0 shrink-0 items-center gap-1 overflow-x-auto border-b border-border bg-card px-2 md:h-titlebar"
+        style={trafficLightClearancePx > 0 ? { paddingLeft: `${trafficLightClearancePx + 8}px` } : undefined}
       >
         <button
           type="button"

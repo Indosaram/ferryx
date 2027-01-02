@@ -7,8 +7,11 @@ use crate::{
     WorktreeError, WorktreeIdentity, WorktreeManager,
 };
 use ferryx_daemon_client::daemon::protocol::DaemonResponse;
-use ferryx_foundation::ipc_error::IpcError;
+use ferryx_foundation::ipc_error::{IpcError, IpcErrorCode};
 use ferryx_foundation::ssh_prefix::is_remote;
+use ferryx_foundation::workspace_actions::{
+    load_workspace_actions, WorkspaceActionsError, WorkspaceActionsManifest,
+};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -71,6 +74,13 @@ pub struct WorktreeSettingsResponse {
     pub configured_prefix: Option<String>,
     /// The command typed into the first shell of every new worktree, if any.
     pub setup_command: Option<String>,
+    /// Whether automatic per-turn checkpoints are enabled for managed worktrees (`ferryx.worktree.autoTurnCheckpoints`).
+    #[serde(default = "default_auto_turn_checkpoints")]
+    pub auto_turn_checkpoints: bool,
+}
+
+fn default_auto_turn_checkpoints() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +92,10 @@ pub struct WorktreeSettingsSetRequest {
     /// `None` clears the stored setup command.
     #[serde(default)]
     pub setup_command: Option<String>,
+    /// Optional per-repository override for `ferryx.worktree.autoTurnCheckpoints`.
+    /// When omitted (`None`), the existing setting is preserved.
+    #[serde(default)]
+    pub auto_turn_checkpoints: Option<bool>,
 }
 
 fn worktree_settings_for(
@@ -98,6 +112,10 @@ fn worktree_settings_for(
             manager.repo_root(),
         ),
         setup_command: crate::naming::configured_setup_command(
+            manager.settings_path(),
+            manager.repo_root(),
+        ),
+        auto_turn_checkpoints: crate::naming::configured_auto_turn_checkpoints(
             manager.settings_path(),
             manager.repo_root(),
         ),
@@ -146,11 +164,12 @@ pub fn worktree_settings_set(
             "No Ferryx data directory; set FERRYX_DATA_DIR to store worktree settings",
         )
     })?;
-    crate::naming::write_repo_settings(
+    crate::naming::write_repo_settings_full(
         path,
         manager.repo_root(),
         request.branch_prefix.as_deref(),
         request.setup_command.as_deref(),
+        request.auto_turn_checkpoints,
     )
     .map_err(|error| IpcError::from(WorktreeError::Io(error)))?;
     Ok(worktree_settings_for(&request.workspace_id, &manager))
@@ -234,4 +253,113 @@ pub fn worktree_status_with_snapshot(
     let status = crate::git_status_porcelain(&canonical).map_err(IpcError::from)?;
     let changed = record_dirty_snapshot(canonical, status.is_dirty);
     Ok((status, changed))
+}
+
+fn map_workspace_actions_error(error: WorkspaceActionsError) -> IpcError {
+    let message = error.to_string();
+    let code = match error {
+        WorkspaceActionsError::InvalidRoot { .. }
+        | WorkspaceActionsError::NotRegularFile { .. } => IpcErrorCode::InvalidPath,
+        WorkspaceActionsError::PathEscape { .. } => IpcErrorCode::PathOutsideWorkspace,
+        WorkspaceActionsError::FileTooLarge { .. } => IpcErrorCode::PayloadTooLarge,
+        WorkspaceActionsError::InvalidJson { .. } => IpcErrorCode::ParseError,
+        WorkspaceActionsError::UnsupportedVersion { .. }
+        | WorkspaceActionsError::TooManyActions { .. }
+        | WorkspaceActionsError::DuplicateActionId { .. }
+        | WorkspaceActionsError::InvalidAction { .. } => IpcErrorCode::InvalidArgument,
+        WorkspaceActionsError::Io { .. } => IpcErrorCode::IoError,
+    };
+    IpcError::new(code, message)
+}
+
+/// Lists validated declarative workspace actions from `<root>/.ferryx/actions.json` for a
+/// registered local workspace or one of its validated worktrees. Remote/paired workspaces return
+/// an empty manifest. Actions are never executed here.
+pub fn workspace_actions_list(
+    registry: &WorkspaceRegistry,
+    workspace_id: &str,
+    worktree_path: Option<&str>,
+) -> Result<WorkspaceActionsManifest, IpcError> {
+    if is_remote(workspace_id) || workspace_id.starts_with("daemon:") {
+        return Ok(WorkspaceActionsManifest::empty(""));
+    }
+    WorkspaceRegistry::validate_workspace_id(workspace_id).map_err(IpcError::from)?;
+    let manager = registry.manager(workspace_id).map_err(IpcError::from)?;
+
+    let target_root = match worktree_path.map(str::trim).filter(|p| !p.is_empty()) {
+        None => manager.repo_root().to_path_buf(),
+        Some(raw) => {
+            let candidate = Path::new(raw);
+            match manager.canonical_allowed_path(candidate) {
+                Ok(canonical) => canonical,
+                Err(WorktreeError::PathOutsideWorkspace { .. }) => {
+                    // External Git worktrees registered for this repo live outside `repo_root`.
+                    let canonical = std::fs::canonicalize(candidate).map_err(|_| {
+                        IpcError::from(WorktreeError::PathOutsideWorkspace {
+                            path: candidate.to_path_buf(),
+                            root: manager.repo_root().to_path_buf(),
+                        })
+                    })?;
+                    let known = manager
+                        .list_worktrees()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|wt| std::fs::canonicalize(&wt.path).ok())
+                        .any(|wt_canonical| wt_canonical == canonical);
+                    if known {
+                        canonical
+                    } else {
+                        return Err(IpcError::from(WorktreeError::PathOutsideWorkspace {
+                            path: candidate.to_path_buf(),
+                            root: manager.repo_root().to_path_buf(),
+                        }));
+                    }
+                }
+                Err(error) => return Err(IpcError::from(error)),
+            }
+        }
+    };
+
+    load_workspace_actions(&target_root).map_err(map_workspace_actions_error)
+}
+
+#[cfg(test)]
+mod workspace_actions_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn lists_actions_for_registered_workspace_and_rejects_outside_worktree_path() {
+        let dir = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let actions_dir = dir.path().join(".ferryx");
+        std::fs::create_dir_all(&actions_dir).unwrap();
+        std::fs::write(
+            actions_dir.join("actions.json"),
+            r#"{"version":1,"actions":[{"id":"build","label":"Build","command":"cargo","args":["build"],"category":"dev"}]}"#,
+        )
+        .unwrap();
+
+        let registry = WorkspaceRegistry::new();
+        registry.register("ws-actions", dir.path()).unwrap();
+
+        let manifest = workspace_actions_list(&registry, "ws-actions", None).unwrap();
+        assert_eq!(manifest.actions.len(), 1);
+        assert_eq!(manifest.actions[0].id, "build");
+        assert!(manifest.actions[0].confirm);
+
+        let err = workspace_actions_list(
+            &registry,
+            "ws-actions",
+            Some(outside.path().to_str().unwrap()),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, IpcErrorCode::PathOutsideWorkspace);
+
+        // Remote/paired workspaces return empty manifest without error.
+        let remote = workspace_actions_list(&registry, "ssh:abc", None).unwrap();
+        assert!(remote.actions.is_empty());
+        let paired = workspace_actions_list(&registry, "daemon:host:ws", None).unwrap();
+        assert!(paired.actions.is_empty());
+    }
 }

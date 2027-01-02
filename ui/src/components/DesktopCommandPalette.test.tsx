@@ -421,4 +421,50 @@ describe("DesktopCommandPalette", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: /Restart pane/i }));
     expect(onRestartPane).toHaveBeenCalledWith("tab-2");
   });
+
+  it("lists declarative workspace actions and invokes onRunWorkspaceAction", () => {
+    const state = makeWorkspaceState();
+    const onRunWorkspaceAction = vi.fn();
+    const onClose = vi.fn();
+    const action = {
+      id: "lint-ui",
+      label: "Lint Frontend",
+      description: "Run ESLint on ui/src",
+      command: "bun",
+      args: ["run", "lint"],
+      cwdRelative: "ui",
+      confirm: true,
+      category: "lint" as const,
+    };
+
+    render(
+      <DesktopCommandPalette
+        open={true}
+        activityMode="worktrees"
+        projects={[activeProject]}
+        activeProject={activeProject}
+        state={state}
+        inactiveProjectWorktrees={{}}
+        activity={stubActivity}
+        inboxItems={[]}
+        workspaceActions={[action]}
+        onRunWorkspaceAction={onRunWorkspaceAction}
+        onSelectProject={vi.fn()}
+        onSelectWorktree={vi.fn()}
+        onSelectTab={vi.fn()}
+        onSelectActivityMode={vi.fn()}
+        onFocusInboxItem={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onClose={onClose}
+      />,
+    );
+
+    const dialog = screen.getByRole("dialog", { name: "Command palette" });
+    const input = within(dialog).getByRole("combobox");
+    fireEvent.change(input, { target: { value: "> Lint Frontend" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: /Lint Frontend/i }));
+
+    expect(onRunWorkspaceAction).toHaveBeenCalledWith(action);
+    expect(onClose).toHaveBeenCalled();
+  });
 });

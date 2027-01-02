@@ -3,7 +3,7 @@ name = "ferryx-core"
 version = "0.1.0"
 edition = "2021"
 description = "Pure cross-platform, FFI-free protocol and state-machine kernels for Ferryx"
-license = "SUL-1.0"
+license = "MIT"
 
 [features]
 default = ["serde"]

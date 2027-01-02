@@ -812,7 +812,10 @@ async fn execute_browser_ws_request(
     // Never allow local-only internal / editor / attach verbs over the remote agent socket.
     if matches!(
         tool,
-        ToolId::RemoteAttach | ToolId::OpenFile | ToolId::OpenInboundUrl
+        ToolId::RemoteAttach
+            | ToolId::OpenFile
+            | ToolId::OpenInboundUrl
+            | ToolId::OpenRemoteDesktopShare
     ) {
         record_audit(
             state,

@@ -43,6 +43,13 @@ import { defaultContentForTab, focusedPaneSessionId, getTabPaneLayout, normalize
 import { paneBroadcastStore, usePaneBroadcastSelection } from "../state/paneBroadcast";
 import { computeTerminalTabDisplay, type TerminalTabDisplay } from "../state/tabDisplay";
 import { isPairedWorkspaceId, isRemoteWorkspaceId } from "../lib/remoteProject";
+import {
+  openForwardedUrlInSplitBrowser,
+  remoteLocalhostForwardStore,
+  stopAndClearRemoteLocalhostForward,
+  usePaneLocalhostForwards,
+} from "../lib/remoteLocalhostForward";
+import { RemoteLocalhostForwardChips } from "./RemoteLocalhostForwardChip";
 import { isOpenElsewhere, paneHolder } from "../lib/recoveryReasonCopy";
 import { isLaunchableChatAgent } from "../lib/chatLaunchTypes";
 import { toast } from "./ui/sonner";
@@ -51,6 +58,13 @@ import { chatBindingNotice, chatBindingOf, isStandbyBackendSessionId, type ChatB
 import { formatPaneDebugInfo } from "../lib/paneDebugInfo";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { agentDisplayNameForType } from "../lib/agentTitle";
+import type {
+  DropToPtyDescriptor,
+  MidThreadSwitchRequest,
+  PaneExecutionMode,
+  StructuredTurnSummaryInput,
+  StructuredTurnUsage,
+} from "../lib/paneExecutionMode";
 import type { ComposerHarnessChoices } from "../remote/chat/composer/composerTypes";
 import { useShortcutOverrides, useShortcutPreset } from "../lib/shortcutOverrides";
 import { isMacShortcutPlatform, shortcutLabel } from "../lib/shortcuts";
@@ -242,6 +256,18 @@ export type RenderChatPaneArgs = {
   continuationHeld?: boolean;
   /** The other agents this chat's model picker can start beside it. */
   harnessChoices?: ComposerHarnessChoices;
+  /** Optional pane execution mode (`pty` default when absent). */
+  executionMode?: PaneExecutionMode;
+  /** Updates this pane's execution mode metadata (`pty` <-> `structured`). */
+  onExecutionModeChange?: (mode: PaneExecutionMode) => void;
+  /** Called when the user confirms a mid-thread harness/model switch in structured mode. */
+  onMidThreadSwitch?: (request: MidThreadSwitchRequest) => void | Promise<void>;
+  /** Called on one-click "Drop to raw terminal" with the resolved PTY resume/handoff descriptor. */
+  onDropToRawTerminal?: (descriptor: DropToPtyDescriptor) => void;
+  /** Optional cumulative structured session token/cost usage for the header pill. */
+  structuredUsage?: StructuredTurnUsage | null;
+  /** Optional recent turn excerpts used to seed the mid-thread handoff summary preview. */
+  structuredRecentTurns?: readonly StructuredTurnSummaryInput[];
 };
 
 export type RenderChatPane = (args: RenderChatPaneArgs) => React.ReactNode;
@@ -264,6 +290,7 @@ type PaneChatProps = {
   /** Open an external link from a chat turn or PR pill. */
   onOpenChatExternal?: (url: string) => void;
   onSetPaneView?: (tabId: string, leafId: string, view: PaneView) => void;
+  onSetSessionExecutionMode?: (sessionId: string, mode: PaneExecutionMode) => void;
   /** Supplied by the owner of the chat pane. Without it no pane enters chat view. */
   renderChatPane?: RenderChatPane;
   /** Opens/splits an agent chat pane beside a browser pane ("Ask Agent" in unified browser header). */
@@ -417,6 +444,7 @@ export function TerminalSplitView({
   onOpenChatFile,
   onOpenChatExternal,
   onSetPaneView,
+  onSetSessionExecutionMode,
   renderChatPane,
   onAskBrowserAgent,
   defaultAgentId,
@@ -748,6 +776,7 @@ export function TerminalSplitView({
     onOpenChatFile,
     onOpenChatExternal,
     onSetPaneView,
+    onSetSessionExecutionMode,
     renderChatPane,
     onAskBrowserAgent,
     defaultAgentId,
@@ -1088,6 +1117,7 @@ function TabGroupView({
   onOpenChatFile,
   onOpenChatExternal,
   onSetPaneView,
+  onSetSessionExecutionMode,
   renderChatPane,
   onAskBrowserAgent,
   defaultAgentId,
@@ -1391,6 +1421,7 @@ function TabGroupView({
                     onOpenChatFile={onOpenChatFile}
                     onOpenChatExternal={onOpenChatExternal}
                     onSetPaneView={onSetPaneView}
+                    onSetSessionExecutionMode={onSetSessionExecutionMode}
                     renderChatPane={renderChatPane}
                     agents={agents}
                     onSplitChat={onSplitChat}
@@ -1623,6 +1654,7 @@ function arePaneRendererPropsEqual(prev: PaneRendererProps, next: PaneRendererPr
     Boolean(prev.onCloseSearch) !== Boolean(next.onCloseSearch) ||
     Boolean(prev.renderChatPane) !== Boolean(next.renderChatPane) ||
     Boolean(prev.onSetPaneView) !== Boolean(next.onSetPaneView) ||
+    Boolean(prev.onSetSessionExecutionMode) !== Boolean(next.onSetSessionExecutionMode) ||
     prev.agents !== next.agents ||
     Boolean(prev.onSplitChat) !== Boolean(next.onSplitChat) ||
     Boolean(prev.onReconnectAgentSession) !== Boolean(next.onReconnectAgentSession) ||
@@ -1717,6 +1749,7 @@ const PaneRenderer = React.memo(function PaneBranch(props: PaneRendererProps) {
         onOpenChatFile={props.onOpenChatFile}
         onOpenChatExternal={props.onOpenChatExternal}
         onSetPaneView={props.onSetPaneView}
+        onSetSessionExecutionMode={props.onSetSessionExecutionMode}
         renderChatPane={props.renderChatPane}
         agents={props.agents}
         onSplitChat={props.onSplitChat}
@@ -1861,6 +1894,7 @@ function arePaneLeafPropsEqual(prev: PaneLeafViewProps, next: PaneLeafViewProps)
     Boolean(prev.renderChatPane) === Boolean(next.renderChatPane) &&
     Boolean(prev.onAskBrowserAgent) === Boolean(next.onAskBrowserAgent) &&
     Boolean(prev.onSetPaneView) === Boolean(next.onSetPaneView) &&
+    Boolean(prev.onSetSessionExecutionMode) === Boolean(next.onSetSessionExecutionMode) &&
     prev.agents === next.agents &&
     Boolean(prev.onSplitChat) === Boolean(next.onSplitChat) &&
     Boolean(prev.onReconnectAgentSession) === Boolean(next.onReconnectAgentSession) &&
@@ -1925,6 +1959,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
   onOpenChatFile,
   onOpenChatExternal,
   onSetPaneView,
+  onSetSessionExecutionMode,
   renderChatPane,
   agents,
   onSplitChat,
@@ -2166,7 +2201,18 @@ const PaneLeafView = React.memo(function PaneLeafView({
   // Browser and file panes merge the pane drag handle and pane controls into their single
   // unified top header instead of stacking a separate 20px strip above their own toolbar.
   const usesUnifiedPaneHeader = content.kind === "browser" || content.kind === "file";
-  const hasPermanentToolbar = content.kind !== "terminal" && !usesUnifiedPaneHeader;
+  const terminalForwardSessionKeys = React.useMemo(() => {
+    if (content.kind !== "terminal" || !session) return [];
+    const keys = [session.id];
+    if (session.backendSessionId && session.backendSessionId !== session.id) {
+      keys.push(session.backendSessionId);
+    }
+    return keys;
+  }, [content.kind, session]);
+  const visibleLocalhostForwards = usePaneLocalhostForwards(leafId, terminalForwardSessionKeys);
+  const hasPermanentToolbar =
+    (content.kind !== "terminal" && !usesUnifiedPaneHeader) ||
+    (content.kind === "terminal" && visibleLocalhostForwards.length > 0);
   const toolbarInset = hasPermanentToolbar ? PANE_TOOLBAR_PX : 0;
   const continuation = content.kind === "terminal"
     ? getContinuationAffordance(session, {
@@ -2502,7 +2548,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
               }
             }}
           >
-          <div className="flex items-center gap-0.5">
+          <div className="flex min-w-0 items-center gap-0.5">
           {content.kind === "terminal" ? (
             <IconButton
               label="Copy Debug Info"
@@ -2569,8 +2615,30 @@ const PaneLeafView = React.memo(function PaneLeafView({
               <RotateCcw className="size-3" />
             </IconButton>
           ) : null}
+          {content.kind === "terminal" && visibleLocalhostForwards.length > 0 ? (
+            <RemoteLocalhostForwardChips
+              forwards={visibleLocalhostForwards}
+              onOpenUrl={(forward) => {
+                void openForwardedUrlInSplitBrowser({
+                  url: forward.localUrl,
+                  tabId: tab.id,
+                  leafId,
+                }).catch((error: unknown) => {
+                  toast.error(plainError(error, "Could not open forwarded URL in browser.").text);
+                });
+              }}
+              onStop={async (forward) => {
+                try {
+                  await stopAndClearRemoteLocalhostForward(forward);
+                } catch (error) {
+                  toast.error(plainError(error, "Could not stop port forward.").text);
+                }
+              }}
+              onDismiss={(forwardId) => remoteLocalhostForwardStore.dismiss(leafId, forwardId)}
+            />
+          ) : null}
         </div>
-        <div className="ml-auto flex items-center gap-0.5">
+        <div className="ml-auto flex shrink-0 items-center gap-0.5">
           {onTogglePaneExpanded && !isOnlyLeaf ? (
             <IconButton
               label={isExpanded ? "Restore split view" : "Maximize pane"}
@@ -2773,6 +2841,10 @@ const PaneLeafView = React.memo(function PaneLeafView({
                         onContinueInNewPane: continuation ? continueInNewPane : undefined,
                         continuationHeld,
                         harnessChoices: chatHarnesses,
+                        executionMode: session.executionMode,
+                        onExecutionModeChange: onSetSessionExecutionMode
+                          ? (mode) => onSetSessionExecutionMode(session.id, mode)
+                          : undefined,
                       })}
                     </div>
                   ) : null}

@@ -85,6 +85,40 @@ pub(super) async fn refresh_cors_saved_host_origins(
     }
 }
 
+/// Names a paired host's share refusal. The client keeps a host's code and never its text.
+fn paired_share_refusal(error: &ferryx_paired_host_runtime::client::ClientError) -> (&str, String) {
+    if error.ambiguous || error.code == "OPERATION_OUTCOME_UNKNOWN" {
+        return (
+            "OPERATION_OUTCOME_UNKNOWN",
+            "the host may or may not have run this; check `rd share list` on it before trying again"
+                .into(),
+        );
+    }
+    match error.code.as_str() {
+        // The routes never answer 404 themselves: a host without them does.
+        "NOT_FOUND" => (
+            "RD_UNSUPPORTED",
+            "the paired host has no remote desktop shares; update Ferryx on that machine".into(),
+        ),
+        "RD_SHARE_REFUSED" => (
+            "RD_SHARE_REFUSED",
+            "the ticket is wrong, already used or expired, or its share has ended".into(),
+        ),
+        "RD_SHARE_LIMIT" => (
+            "RD_SHARE_LIMIT",
+            "that machine already has the most shares it can hold; revoke one first".into(),
+        ),
+        "RD_SHARE_RELAY_REQUIRED" => (
+            "RD_SHARE_RELAY_REQUIRED",
+            "a remote desktop share works only through the relay".into(),
+        ),
+        code => (
+            code,
+            format!("paired host remote desktop share request failed ({code})"),
+        ),
+    }
+}
+
 impl DaemonServer {
     /// Serves `RemoteDesktopHost{Get,Set,MicRefresh,Respond}`. The host may block (disk, capture probe,
     /// thread join), so every call runs on a blocking worker.
@@ -180,30 +214,9 @@ impl DaemonServer {
         op: crate::daemon::protocol::RdAgentOp,
     ) -> DaemonResponse {
         if let Some(host_ref) = host {
-            let known = match self.paired_hosts.list().await {
-                Ok(known) => known,
-                Err(error) => {
-                    return DaemonResponse::Error {
-                        code: Some("INVENTORY_INCOMPLETE".into()),
-                        message: format!(
-                            "the paired-host inventory could not be read: {} ({})",
-                            error.code, error.message
-                        ),
-                        details: None,
-                    };
-                }
-            };
-            let target = match ferryx_paired_host_runtime::host_ref::resolve_host(&known, &host_ref)
-            {
+            let target = match self.remote_desktop_target(&host_ref).await {
                 Ok(target) => target,
-                Err(miss) => {
-                    let details = miss.details();
-                    return DaemonResponse::Error {
-                        code: Some(miss.code.into()),
-                        message: miss.message,
-                        details,
-                    };
-                }
+                Err(refusal) => return *refusal,
             };
             let source_machine_id =
                 crate::remote::server::load_gateway_identity(Arc::clone(&self.remote_state))
@@ -292,7 +305,7 @@ impl DaemonServer {
                     Err(error) => DaemonResponse::Error {
                         code: Some(error.code.into()),
                         message: error.message,
-                        details: None,
+                        details: error.details.map(serde_json::Value::Object),
                     },
                 }
             }
@@ -306,6 +319,110 @@ impl DaemonServer {
                 }
             }
         }
+    }
+
+    /// The paired host a remote desktop request names.
+    async fn remote_desktop_target(
+        &self,
+        host_ref: &str,
+    ) -> Result<ferryx_paired_host_runtime::inventory::HostView, Box<DaemonResponse>> {
+        let known = self.paired_hosts.list().await.map_err(|error| {
+            Box::new(DaemonResponse::Error {
+                code: Some("INVENTORY_INCOMPLETE".into()),
+                message: format!(
+                    "the paired-host inventory could not be read: {} ({})",
+                    error.code, error.message
+                ),
+                details: None,
+            })
+        })?;
+        ferryx_paired_host_runtime::host_ref::resolve_host(&known, host_ref).map_err(|miss| {
+            let details = miss.details();
+            Box::new(DaemonResponse::Error {
+                code: Some(miss.code.into()),
+                message: miss.message,
+                details,
+            })
+        })
+    }
+
+    /// Serves `DaemonRequest::RemoteDesktopShare` on this desktop (`host: None`) or on a paired
+    /// host. Both take the wire bodies of the gateway's share routes.
+    pub(super) async fn handle_remote_desktop_share(
+        &self,
+        host: Option<String>,
+        op: crate::daemon::protocol::RdShareOp,
+    ) -> DaemonResponse {
+        use ferryx_paired_host_runtime::rd_share;
+        let refuse = |code: &str, message: String| DaemonResponse::Error {
+            code: Some(code.into()),
+            message,
+            details: None,
+        };
+        let body = match rd_share::encode(&op) {
+            Ok(body) => body,
+            Err(error) => return refuse("INVALID_REQUEST", error.to_string()),
+        };
+        let answer = if let Some(host_ref) = host {
+            let target = match self.remote_desktop_target(&host_ref).await {
+                Ok(target) => target,
+                Err(refusal) => return *refusal,
+            };
+            let answer = ferryx_paired_host_runtime::client::MachineClient::new()
+                .remote_desktop_share(
+                    &self.paired_hosts,
+                    target.host_id,
+                    target.generation,
+                    &op,
+                    body,
+                )
+                .await;
+            match answer {
+                Ok(answer) => answer,
+                Err(error) => {
+                    let (code, message) = paired_share_refusal(&error);
+                    return refuse(code, message);
+                }
+            }
+        } else {
+            match self.local_share_request(rd_share::action(&op), &body) {
+                Ok(answer) => answer,
+                Err((code, message)) => return refuse(code, message),
+            }
+        };
+        match rd_share::decode(&op, &answer) {
+            Ok(value) => DaemonResponse::RemoteDesktopShareOk { value },
+            Err(error) => refuse(
+                "INTERNAL_ERROR",
+                format!("invalid remote desktop share answer: {error}"),
+            ),
+        }
+    }
+
+    #[cfg(feature = "remote-desktop")]
+    fn local_share_request(
+        &self,
+        action: &str,
+        body: &[u8],
+    ) -> Result<Vec<u8>, (&'static str, String)> {
+        ferryx_remote_rd_gateway::owner_share_request(
+            &self.remote_state.remote_desktop,
+            action,
+            body,
+        )
+        .map_err(|error| (error.code, error.message))
+    }
+
+    #[cfg(not(feature = "remote-desktop"))]
+    fn local_share_request(
+        &self,
+        _action: &str,
+        _body: &[u8],
+    ) -> Result<Vec<u8>, (&'static str, String)> {
+        Err((
+            "RD_UNSUPPORTED",
+            "This Ferryx daemon was built without remote desktop support; pass `<host> rd share ...` to target a paired desktop host".into(),
+        ))
     }
 
     pub(super) fn sync_remote_output_demand(&self, session_id: &str) {

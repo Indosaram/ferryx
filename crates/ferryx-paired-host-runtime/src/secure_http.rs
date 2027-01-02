@@ -1525,6 +1525,25 @@ pub struct SecureTarget<'a> {
     pub session_kind: SessionKind,
 }
 
+impl<'a> SecureTarget<'a> {
+    fn stream_target(
+        &self,
+        kind: SessionKind,
+        deadline: tokio::time::Instant,
+        scope: CandidateScope,
+    ) -> StreamTarget<'a> {
+        StreamTarget {
+            attach: self.attach,
+            kind,
+            display_label: self.display_label,
+            ssh_host_id: self.ssh_host_id,
+            deadline,
+            scope,
+            past_offline_pause: false,
+        }
+    }
+}
+
 type Slot = Arc<tokio::sync::Mutex<Option<SecureHttpSession>>>;
 /// One shared session per host generation; requests on it are serialized by its lock.
 static SESSIONS: LazyLock<Mutex<HashMap<(String, u64), Slot>>> = LazyLock::new(Default::default);
@@ -1918,10 +1937,9 @@ fn maybe_spawn_direct_promotion(
     });
 }
 
-/// Promotes a live non-`Direct` mux (`Relay` or `SshForward`) onto the verified QUIC `Direct`
-/// route synchronously, coalescing concurrent callers (such as 38 paired terminal upgrades) onto
-/// one `FXMUX1` handshake.
-pub async fn promote_mux_to_direct(target: &SecureTarget<'_>) -> bool {
+/// Promotes a live non-`Direct` mux (`Relay` or `SshForward`) on `lane` onto the verified QUIC
+/// `Direct` route synchronously, coalescing concurrent callers onto one mux handshake.
+async fn promote_lane_to_direct(target: &SecureTarget<'_>, lane: MuxLane) -> bool {
     if super::direct_route::GLOBAL_DIRECT_ROUTES
         .origin_for(target.host_id)
         .is_none()
@@ -1932,7 +1950,7 @@ pub async fn promote_mux_to_direct(target: &SecureTarget<'_>) -> bool {
         host_id: target.host_id.to_owned(),
         generation: target.generation,
     };
-    match relay_mux::begin_or_wait_direct_promotion(MuxLane::Interactive, &key) {
+    match relay_mux::begin_or_wait_direct_promotion(lane, &key) {
         relay_mux::DirectPromotionAction::AlreadyDirect => true,
         relay_mux::DirectPromotionAction::NotNeeded | relay_mux::DirectPromotionAction::Backoff => {
             false
@@ -1940,7 +1958,7 @@ pub async fn promote_mux_to_direct(target: &SecureTarget<'_>) -> bool {
         relay_mux::DirectPromotionAction::Wait(mut rx) => {
             let deadline = tokio::time::Instant::now() + DIRECT_PROMOTE_BUDGET;
             let _ = tokio::time::timeout_at(deadline, rx.wait_for(|done| done.is_some())).await;
-            relay_mux::active_path(target.host_id) == Some(AttachPath::Direct)
+            relay_mux::active_path_in_lane(lane, target.host_id) == Some(AttachPath::Direct)
         }
         relay_mux::DirectPromotionAction::Dial(permit) => {
             let entry_epoch = super::direct_route::network_epoch();
@@ -1952,6 +1970,7 @@ pub async fn promote_mux_to_direct(target: &SecureTarget<'_>) -> bool {
                 tracing::info!(
                     host_id = %target.host_id,
                     generation = target.generation,
+                    ?lane,
                     path = ?promoted_path,
                     "promoted paired host mux to direct"
                 );
@@ -1959,6 +1978,20 @@ pub async fn promote_mux_to_direct(target: &SecureTarget<'_>) -> bool {
             promoted == Some(AttachPath::Direct)
         }
     }
+}
+
+/// Promotes the host's live interactive non-`Direct` mux onto the verified QUIC `Direct` route.
+pub async fn promote_mux_to_direct(target: &SecureTarget<'_>) -> bool {
+    promote_lane_to_direct(target, MuxLane::Interactive).await
+}
+
+/// Promotes whichever mux lane carries `path_and_query` (`Interactive` or `Bulk`) onto the
+/// verified QUIC `Direct` route.
+pub async fn promote_mux_to_direct_for_path(
+    target: &SecureTarget<'_>,
+    path_and_query: &str,
+) -> bool {
+    promote_lane_to_direct(target, mux_lane(path_and_query)).await
 }
 
 pub async fn mux_http_request(
@@ -2180,15 +2213,7 @@ pub async fn shared_request(
             target.relay_origin,
             target.bearer,
             target.machine_id,
-            StreamTarget {
-                attach: target.attach,
-                kind: SessionKind::Http,
-                display_label: "",
-                ssh_host_id: None,
-                deadline,
-                scope: CandidateScope::All,
-                past_offline_pause: false,
-            },
+            target.stream_target(SessionKind::Http, deadline, CandidateScope::All),
             target.published_origins,
         )
         .await
@@ -2228,6 +2253,42 @@ pub async fn shared_request(
     }
 }
 
+/// One request on a relay session of its own. The shared mux and legacy session may have taken a
+/// direct path, and the host tells a relayed device by the session that carried its request.
+pub async fn relay_request(
+    target: &SecureTarget<'_>,
+    method: &str,
+    path_and_query: &str,
+    headers: &[(&str, String)],
+    body: Option<&[u8]>,
+    limit: usize,
+    idempotent: bool,
+) -> Result<HttpResponse, ClientError> {
+    let mut session = establish_stream(
+        target.http,
+        Some(target.host_id),
+        target.relay_origin,
+        target.bearer,
+        target.machine_id,
+        StreamTarget {
+            attach: target.attach,
+            kind: target.session_kind,
+            display_label: "",
+            ssh_host_id: None,
+            deadline: establish_deadline(),
+            scope: CandidateScope::RelayOnly,
+            past_offline_pause: false,
+        },
+        &[],
+    )
+    .await?;
+    session
+        .request(method, path_and_query, headers, body, limit)
+        .await
+        .map(|(response, _)| response)
+        .map_err(|(error, reached)| transport_failure(error, reached, idempotent))
+}
+
 /// Opens a WebSocket to the machine's gateway inside the shared `FXMUX1` mux (or a fresh
 /// encrypted session for RemoteDesktop / legacy daemons). The bearer travels inside the tunnel,
 /// so no socket ticket is minted.
@@ -2236,7 +2297,7 @@ pub async fn open_secure_websocket(
     path_and_query: &str,
     config: WebSocketConfig,
 ) -> Result<PairedSocket, ClientError> {
-    open_secure_websocket_with_path(target, path_and_query, config)
+    open_secure_websocket_with_path(target, path_and_query, None, config)
         .await
         .map(|(socket, _)| socket)
 }
@@ -2282,9 +2343,12 @@ async fn upgrade_mux_websocket(
     .await
 }
 
+/// [`open_secure_websocket`] that also reports the path. `rd_share` names the remote desktop
+/// share the socket uses; the host serves a share only to a relay session, so it never goes direct.
 pub async fn open_secure_websocket_with_path(
     target: &SecureTarget<'_>,
     path_and_query: &str,
+    rd_share: Option<&str>,
     config: WebSocketConfig,
 ) -> Result<(PairedSocket, AttachPath), ClientError> {
     let invalid = || ClientError::local("INVALID_REQUEST");
@@ -2303,6 +2367,12 @@ pub async fn open_secure_websocket_with_path(
             CLIENT_BUILD_HEADER,
             CLIENT_BUILD.parse().map_err(|_| invalid())?,
         );
+        if let Some(share) = rd_share {
+            headers.insert(
+                super::client::RD_SHARE_HEADER,
+                share.parse().map_err(|_| invalid())?,
+            );
+        }
         request_typed_refusal(headers, path_and_query);
         Ok(request)
     };
@@ -2457,15 +2527,15 @@ pub async fn open_secure_websocket_with_path(
         target.relay_origin,
         target.bearer,
         target.machine_id,
-        StreamTarget {
-            attach: target.attach,
-            kind: target.session_kind,
-            display_label: target.display_label,
-            ssh_host_id: target.ssh_host_id,
+        target.stream_target(
+            target.session_kind,
             deadline,
-            scope: CandidateScope::All,
-            past_offline_pause: false,
-        },
+            if rd_share.is_some() {
+                CandidateScope::RelayOnly
+            } else {
+                CandidateScope::All
+            },
+        ),
         target.published_origins,
     )
     .await?;
@@ -3882,10 +3952,14 @@ mod tests {
             session_kind: SessionKind::Http,
         };
 
-        let (mut socket, path) =
-            open_secure_websocket_with_path(&target, "/api/v1/ws", WebSocketConfig::default())
-                .await
-                .expect("websocket must fall back to legacy E2E tunnel when mux channel closes");
+        let (mut socket, path) = open_secure_websocket_with_path(
+            &target,
+            "/api/v1/ws",
+            None,
+            WebSocketConfig::default(),
+        )
+        .await
+        .expect("websocket must fall back to legacy E2E tunnel when mux channel closes");
         assert_eq!(path, AttachPath::Relay);
         assert!(
             relay_allocs.load(std::sync::atomic::Ordering::SeqCst) >= 1,
@@ -3899,5 +3973,166 @@ mod tests {
         broken_mux_server.abort();
         relay_task.abort();
         gw_task.abort();
+    }
+
+    #[test]
+    fn secure_target_stream_target_preserves_ssh_fields() {
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let attach = HostAttach {
+            machine_attach_public_key: "pub-key".to_owned(),
+            enrollment_epoch: "1".to_owned(),
+        };
+        let target = SecureTarget {
+            http: &http,
+            host_id: "host-stream-target",
+            generation: 7,
+            relay_origin: "https://relay.example.com",
+            machine_id: "machine-stream-target",
+            display_label: "Workstation",
+            ssh_host_id: Some("ssh-workstation"),
+            attach: &attach,
+            bearer: "token",
+            published_origins: &[],
+            session_kind: SessionKind::Http,
+        };
+        let deadline = establish_deadline();
+        let stream = target.stream_target(SessionKind::Http, deadline, CandidateScope::All);
+        assert_eq!(stream.display_label, "Workstation");
+        assert_eq!(stream.ssh_host_id, Some("ssh-workstation"));
+        assert_eq!(stream.kind, SessionKind::Http);
+        assert_eq!(stream.scope, CandidateScope::All);
+        assert!(!stream.past_offline_pause);
+    }
+
+    #[tokio::test]
+    async fn promote_mux_to_direct_for_path_promotes_bulk_lane_for_bulk_routes() {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use ferryx_foundation::attach_identity::AttachIdentity;
+        use ferryx_remote_core::resume_pipe::ResumeOwner;
+        use ferryx_remote_core::session_transport::{
+            establish_session, serve_resumable_gateway, SessionTransport,
+        };
+
+        let host_id = "bulk-direct-promote-test-host";
+        let machine_id = "machine-bulk-direct-promote";
+        relay_mux::evict_host(host_id);
+        super::super::direct_route::GLOBAL_DIRECT_ROUTES.reset(host_id);
+
+        // Seed a live Relay mux on the Bulk lane (and none on Interactive).
+        let (bulk_relay, bulk_relay_srv) = ferryx_remote_core::test_support::make_mux_pair().await;
+        let _ = relay_mux::open_lane_channel_with(
+            MuxLane::Bulk,
+            MuxKey {
+                host_id: host_id.to_owned(),
+                generation: 1,
+            },
+            move || async move { Ok((bulk_relay, AttachPath::Relay.into())) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            relay_mux::active_path_in_lane(MuxLane::Bulk, host_id),
+            Some(AttachPath::Relay)
+        );
+
+        // Serve a local direct `/api/v1/attach` endpoint accepting resumable/plain mux handshakes.
+        let secret = x25519_dalek::StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let machine_identity = Arc::new(AttachIdentity {
+            public_key: STANDARD.encode(x25519_dalek::PublicKey::from(&secret).as_bytes()),
+            private_key: STANDARD.encode(secret.to_bytes()),
+        });
+        let gw_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let direct_app = axum::Router::new().route(
+            "/api/v1/attach",
+            axum::routing::get({
+                let identity = Arc::clone(&machine_identity);
+                move |ws: axum::extract::ws::WebSocketUpgrade| {
+                    let identity = Arc::clone(&identity);
+                    async move {
+                        ws.on_upgrade(move |socket| async move {
+                            let adapter =
+                                ferryx_remote_core::axum_ws::AxumWebSocketStream::new(socket);
+                            let Ok(SessionTransport::Attached { secure, device_key }) =
+                                establish_session(
+                                    adapter,
+                                    true,
+                                    Some(&identity),
+                                    machine_id,
+                                    super::super::attach::DIRECT_ATTACH_SESSION_ID,
+                                    "1",
+                                    |_| true,
+                                )
+                                .await
+                            else {
+                                return;
+                            };
+                            let owner = ResumeOwner {
+                                device_key,
+                                enrollment_epoch: "1".to_owned(),
+                            };
+                            let _ = serve_resumable_gateway(secure, owner, move || async move {
+                                tokio::net::TcpStream::connect(gw_addr).await
+                            })
+                            .await;
+                        })
+                    }
+                }
+            }),
+        );
+        let direct_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct_origin = format!("http://{}", direct_listener.local_addr().unwrap());
+        let direct_task =
+            tokio::spawn(async move { axum::serve(direct_listener, direct_app).await });
+
+        // Publish the direct route so `clear_promote_backoff_for` opens the promotion window.
+        let now = std::time::Instant::now();
+        let epoch = super::super::direct_route::GLOBAL_DIRECT_ROUTES
+            .begin_attempt(host_id, now)
+            .unwrap();
+        assert!(super::super::direct_route::GLOBAL_DIRECT_ROUTES.publish(
+            host_id,
+            epoch,
+            direct_origin,
+            super::super::direct_route::DirectGuard::default(),
+        ));
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let attach = HostAttach {
+            machine_attach_public_key: machine_identity.public_key.clone(),
+            enrollment_epoch: "1".to_owned(),
+        };
+        let target = SecureTarget {
+            http: &http,
+            host_id,
+            generation: 1,
+            relay_origin: "https://relay.invalid",
+            machine_id,
+            display_label: "bulk-host",
+            ssh_host_id: None,
+            attach: &attach,
+            bearer: "token",
+            published_origins: &[],
+            session_kind: SessionKind::Http,
+        };
+
+        assert!(
+            promote_mux_to_direct_for_path(&target, "/api/v1/exec/stream").await,
+            "bulk stream path must promote the Bulk lane onto Direct"
+        );
+        assert_eq!(
+            relay_mux::active_path_in_lane(MuxLane::Bulk, host_id),
+            Some(AttachPath::Direct)
+        );
+        assert_eq!(
+            relay_mux::active_path_in_lane(MuxLane::Interactive, host_id),
+            None
+        );
+
+        relay_mux::evict_host(host_id);
+        super::super::direct_route::GLOBAL_DIRECT_ROUTES.reset(host_id);
+        bulk_relay_srv.abort();
+        direct_task.abort();
+        drop(gw_listener);
     }
 }

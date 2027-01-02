@@ -1,6 +1,7 @@
 //! Cross-platform ferryx-rd client orchestration.
 
 mod abr;
+pub mod agent_error;
 pub mod agent_input;
 #[cfg(feature = "agent")]
 pub mod agent_server;
@@ -27,8 +28,10 @@ mod receiver_stats;
 #[cfg(feature = "maho-relay")]
 pub mod relay;
 mod session;
+pub mod share_grant;
 
 pub use abr::*;
+pub use agent_error::*;
 pub use agent_input::*;
 #[cfg(feature = "agent")]
 pub use agent_server::*;

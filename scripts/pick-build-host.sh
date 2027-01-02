@@ -299,7 +299,7 @@ while read -r h transport target f4 f5 _rest; do
   # would shift every floor past the fourth, and a roster line may repeat them
   # for clarity. `_rest` is never re-split by read, so it stays one field.
   fx_roster_fields ${f4:-} ${f5:-} ${_rest:-}
-  md=$MD; mr=$MR; prio=$PRIO; nslots=$SLOTS
+  md=$MD; mr=$MR; prio=$PRIO; nslots=$SLOTS; lram=$RAM_GB
   # MIN_FREE_GB may be 32.5 or 32G, so awk compares it, and only after +0: without that a value
   # with a unit is compared as text, where 9 is more than 32G.
   [ "$RAM_FLOOR" -eq 0 ] || mr=$(awk -v m="$mr" -v f="$RAM_FLOOR" 'BEGIN{print (m+0>f+0)?m+0:f}')
@@ -312,8 +312,16 @@ while read -r h transport target f4 f5 _rest; do
     continue
   fi
   if [ "$RAM_FLOOR" -gt 0 ] && [ "$transport" = cloud ]; then
-    echo "$h: cloud line skipped (box RAM is not probed; FERRYX_BUILD_RAM_FLOOR_GB=$RAM_FLOOR)" >&2
-    continue
+    # A cloud box's RAM is not probed; the roster's ram=<n> states it. A line with a big
+    # enough stated RAM passes the floor; one without ram= is skipped as before.
+    if [ -z "$lram" ]; then
+      echo "$h: cloud line skipped (box RAM is not probed; add ram=<n> to the line; FERRYX_BUILD_RAM_FLOOR_GB=$RAM_FLOOR)" >&2
+      continue
+    fi
+    if [ "$lram" -lt "$RAM_FLOOR" ]; then
+      echo "$h: cloud line skipped (ram=${lram}G < floor ${RAM_FLOOR}G)" >&2
+      continue
+    fi
   fi
   # The OS filter: the cheap answers (os= field, transport) here, a relay probe only
   # once the host is known to have a free slot.

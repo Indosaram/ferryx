@@ -57,6 +57,7 @@ pub const CLI_GROUPS: &[&str] = &[
     "rd",
     "notify",
     "agent-accounts",
+    "worktree",
 ];
 
 /// A positional argument.
@@ -1410,6 +1411,33 @@ pub const CATALOG: &[Command] = &[
                 &[],
                 &[enum_value!("--outcome", &["completed", "cancelled"]), HOST, JSON],
             ),
+            sub!(
+                "share issue",
+                &[],
+                &[
+                    req_enum_value!("--scope", &["watch", "control"]),
+                    required!("--ttl"),
+                    value!("--label"),
+                    HOST,
+                    JSON,
+                ],
+            ),
+            sub!("share list", &[], &[HOST, JSON]),
+            sub!(
+                "share revoke",
+                &[arg!("share-id", "string")],
+                &[HOST, JSON],
+            ),
+            sub!(
+                "share join",
+                &[arg!("link-or-ticket", "string")],
+                &[switch!("--open"), HOST, JSON],
+            ),
+            sub!(
+                "share open",
+                &[arg!("share-id", "string")],
+                &[HOST, JSON],
+            ),
             sub!("disconnect", &[], &[HOST, JSON]),
             sub!("mcp", &[], &[HOST]),
             sub!("mcp status", &[], &[JSON]),
@@ -1456,6 +1484,38 @@ pub const CATALOG: &[Command] = &[
             ("2", "usage error"),
             ("3", "paired host not found"),
             ("4", "refused or unauthorized"),
+        ],
+    },
+    Command {
+        name: "worktree",
+        summary: "Create, list, safely restore, and delete anchored Git worktree checkpoints",
+        output: "text or json (--json)",
+        subcommands: &[
+            sub!(
+                "checkpoint create",
+                &[opt_arg!("label", "string")],
+                &[value!("--label"), value!("--path"), value!("--worktree-path"), JSON],
+            ),
+            sub!(
+                "checkpoint list",
+                &[],
+                &[value!("--path"), value!("--worktree-path"), JSON],
+            ),
+            sub!(
+                "checkpoint restore",
+                &[arg!("ref-or-id", "checkpoint ref or id")],
+                &[value!("--ref"), value!("--path"), value!("--worktree-path"), JSON],
+            ),
+            sub!(
+                "checkpoint delete",
+                &[arg!("ref-or-id", "checkpoint ref or id")],
+                &[value!("--ref"), value!("--path"), value!("--worktree-path"), JSON],
+            ),
+        ],
+        exit_codes: &[
+            ("0", "ok"),
+            ("1", "git or filesystem failure"),
+            ("2", "invalid request, path, or checkpoint ref"),
         ],
     },
 ];
@@ -1566,6 +1626,18 @@ fn subcommand_description(group: &str, sub: &str, group_summary: &str) -> String
         ("notify", "diag") => {
             "Inspect desktop notification permissions, identity, settings, and events"
         }
+        ("worktree", "checkpoint create") => {
+            "Capture the current worktree state into an anchored, GC-safe checkpoint without touching .git/index"
+        }
+        ("worktree", "checkpoint list") => {
+            "List checkpoints anchored for this worktree checkout, newest first"
+        }
+        ("worktree", "checkpoint restore") => {
+            "Restore a worktree checkpoint after automatically saving an auto-pre-restore safety snapshot"
+        }
+        ("worktree", "checkpoint delete") => {
+            "Delete a checkpoint ref owned by this worktree checkout"
+        }
         _ => "",
     };
     if !specific.is_empty() {
@@ -1622,6 +1694,12 @@ fn command_examples(group: &str) -> &'static [&'static str] {
         ],
         "run" => &["ferryx-cli run --window heavy --timeout 120 -- cargo check"],
         "notify" => &["ferryx-cli notify diag --json"],
+        "worktree" => &[
+            "ferryx-cli worktree checkpoint create --label \"before refactor\" --json",
+            "ferryx-cli worktree checkpoint list --json",
+            "ferryx-cli worktree checkpoint restore <checkpoint-id> --json",
+            "ferryx-cli worktree checkpoint delete <checkpoint-id> --json",
+        ],
         _ => &[],
     }
 }

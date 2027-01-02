@@ -112,7 +112,7 @@ export const PURE_RUST_CRATES = new Set([
   "ferryx-hub-proto", "ferryx-hub-sync", "ferryx-hub-voice", "ferryx-mail", "ferryx-mail-core",
   "ferryx-mail-proto", "ferryx-mobile-ffi", "ferryx-notify", "ferryx-paired-host", "ferryx-power",
   "ferryx-ptykeeper", "ferryx-relay", "ferryx-remote-chat", "ferryx-remote-core",
-  "ferryx-remote-push", "ferryx-terminal-types", "ferryx-theme", "fxsh", "keyferryx", "keyferryx-core", "session-core",
+  "ferryx-remote-push", "ferryx-terminal-types", "ferryx-theme", "fxsh", "session-core",
 ]);
 
 export const VT_RUST_CRATES = new Set([
@@ -478,14 +478,13 @@ export function verdict(jobs, { sha, shards, results, integration = [], leftover
   return { problems: [...problems, ...(leftovers ?? [])], lib, itests, moves, unstable, knownFailures };
 }
 
-export const hostEnv = (env = {}) => {
+export const hostEnv = (env = {}, ramFloorGb = HOST_RAM_FLOOR_GB) => {
   const raw = typeof env?.FERRYX_BUILD_RAM_FLOOR_GB === "string" ? env.FERRYX_BUILD_RAM_FLOOR_GB.trim() : "";
-  return {
-    ...env,
-    FERRYX_BUILD_NO_CLOUD: "1",
-    FERRYX_BUILD_NO_METERED: "1",
-    FERRYX_BUILD_RAM_FLOOR_GB: /^[1-9][0-9]*$/.test(raw) ? raw : HOST_RAM_FLOOR_GB,
-  };
+  const floor = /^[1-9][0-9]*$/.test(raw) ? raw : ramFloorGb;
+  const out = { ...env, FERRYX_BUILD_RAM_FLOOR_GB: floor };
+  if (!("FERRYX_BUILD_NO_CLOUD" in env)) out.FERRYX_BUILD_NO_CLOUD = "1";
+  if (!("FERRYX_BUILD_NO_METERED" in env)) out.FERRYX_BUILD_NO_METERED = "1";
+  return out;
 };
 
 // The environment as the caller gave it: machines and tools we start never get the provider keys.
@@ -776,6 +775,10 @@ function stopHost(p) {
   p.exited.then(() => clearInterval(again));
 }
 
+const CRATE_TEST_FLOOR_GB = "4";
+export const batchFloor = batch =>
+  batch[0]?.kind === "shard" ? HOST_RAM_FLOOR_GB : batch.every(j => j.kind === "cmd") ? CRATE_TEST_FLOOR_GB : HOST_RAM_FLOOR_GB;
+
 export async function onHost(batch, ctx, slug, xeno = false, signal) {
   const work = batch[0].kind === "shard" ? { shards: ctx.shards, index: batch.map(j => j.index) } : { jobs: batch };
   const script = hostScript({ sha: ctx.sha, slug, deadline: ctx.deadline, ...work });
@@ -790,7 +793,8 @@ export async function onHost(batch, ctx, slug, xeno = false, signal) {
     writeFileSync(join(project, "fleet.sh"), xenoSetup(ctx.sha) + script);
     argv = ["box", "exec", "--path", project, "--project", "ferryx-fleet", "--platform", "ios", "--no-secrets", "--no-session", "--no-save", "--timeout", "120", "--", "bash", "fleet.sh"];
   }
-  const p = Bun.spawn(["bash", "-c", 'exec "$@" >"$0" 2>&1', log, ...argv], { env: hostEnv(childEnv), detached: true });
+  const floor = batchFloor(batch);
+  const p = Bun.spawn(["bash", "-c", 'exec "$@" >"$0" 2>&1', log, ...argv], { env: hostEnv(childEnv, floor), detached: true });
   if (xeno) xenoRuns.add(p);
   ctx.procs?.add(p);
   signal?.addEventListener("abort", () => stopHost(p), { once: true });

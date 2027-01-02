@@ -49,6 +49,9 @@ pub struct WorkerControlEndpoint {
 pub struct WorkerControlSession {
     pub session_id: String,
     pub client_name: String,
+    /// Whether this guest took control, which leaves every other one view-only.
+    #[serde(default)]
+    pub in_control: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,6 +123,8 @@ pub enum WorkerControlOp {
     },
     /// Probes the virtual microphone again after it was installed or removed.
     RefreshMic,
+    /// Takes control back for the local user: nobody owns input and every session ends.
+    RevokeAllControl,
     EnsurePairing {
         #[serde(rename = "pairingId")]
         pairing_id: String,
@@ -363,6 +368,12 @@ fn dispatch(ctx: &ServerContext, op: WorkerControlOp) -> WireResponse {
                 payload: WorkerControlPayload::Status(snapshot(ctx)),
             }
         }
+        WorkerControlOp::RevokeAllControl => {
+            ctx.registry.revoke_all_control();
+            WireResponse::Ok {
+                payload: WorkerControlPayload::Status(snapshot(ctx)),
+            }
+        }
         WorkerControlOp::EnsurePairing {
             pairing_id,
             device_name,
@@ -419,11 +430,13 @@ fn dispatch(ctx: &ServerContext, op: WorkerControlOp) -> WireResponse {
 }
 
 fn snapshot(ctx: &ServerContext) -> WorkerControlStatus {
+    let owner = ctx.registry.control_owner().map(|owner| owner.id);
     let sessions = ctx
         .registry
         .sessions()
         .into_iter()
         .map(|session| WorkerControlSession {
+            in_control: owner.as_deref() == Some(session.id.as_str()),
             session_id: session.id,
             client_name: session.name,
         })
@@ -543,6 +556,19 @@ impl WorkerControlClient {
             _ => Err(WorkerControlError {
                 code: "PROTOCOL_ERROR".into(),
                 message: "unexpected response to refresh_mic request".into(),
+            }),
+        }
+    }
+
+    /// Ends every session and frees control; a worker that predates it answers `BAD_REQUEST`.
+    pub fn revoke_all_control(
+        endpoint: &WorkerControlEndpoint,
+    ) -> Result<WorkerControlStatus, WorkerControlError> {
+        match Self::call(endpoint, WorkerControlOp::RevokeAllControl)? {
+            WorkerControlPayload::Status(status) => Ok(status),
+            _ => Err(WorkerControlError {
+                code: "PROTOCOL_ERROR".into(),
+                message: "unexpected response to revoke_all_control request".into(),
             }),
         }
     }
@@ -801,6 +827,26 @@ mod tests {
             refreshed.mic.expect("mic status").sink,
             ferryx_rd_proto::MicSinkState::Ready as u8
         );
+
+        let (guard, commands) = registry.join(
+            crate::guests::GuestSession {
+                id: "guest".into(),
+                pairing_id: "guest".into(),
+                name: "guest".into(),
+                peer: "127.0.0.1:1".parse().unwrap(),
+                trust: PairingTrust::Owner,
+                connected_at: std::time::Instant::now(),
+            },
+            true,
+        );
+        let owned = WorkerControlClient::status(&endpoint).expect("status");
+        assert!(owned.sessions[0].in_control);
+        let revoked = WorkerControlClient::revoke_all_control(&endpoint).expect("revoke all");
+        assert!(!revoked.sessions[0].in_control);
+        assert!(commands
+            .try_iter()
+            .any(|command| matches!(command, crate::guests::GuestCommand::End(_))));
+        drop(guard);
 
         let first = WorkerControlClient::ensure_pairing(&endpoint, "FERRYX-TEST1", "MacBook Air")
             .expect("pair first");

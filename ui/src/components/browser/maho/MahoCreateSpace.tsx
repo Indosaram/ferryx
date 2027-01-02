@@ -1,28 +1,28 @@
-import { ChevronDown, Plus, Sparkles } from "lucide-react";
+import { ChevronDown, Plus } from "lucide-react";
 import { useState } from "react";
 import { supportedBrowserProfiles, useBrowserSettings } from "../../../lib/browserSettings";
 import { SPACE_IDENTITY_ICONS, type BrowserStore } from "../../../state/browserStore";
 import { ErrorNote } from "../../ui/ErrorNote";
-import { DEFAULT_SPACE_PRESET_ID, SPACE_PRESETS } from "./mahoSpacePalette";
 import { MahoSpaceIdentity } from "./MahoSpaceIdentity";
 
 export function MahoCreateSpace({ store, onDone }: { store: BrowserStore; onDone: () => void }) {
   const { settings } = useBrowserSettings();
   const [name, setName] = useState("");
   const [icon, setIcon] = useState<string>();
-  const [color, setColor] = useState(SPACE_PRESETS.find((preset) => preset.id === DEFAULT_SPACE_PRESET_ID)!.hex);
   const [profileId, setProfileId] = useState(settings.defaultProfileId);
   const [pickingIcon, setPickingIcon] = useState(false);
   const [error, setError] = useState<string | null>(null);
   return (
     <form className="maho-create-space-pane" role="dialog" aria-label="Create Space" data-maho-nonmodal="" onSubmit={(event) => {
       event.preventDefault();
-      const result = store.createSpace({ name, color, icon, profileId });
+      const result = store.createSpace({ name, icon, profileId });
       if (!result.ok) { setError("Couldn't create the Space. Enter a name and try again."); return; }
       store.setActiveSpace(result.value.id);
       onDone();
     }}>
-      <div className="maho-create-space-pane__hero" aria-hidden="true"><Sparkles /></div>
+      <div className="maho-create-space-pane__badge" aria-hidden="true">
+        <MahoSpaceIdentity icon={icon} fallback="Globe" />
+      </div>
       <h2>Create a Space</h2>
       <p>Separate your tabs for life, work, projects, and more.</p>
       <div className="maho-create-space-pane__name">
@@ -40,7 +40,6 @@ export function MahoCreateSpace({ store, onDone }: { store: BrowserStore; onDone
           <ChevronDown className="maho-create-space-pane__select-chevron" aria-hidden="true" />
         </span>
       </label>
-      <fieldset><legend>Choose a Theme</legend><div className="maho-space-colors" role="group" aria-label="Space color">{SPACE_PRESETS.map((preset) => <button type="button" key={preset.id} className="maho-space-colors__swatch" aria-label={preset.label} aria-pressed={color === preset.hex} style={{ backgroundColor: preset.hex }} onClick={() => setColor(preset.hex)} />)}</div></fieldset>
       <div className="maho-create-space-pane__bottom">
         {error ? <ErrorNote error={error} /> : null}
         <button type="submit" disabled={!name.trim()}>Create</button>

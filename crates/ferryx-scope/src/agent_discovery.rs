@@ -957,6 +957,52 @@ fn lsof_session_id(pid: u32, _agent_type: &str) -> Option<String> {
     None
 }
 
+/// Returns the session id only when every matched open path belongs to one conversation.
+/// Multiple distinct session ids open on the same process are ambiguous and return `None`.
+#[cfg(any(not(windows), test))]
+fn unique_session_id_from_paths<S: AsRef<str>>(
+    agent_type: &str,
+    paths: impl IntoIterator<Item = S>,
+) -> Option<String> {
+    let mut found: Option<String> = None;
+    let mut antigravity_dbs: HashMap<PathBuf, Option<rusqlite::Connection>> = HashMap::new();
+    for path in paths {
+        let raw_path = path.as_ref();
+        let id = if agent_type == "antigravity" {
+            let normalized = raw_path.replace('\\', "/");
+            let Some((store_root, raw_id)) =
+                antigravity_store_and_session_id_from_path(&normalized)
+            else {
+                continue;
+            };
+            // Subagents and workers run inside the parent `agy` process and often hold only child
+            // conversation DBs open while the parent DB is closed; resolve each handle to its
+            // top-level root conversation so discovery never binds a child session to the pane.
+            let conn = antigravity_dbs
+                .entry(store_root.clone())
+                .or_insert_with(|| open_antigravity_summaries_db(&store_root));
+            match conn.as_ref() {
+                Some(conn) => match resolve_antigravity_root_in_db(conn, &raw_id) {
+                    Some(root_id) => root_id,
+                    None => continue,
+                },
+                None => raw_id,
+            }
+        } else {
+            let Some(id) = extract_session_id_from_path(agent_type, raw_path) else {
+                continue;
+            };
+            id
+        };
+        match &found {
+            Some(existing) if existing != &id => return None,
+            Some(_) => {}
+            None => found = Some(id),
+        }
+    }
+    found
+}
+
 #[cfg(not(windows))]
 fn lsof_session_id(pid: u32, agent_type: &str) -> Option<String> {
     // Linux can name a process's open files without lsof, which minimal hosts (Arch, containers)
@@ -980,20 +1026,21 @@ fn lsof_session_id(pid: u32, agent_type: &str) -> Option<String> {
             "-Fn",
         ]),
     )?;
-    String::from_utf8(stdout)
-        .ok()?
-        .lines()
-        .filter_map(|line| line.strip_prefix('n'))
-        .find_map(|path| extract_session_id_from_path(agent_type, path))
+    let stdout = String::from_utf8(stdout).ok()?;
+    unique_session_id_from_paths(
+        agent_type,
+        stdout.lines().filter_map(|line| line.strip_prefix('n')),
+    )
 }
 
 /// The session named by any open file of a process, read from its `/proc/<pid>/fd` symlinks.
 #[cfg(any(target_os = "linux", all(test, unix)))]
 fn proc_fd_session_id(fd_dir: &std::path::Path, agent_type: &str) -> Option<String> {
-    std::fs::read_dir(fd_dir)
+    let targets = std::fs::read_dir(fd_dir)
         .ok()?
         .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
-        .find_map(|target| extract_session_id_from_path(agent_type, &target.to_string_lossy()))
+        .map(|target| target.to_string_lossy().into_owned());
+    unique_session_id_from_paths(agent_type, targets)
 }
 
 pub fn extract_session_id_from_path(agent_type: &str, path: &str) -> Option<String> {
@@ -1269,6 +1316,170 @@ pub fn antigravity_transcript(home: &std::path::Path, id: &str) -> Option<PathBu
     path.is_file().then_some(path)
 }
 
+const ANTIGRAVITY_STORE_MARKER: &str = "/.gemini/antigravity-cli/";
+#[cfg(any(not(windows), test))]
+const ANTIGRAVITY_MAX_ANCESTOR_HOPS: usize = 16;
+
+/// Extracts the `<home>/.gemini/antigravity-cli` store root from a path inside it.
+pub(crate) fn antigravity_store_root_from_path(path: &str) -> Option<PathBuf> {
+    let normalized = path.replace('\\', "/");
+    let idx = normalized.find(ANTIGRAVITY_STORE_MARKER)?;
+    Some(PathBuf::from(
+        &normalized[..idx + ANTIGRAVITY_STORE_MARKER.len() - 1],
+    ))
+}
+
+fn antigravity_store_and_session_id_from_path(normalized: &str) -> Option<(PathBuf, String)> {
+    let store_root = antigravity_store_root_from_path(normalized)?;
+    if let Some(parts) =
+        components_after_marker(normalized, "/.gemini/antigravity-cli/conversations/")
+    {
+        if let [file] = parts.as_slice() {
+            let id = file
+                .strip_suffix(".db-wal")
+                .or_else(|| file.strip_suffix(".db-shm"))
+                .or_else(|| file.strip_suffix(".db"))?;
+            return is_valid_uuid(id).then(|| (store_root, id.to_string()));
+        }
+        return None;
+    }
+    let parts = components_after_marker(normalized, "/.gemini/antigravity-cli/brain/")?;
+    match parts.as_slice() {
+        [id, ".system_generated", "logs", "transcript_full.jsonl"] if is_valid_uuid(id) => {
+            Some((store_root, (*id).to_string()))
+        }
+        _ => None,
+    }
+}
+
+fn open_antigravity_summaries_db(store_root: &Path) -> Option<rusqlite::Connection> {
+    let db_path = store_root.join("conversation_summaries.db");
+    if !db_path.is_file() {
+        return None;
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(50));
+    Some(conn)
+}
+
+enum AntigravitySummaryRow {
+    Missing,
+    Found {
+        parent_id: Option<String>,
+        spawner_id: Option<String>,
+        non_top_level: bool,
+    },
+}
+
+fn query_antigravity_summary_row(conn: &rusqlite::Connection, id: &str) -> AntigravitySummaryRow {
+    let full = conn.query_row(
+        "SELECT parent_conversation_id, spawner_conversation_id, CAST(non_top_level AS INTEGER) \
+         FROM conversation_summaries WHERE conversation_id = ?1",
+        [id],
+        |row| {
+            let parent: Option<String> = row.get(0)?;
+            let spawner: Option<String> = row.get(1)?;
+            let non_top: i64 = row.get::<_, Option<i64>>(2)?.unwrap_or(0);
+            Ok((parent, spawner, non_top != 0))
+        },
+    );
+    match full {
+        Ok((parent, spawner, non_top_level)) => AntigravitySummaryRow::Found {
+            parent_id: parent
+                .filter(|s| is_valid_uuid(s))
+                .map(|s| s.trim().to_string()),
+            spawner_id: spawner
+                .filter(|s| is_valid_uuid(s))
+                .map(|s| s.trim().to_string()),
+            non_top_level,
+        },
+        Err(rusqlite::Error::QueryReturnedNoRows) => AntigravitySummaryRow::Missing,
+        Err(_) => {
+            // Older `conversation_summaries.db` schemas only carry `parent_conversation_id`.
+            match conn.query_row(
+                "SELECT parent_conversation_id FROM conversation_summaries WHERE conversation_id = ?1",
+                [id],
+                |row| row.get::<_, Option<String>>(0),
+            ) {
+                Ok(parent) => AntigravitySummaryRow::Found {
+                    parent_id: parent
+                        .filter(|s| is_valid_uuid(s))
+                        .map(|s| s.trim().to_string()),
+                    spawner_id: None,
+                    non_top_level: false,
+                },
+                Err(_) => AntigravitySummaryRow::Missing,
+            }
+        }
+    }
+}
+
+/// Walks `parent_conversation_id` / `spawner_conversation_id` links up to the top-level root
+/// conversation. Returns `None` for orphan `non_top_level` conversations or cycles.
+#[cfg(any(not(windows), test))]
+fn resolve_antigravity_root_in_db(conn: &rusqlite::Connection, id: &str) -> Option<String> {
+    let mut current = id.trim().to_string();
+    let mut visited = HashSet::new();
+    for _ in 0..ANTIGRAVITY_MAX_ANCESTOR_HOPS {
+        if !visited.insert(current.clone()) {
+            return None;
+        }
+        match query_antigravity_summary_row(conn, &current) {
+            AntigravitySummaryRow::Missing => return Some(current),
+            AntigravitySummaryRow::Found {
+                parent_id,
+                spawner_id,
+                non_top_level,
+            } => {
+                let ancestor = parent_id
+                    .filter(|p| p != &current)
+                    .or_else(|| spawner_id.filter(|s| s != &current));
+                if let Some(next) = ancestor {
+                    current = next;
+                    continue;
+                }
+                if non_top_level {
+                    return None;
+                }
+                return Some(current);
+            }
+        }
+    }
+    None
+}
+
+/// Whether `conversation_id` is recorded as a child (subagent / workflow / swarm worker) in
+/// `<store_root>/conversation_summaries.db`. Returns `false` when the index is absent or does not
+/// classify the conversation as non-top-level.
+pub(crate) fn antigravity_is_child_conversation_in_store(
+    store_root: &Path,
+    conversation_id: &str,
+) -> bool {
+    let id = conversation_id.trim();
+    if !is_valid_uuid(id) {
+        return false;
+    }
+    let Some(conn) = open_antigravity_summaries_db(store_root) else {
+        return false;
+    };
+    match query_antigravity_summary_row(&conn, id) {
+        AntigravitySummaryRow::Missing => false,
+        AntigravitySummaryRow::Found {
+            parent_id,
+            spawner_id,
+            non_top_level,
+        } => {
+            non_top_level
+                || parent_id.as_deref().is_some_and(|parent| parent != id)
+                || spawner_id.as_deref().is_some_and(|spawner| spawner != id)
+        }
+    }
+}
+
 // antigravity keeps per-conversation SQLite databases at
 // `~/.gemini/antigravity-cli/conversations/<uuid>.db` (plus `-wal`/`-shm` while active) and
 // hook-reported transcripts at
@@ -1276,23 +1487,7 @@ pub fn antigravity_transcript(home: &std::path::Path, id: &str) -> Option<PathBu
 // Matching the exact transcript filename prevents `lsof` (which holds directory handles on many
 // historical `brain/<uuid>` folders) from ever mistaking an unrelated directory for the live id.
 fn antigravity_session_id_from_path(path: &str) -> Option<String> {
-    if let Some(parts) = components_after_marker(path, "/.gemini/antigravity-cli/conversations/") {
-        if let [file] = parts.as_slice() {
-            let id = file
-                .strip_suffix(".db-wal")
-                .or_else(|| file.strip_suffix(".db-shm"))
-                .or_else(|| file.strip_suffix(".db"))?;
-            return is_valid_uuid(id).then(|| id.to_string());
-        }
-        return None;
-    }
-    let parts = components_after_marker(path, "/.gemini/antigravity-cli/brain/")?;
-    match parts.as_slice() {
-        [id, ".system_generated", "logs", "transcript_full.jsonl"] if is_valid_uuid(id) => {
-            Some((*id).to_string())
-        }
-        _ => None,
-    }
+    antigravity_store_and_session_id_from_path(path).map(|(_, id)| id)
 }
 
 fn antigravity_last_conversation_id(agent_pid: Option<u32>, root_pid: u32) -> Option<String> {
@@ -2271,6 +2466,200 @@ mod tests {
             Some("01a16459-7484-7793-9e7d-90f67df3379f".to_string())
         );
         assert_eq!(proc_fd_session_id(fd_dir.path(), "droid"), None);
+    }
+
+    #[test]
+    fn open_file_discovery_rejects_multiple_distinct_sessions_and_accepts_same_session_handles() {
+        let first = "76a07aec-16fc-4700-9d83-0726bad9de7f";
+        let second = "88b18bfd-270d-4811-ae94-1837cbe0ef80";
+        // Same conversation across .db / .db-wal / .db-shm resolves cleanly.
+        assert_eq!(
+            unique_session_id_from_paths(
+                "antigravity",
+                [
+                    "/dev/null".to_string(),
+                    format!("/Users/indo/.gemini/antigravity-cli/conversations/{first}.db"),
+                    format!("/Users/indo/.gemini/antigravity-cli/conversations/{first}.db-wal"),
+                    format!("/Users/indo/.gemini/antigravity-cli/conversations/{first}.db-shm"),
+                ],
+            ),
+            Some(first.to_string())
+        );
+        // Two distinct open conversation DBs are ambiguous and must return None rather than
+        // binding whichever fd came first.
+        assert_eq!(
+            unique_session_id_from_paths(
+                "antigravity",
+                [
+                    format!("/Users/indo/.gemini/antigravity-cli/conversations/{first}.db"),
+                    format!("/Users/indo/.gemini/antigravity-cli/conversations/{second}.db"),
+                ],
+            ),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proc_fd_walk_rejects_multiple_distinct_open_sessions() {
+        let fd_dir = tempfile::tempdir().expect("fd dir");
+        let first = "76a07aec-16fc-4700-9d83-0726bad9de7f";
+        let second = "88b18bfd-270d-4811-ae94-1837cbe0ef80";
+        std::os::unix::fs::symlink(
+            format!("/Users/indo/.gemini/antigravity-cli/conversations/{first}.db"),
+            fd_dir.path().join("5"),
+        )
+        .expect("first link");
+        std::os::unix::fs::symlink(
+            format!("/Users/indo/.gemini/antigravity-cli/conversations/{first}.db-wal"),
+            fd_dir.path().join("6"),
+        )
+        .expect("first wal link");
+        assert_eq!(
+            proc_fd_session_id(fd_dir.path(), "antigravity"),
+            Some(first.to_string())
+        );
+        std::os::unix::fs::symlink(
+            format!("/Users/indo/.gemini/antigravity-cli/conversations/{second}.db"),
+            fd_dir.path().join("7"),
+        )
+        .expect("second link");
+        assert_eq!(proc_fd_session_id(fd_dir.path(), "antigravity"), None);
+    }
+
+    #[test]
+    fn antigravity_open_file_discovery_resolves_child_and_worker_dbs_to_root() {
+        let dir = tempfile::tempdir().expect("temp home");
+        let store = dir.path().join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&store).expect("store dir");
+        let conn =
+            rusqlite::Connection::open(store.join("conversation_summaries.db")).expect("open db");
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                spawner_conversation_id TEXT NOT NULL DEFAULT '',
+                non_top_level NUMERIC NOT NULL DEFAULT 0
+            );",
+        )
+        .expect("create table");
+
+        let root_a = "11111111-1111-4111-8111-111111111111";
+        let child_a1 = "22222222-2222-4222-8222-222222222222";
+        let child_a2 = "33333333-3333-4333-8333-333333333333";
+        let grandchild_a = "44444444-4444-4444-8444-444444444444";
+        let worker_a = "55555555-5555-4555-8555-555555555555";
+        let orphan_child = "66666666-6666-4666-8666-666666666666";
+        let root_b = "77777777-7777-4777-8777-777777777777";
+        let child_b = "88888888-8888-4888-8888-888888888888";
+        let cycle_1 = "99999999-9999-4999-8999-999999999991";
+        let cycle_2 = "99999999-9999-4999-8999-999999999992";
+
+        for (id, parent, spawner, non_top) in [
+            (root_a, "", "", 0),
+            (child_a1, root_a, root_a, 1),
+            (child_a2, root_a, root_a, 1),
+            (grandchild_a, child_a1, child_a1, 1),
+            (worker_a, "", root_a, 1),
+            (orphan_child, "", "", 1),
+            (root_b, "", "", 0),
+            (child_b, root_b, root_b, 1),
+            (cycle_1, cycle_2, "", 1),
+            (cycle_2, cycle_1, "", 1),
+        ] {
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![id, parent, spawner, non_top],
+            )
+            .expect("insert row");
+        }
+        drop(conn);
+
+        let db_path = |id: &str| {
+            store
+                .join(format!("conversations/{id}.db"))
+                .to_string_lossy()
+                .into_owned()
+        };
+
+        // A single open child DB resolves to its parent root rather than binding the child.
+        assert_eq!(
+            unique_session_id_from_paths("antigravity", [db_path(child_a1)]),
+            Some(root_a.to_string())
+        );
+        // Multiple open child/grandchild/worker DBs of the same root collapse to that root even
+        // when the parent DB itself is closed.
+        assert_eq!(
+            unique_session_id_from_paths(
+                "antigravity",
+                [
+                    db_path(child_a1),
+                    db_path(child_a2),
+                    db_path(grandchild_a),
+                    db_path(worker_a),
+                    db_path(orphan_child),
+                ],
+            ),
+            Some(root_a.to_string())
+        );
+        // Open child DBs belonging to different roots stay ambiguous.
+        assert_eq!(
+            unique_session_id_from_paths("antigravity", [db_path(child_a1), db_path(child_b)]),
+            None
+        );
+        // Orphan non_top_level and cyclic rows are never bound.
+        assert_eq!(
+            unique_session_id_from_paths("antigravity", [db_path(orphan_child)]),
+            None
+        );
+        assert_eq!(
+            unique_session_id_from_paths("antigravity", [db_path(cycle_1)]),
+            None
+        );
+
+        assert!(!antigravity_is_child_conversation_in_store(&store, root_a));
+        assert!(antigravity_is_child_conversation_in_store(&store, child_a1));
+        assert!(antigravity_is_child_conversation_in_store(&store, worker_a));
+        assert!(antigravity_is_child_conversation_in_store(
+            &store,
+            orphan_child
+        ));
+    }
+
+    #[test]
+    fn antigravity_open_file_discovery_supports_legacy_parent_only_schema() {
+        let dir = tempfile::tempdir().expect("temp home");
+        let store = dir.path().join(".gemini/antigravity-cli");
+        std::fs::create_dir_all(&store).expect("store dir");
+        let conn =
+            rusqlite::Connection::open(store.join("conversation_summaries.db")).expect("open db");
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                parent_conversation_id TEXT
+            );",
+        )
+        .expect("create legacy table");
+
+        let root = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+        let child = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, NULL), (?2, ?1)",
+            rusqlite::params![root, child],
+        )
+        .expect("insert rows");
+        drop(conn);
+
+        let child_db = store
+            .join(format!("conversations/{child}.db"))
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(
+            unique_session_id_from_paths("antigravity", [child_db]),
+            Some(root.to_string())
+        );
+        assert!(!antigravity_is_child_conversation_in_store(&store, root));
+        assert!(antigravity_is_child_conversation_in_store(&store, child));
     }
 
     #[test]

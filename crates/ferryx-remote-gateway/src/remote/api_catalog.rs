@@ -266,6 +266,8 @@ const ROUTES: &[RouteEntry] = &[
     route("POST", "/api/v1/push/panel-presence", Device, "Report whether the client shows the panel."),
     route("POST", "/api/v1/push/apns", Device, "Register an APNs device token."),
     route("POST", "/api/v1/push/apns/unsubscribe", Device, "Remove an APNs device token."),
+    route("POST", "/api/v1/push/fcm", Device, "Register an FCM device token."),
+    route("POST", "/api/v1/push/fcm/unsubscribe", Device, "Remove an FCM device token."),
     route("POST", "/api/v1/push/seal-key", Device, "Register or rotate the device E2EE push seal key."),
     route("POST", "/api/v1/push/preferences", Device, "Update push preferences."),
     route("POST", "/api/push/apns", Device, "Legacy alias of /api/v1/push/apns."),
@@ -296,6 +298,10 @@ const REMOTE_DESKTOP_ROUTES: &[RouteEntry] = &[
     route("GET", crate::remote::remote_desktop::STREAM_ROUTE, Device, "WebSocket: remote desktop stream (machine Control devices)."),
     route("POST", crate::remote::remote_desktop::AGENT_ROUTE, Device, "Run one remote desktop agent operation (machine Control devices)."),
     route("POST", crate::remote::remote_desktop::HANDOFF_RESOLVE_ROUTE, Device, "Resolve a pending remote desktop human handoff (machine Control devices)."),
+    route("POST", crate::remote::remote_desktop::SHARE_ISSUE_ROUTE, Device, "Issue a time-limited remote desktop share (machine Control devices)."),
+    route("POST", crate::remote::remote_desktop::SHARE_REDEEM_ROUTE, Device, "Redeem a share's one-time ticket (account devices, through the relay)."),
+    route("POST", crate::remote::remote_desktop::SHARE_LIST_ROUTE, Device, "List the live remote desktop shares (machine Control devices)."),
+    route("POST", crate::remote::remote_desktop::SHARE_REVOKE_ROUTE, Device, "End a remote desktop share and its connections (machine Control devices)."),
 ];
 #[cfg(not(feature = "remote-desktop"))]
 const REMOTE_DESKTOP_ROUTES: &[RouteEntry] = &[];

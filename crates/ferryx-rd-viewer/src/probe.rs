@@ -281,12 +281,12 @@ pub async fn run(options: ProbeOptions) -> Result<serde_json::Value, String> {
     }
     let client = Arc::new(MachineClient::new());
     let body = client
-        .remote_desktop_pair(&service, host.host_id.clone(), host.generation)
+        .remote_desktop_pair(&service, host.host_id.clone(), host.generation, None)
         .await
         .map_err(|error| refused(&error))?;
     let pairing = transport::pairing_record(&body, now_unix_ms()).map_err(|error| error.message)?;
     let first = client
-        .remote_desktop_stream_with_transport(&service, host.host_id.clone(), host.generation)
+        .remote_desktop_stream_with_transport(&service, host.host_id.clone(), host.generation, None)
         .await
         .map_err(|error| refused(&error))?;
     let route = first.transport.route().as_str();
@@ -325,6 +325,7 @@ pub async fn run(options: ProbeOptions) -> Result<serde_json::Value, String> {
             service,
             host_id: host.host_id.clone(),
             generation: host.generation,
+            share: None,
             on_route: Some(Arc::new(move |route| {
                 let _ = route_session
                     .set_abr_profile(crate::viewer::abr_profile_for_route(route.as_str()));

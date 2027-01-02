@@ -2,6 +2,7 @@
   "name": "ferryx-mobile",
   "version": "1.4.0",
   "private": true,
+  "license": "MIT",
   "scripts": {
     "tauri": "bun scripts/tauri.mjs",
     "android:init": "bun scripts/init-android.mjs",

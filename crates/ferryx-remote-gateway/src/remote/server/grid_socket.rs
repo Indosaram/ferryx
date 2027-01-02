@@ -58,7 +58,10 @@ pub async fn handle_terminal_grid_socket(
 ) {
     let GatewaySocketContext { device, state } = context;
     let TerminalSocketOptions {
-        input_ack, resized, ..
+        input_ack,
+        simple_input_ack,
+        resized,
+        ..
     } = options;
     let is_ssh = recovery_state.read().is_some();
     if let Ok(Some(outcome)) = state
@@ -486,6 +489,7 @@ pub async fn handle_terminal_grid_socket(
     let read_state = Arc::clone(&state);
 
     let mut recv_task = std::pin::pin!(async move {
+        let mut binary_input_seq: u64 = 0;
         while let Some(Ok(msg)) = receiver.next().await {
             match msg {
                 Message::Binary(bytes) => {
@@ -508,12 +512,26 @@ pub async fn handle_terminal_grid_socket(
                             &session_id_clone,
                             &bytes,
                         );
-                        let _ = session_backend.write_input(&session_id_clone, &bytes).await;
+                        let write_ok = session_backend
+                            .write_input(&session_id_clone, &bytes)
+                            .await
+                            .is_ok();
                         // A chat submit right behind these keys waits for the pane to read them.
                         reference_chat_runtime().input.note_raw_input(
                             &session_id_clone,
                             reference_input::SystemReferenceClock.now_ms(),
                         );
+                        if simple_input_ack && write_ok {
+                            binary_input_seq = binary_input_seq.saturating_add(1);
+                            if !send_bounded_grid_message(
+                                &recv_tx,
+                                simple_input_ack_message(binary_input_seq),
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                        }
                     }
                 }
                 Message::Text(text) => {
@@ -721,6 +739,57 @@ pub async fn handle_terminal_grid_socket(
                                     )
                                     .await
                                 {
+                                    break;
+                                }
+                            }
+                        }
+                    } else if let Some(envelope) = parse_input_delivery_envelope(&text) {
+                        let is_outage = recv_recovery_state.read().as_ref().is_some_and(|status| {
+                            matches!(
+                                status.state,
+                                crate::terminal::remote::RemoteConnectionState::Reconnecting
+                                    | crate::terminal::remote::RemoteConnectionState::Disconnected
+                                    | crate::terminal::remote::RemoteConnectionState::Expired
+                            )
+                        });
+                        if can_control && !is_outage {
+                            let bytes = envelope.data.as_bytes();
+                            let valid_target = !is_ssh
+                                || envelope
+                                    .generation
+                                    .as_deref()
+                                    .is_some_and(|g| g.parse::<u64>().is_ok());
+                            if valid_target {
+                                note_remote_input(&read_state, bytes);
+                                agent_control_service::note_raw_write(
+                                    &input_marks,
+                                    &session_id_clone,
+                                    bytes,
+                                );
+                                if !is_ssh {
+                                    agent_control_service::note_human_keystrokes_bytes(
+                                        &session_id_clone,
+                                        bytes,
+                                    );
+                                }
+                            }
+                            let ack = write_simple_input_envelope(
+                                &session_backend,
+                                &session_id_clone,
+                                &envelope,
+                                can_control,
+                                is_ssh,
+                                is_outage,
+                            )
+                            .await;
+                            if !is_ssh && ack.is_some() {
+                                reference_chat_runtime().input.note_raw_input(
+                                    &session_id_clone,
+                                    reference_input::SystemReferenceClock.now_ms(),
+                                );
+                            }
+                            if let Some(ack) = ack {
+                                if !send_bounded_grid_message(&recv_tx, ack).await {
                                     break;
                                 }
                             }

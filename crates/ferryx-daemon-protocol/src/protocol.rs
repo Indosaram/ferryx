@@ -237,6 +237,10 @@ pub const REMOTE_DESKTOP_MIC_CAPABILITY: &str = "remoteDesktopMicV1";
 /// automation (`POST /api/v1/remote-desktop/agent` and `DaemonRequest::RemoteDesktopAgent`).
 pub const REMOTE_DESKTOP_AGENT_CAPABILITY: &str = "remoteDesktopAgentV1";
 
+/// Advertised in `GetCapabilities` by a daemon that serves `DaemonRequest::RemoteDesktopShare`.
+/// A daemon without remote desktop still forwards it to a paired host.
+pub const REMOTE_DESKTOP_SHARE_CAPABILITY: &str = "remoteDesktopShareV1";
+
 /// Supervisor chat ops (`DaemonRequest::SupervisorChatV1`).
 pub const SUPERVISOR_CHAT_CAPABILITY: &str = "supervisorChatV1";
 
@@ -302,6 +306,10 @@ pub const PASTE_UNKNOWN_CODE: &str = "PASTE_UNKNOWN";
 /// Error code a daemon that knows the agent integration requests puts on every failure of them,
 /// so a client can tell such a failure from an older daemon's untyped "malformed request" reply.
 pub const AGENT_INTEGRATION_ERROR_CODE: &str = "AGENT_INTEGRATION_FAILED";
+
+/// Error code a daemon that knows the scrollback persistence requests puts on failures, so clients
+/// can distinguish persistence errors from an older daemon's untyped malformed-request reply.
+pub const SCROLLBACK_PERSISTENCE_ERROR_CODE: &str = "SCROLLBACK_PERSISTENCE_FAILED";
 
 pub const LOCAL_SPLIT_VALIDITY_MS: u64 = 600_000;
 
@@ -1202,6 +1210,37 @@ fn rd_default_type_delay_ms() -> u64 {
     20
 }
 
+/// What a remote desktop share lets its viewer do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RdShareScope {
+    Watch,
+    Control,
+}
+
+/// One operation on a host's remote desktop shares (`remoteDesktopShareV1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase")]
+pub enum RdShareOp {
+    #[serde(rename_all = "camelCase")]
+    Issue {
+        label: String,
+        scope: RdShareScope,
+        ttl_secs: u32,
+    },
+    List,
+    #[serde(rename_all = "camelCase")]
+    Revoke {
+        grant_id: String,
+    },
+    /// Spends a ticket another owner issued; always over the relay.
+    #[serde(rename_all = "camelCase")]
+    Redeem {
+        grant_id: String,
+        ticket: String,
+    },
+}
+
 /// FFmpeg-free JSON wire protocol for `remoteDesktopAgentV1`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase")]
@@ -1544,6 +1583,9 @@ pub struct AgentStateReportLine {
     /// The agent says its turn just ended in an error. Absent from older hooks.
     #[serde(default)]
     pub turn_failed: bool,
+    /// The agent says a new turn just started (e.g. `UserPromptSubmit`). Absent from older hooks.
+    #[serde(default)]
+    pub turn_started: bool,
     /// Every permission request the agent holds open now. Absent from reporters that do not say.
     #[serde(default, deserialize_with = "deserialize_lenient_option")]
     pub permissions: Option<Vec<ferryx_remote_chat::types::PendingPermission>>,

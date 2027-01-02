@@ -172,6 +172,17 @@ impl DaemonServer {
         let pane_continuity = Arc::new(
             crate::daemon::pane_continuity::store::PaneContinuityStore::load(&durable_dir),
         );
+        let scrollback_data_dir = isolated_dir
+            .clone()
+            .or_else(|| {
+                ferryx_foundation::worktree_naming::data_dir_with_env(|key| std::env::var_os(key))
+            })
+            .unwrap_or_else(|| durable_dir.clone());
+        let scrollback_persistence = Arc::new(
+            crate::daemon::scrollback_persistence::ScrollbackPersistence::under_data_dir(
+                &scrollback_data_dir,
+            ),
+        );
         handover_manager.guard_pane_writes(Arc::clone(&pane_continuity));
         let workspace_views = Arc::new(
             crate::daemon::pane_continuity::view::WorkspaceViewService::new(Arc::clone(
@@ -221,6 +232,7 @@ impl DaemonServer {
                     &durable_dir.join("remote_sessions.json"),
                 ),
             )),
+            scrollback_persistence,
             pane_continuity,
             recovery: Default::default(),
             launch_profiles_watched: std::sync::atomic::AtomicBool::new(false),

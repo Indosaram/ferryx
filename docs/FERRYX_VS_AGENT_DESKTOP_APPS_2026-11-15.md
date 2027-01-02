@@ -1,11 +1,13 @@
 # Ferryx vs. seven agent desktop apps — 2026-11-15
 
+> **Superseded 2027-01-02:** See [`docs/FERRYX_VS_AGENT_DESKTOP_APPS_2027-01-02.md`](FERRYX_VS_AGENT_DESKTOP_APPS_2027-01-02.md) for the updated comparison covering `main` (`v2026.1231.3` / GH `v2026.1229.1`) and 2027-01-02 competitor releases, plus [`docs/plans/FERRYX_COMPETITIVE_PARITY_PLAN_2027-01-02.md`](plans/FERRYX_COMPETITIVE_PARITY_PLAN_2027-01-02.md) for the remaining-issues and parity plan. This document stays as the frozen 2026-11-15 static-inspection snapshot.
+
 Status: measured comparison note. Every cell below is traceable to one analysis file under
 `.omo/evidence/session-01a1d86e-continuation/apps/`; cells that the analysis could not establish
 say so instead of guessing, and the whole set of things nobody measured is listed in
 "Not measured" at the end.
 
-> Superseded 2026-12-15: Ferryx removed the desktop Changes tab, its diff view and diff line notes, the desktop git write buttons (stage, unstage, commit, push) and diff rendering in chat (`.omo/plans/mobile-standalone-diff-removal.md`). The phone keeps worktree commit, push, land, pull request creation and squash merge over the remote gateway, plus worktree delete. Statements below about those desktop features describe the state on the date of this document.
+> Superseded 2026-12-15 & 2026-12-29: Ferryx removed the desktop Changes tab, its diff view and diff line notes, the desktop git write buttons (stage, unstage, commit, push) and diff rendering in chat (`.omo/plans/mobile-standalone-diff-removal.md`), and later removed the phone Git client as well (`7a5a3f547`, 2026-12-29; old routes return `410 ROUTE_REMOVED`). Statements below about those features describe the state on the date of this document.
 
 This doc answers the tier-list screenshot the owner attached on 2026-11-15. The earlier note
 `docs/FERRYX_VS_MENUBAR_AND_TERMINAL_PEERS_2026-11-14.md` answers a **different** screenshot

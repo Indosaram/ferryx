@@ -4,39 +4,39 @@ description: Herdr is a Rust TUI multiplexer for coding agents that runs inside 
 draft: false
 ---
 
-[Herdr](https://github.com/herdrdev/herdr) calls itself "the runtime your coding agents live on": a single Rust binary that runs inside whatever terminal you already use, keeps agent terminals in a background server, and marks every pane as working, blocked or idle. [Ferryx](https://github.com/Indosaram/ferryx) is a desktop terminal workspace written in Rust on Tauri v2 that also keeps agents in a background daemon. The real difference is the interface layer: Herdr is a tmux-style multiplexer (TUI) inside your terminal, Ferryx is its own desktop window.
+[Herdr](https://github.com/herdrdev/herdr) calls itself "the runtime your coding agents live on": a single Rust binary (`herdr-core`) that runs inside whatever terminal you already use, keeps agent terminals in a background server, and marks every pane as working, blocked, or idle. It also serves as the underlying runtime for companion apps such as Ovis and Doriterm. [Ferryx](https://github.com/Indosaram/ferryx) is a desktop terminal workspace written in Rust on Tauri v2 that also keeps agents in a background daemon. The real split is the interface layer: Herdr is a tmux-style TUI inside your terminal; Ferryx is its own desktop workspace.
 
-Facts as of 2026-10: checked on 2026-10-24 against the Herdr [README](https://github.com/herdrdev/herdr#readme), its latest release [v0.9.5](https://github.com/herdrdev/herdr/releases/tag/v0.9.5) (2026-10-14), its [documentation](https://herdr.dev/docs/), and the linked issues; Ferryx facts are from [v2026.10.11.1](https://github.com/Indosaram/ferryx/releases/latest) and the [product facts](/docs/facts/) page. Both projects move quickly, so re-check anything you plan to rely on.
+Facts as of 2027-01-02: checked on 2027-01-02 against the Herdr [README](https://github.com/herdrdev/herdr#readme), latest stable release [v0.9.5](https://github.com/herdrdev/herdr/releases/tag/v0.9.5) and December 2026 preview builds ([releases](https://github.com/herdrdev/herdr/releases)), its [documentation](https://herdr.dev/docs/), and the linked issues; Ferryx facts are from [v2026.1229.1](https://github.com/Indosaram/ferryx/releases/tag/v2026.1229.1) and the [product facts](/docs/facts/) page.
 
 ## Availability at a glance
 
 | | Ferryx | Herdr |
 | :--- | :--- | :--- |
-| Form | Desktop app (Tauri v2), WGPU-rendered terminals | TUI multiplexer, one Rust binary, runs in your terminal |
-| Platforms | macOS arm64 DMG, Windows x64 installer, Linux AppImage and .deb, headless `ferryx-cli` | Linux and macOS via install script, Homebrew or mise; Windows via PowerShell installer |
-| Agents | Any CLI agent; status detection ships for <!-- agents:count -->16<!-- /agents:count --> | Any CLI agent, with working/blocked/idle status per pane |
-| Remote | SSH workspaces, mobile app, outbound relay | Saved SSH machines in one window with independent reconnects |
-| License | Source-available under the Ferryx License, free for individuals and small companies | Apache-2.0 (relicensed from AGPL-3.0 in July 2026, [#1340](https://github.com/herdrdev/herdr/issues/1340)) |
+| Form | Desktop app (Tauri v2) with WGPU terminals, plus headless `ferryx-cli` | TUI multiplexer, one Rust binary, runs inside your terminal ([README](https://github.com/herdrdev/herdr#readme)) |
+| Platforms | macOS arm64 DMG, Windows x64 (Microsoft Store or installer), Linux AppImage and `.deb`, headless `ferryx-cli` (x86_64/arm64) | Linux and macOS via install script, Homebrew or mise; Windows via PowerShell installer ([README](https://github.com/herdrdev/herdr#readme)) |
+| Agents | Any CLI agent; status detection for <!-- agents:count -->16<!-- /agents:count -->, OSC 7501, `ferryx-cli agents` & MCP | Any CLI agent, with working/blocked/idle status and socket orchestration API ([docs](https://herdr.dev/docs/agent-skill/)) |
+| Remote | Paired hosts over E2E encrypted relay + P2P QUIC, SSH workspaces & tunnels, Tauri mobile app (store pending) | Saved SSH machines in one TUI window with independent reconnects ([README](https://github.com/herdrdev/herdr#readme)) |
+| License | MIT License (OSI open source; trademarks in `TRADEMARK.md`) | Apache-2.0 (relicensed from AGPL-3.0 in July 2026, [#1340](https://github.com/herdrdev/herdr/issues/1340)) |
 
 ## Where the two actually differ
 
-**Interface layer.** Herdr needs no window manager or desktop environment: it runs over SSH, in a headless server, or inside the terminal you already like, with tmux-style prefix keys and mouse support. Ferryx is a separate desktop window with native WebView browser tabs and a mobile app. The flip side of nesting inside another terminal is fidelity: Herdr has an open [60 Hz frame limit](https://github.com/herdrdev/herdr/issues/1134) and open reports of [Neovim colored underlines rendering differently](https://github.com/herdrdev/herdr/issues/1178) than in the outer terminal, and a Hacker News user [couldn't keep a keyboard selection in WezTerm](https://news.ycombinator.com/item?id=48823155) because of constant redraws. Ferryx renders its own surface with WGPU at display rate, so the outer-terminal layering doesn't apply.
+**Interface layer.** Herdr needs no window manager or desktop environment: it runs over plain SSH, on a headless server, or inside your preferred terminal with tmux-style prefix keys. Ferryx is a desktop workspace with its own WGPU terminal surface, on-demand Chromium (CEF) browser tabs, `ferryx-vault`, `ferryx-rd` remote desktop, and a mobile companion. Because Herdr nests inside another terminal, it faces outer-terminal layering limits (such as [60 Hz frame cap #1134](https://github.com/herdrdev/herdr/issues/1134) and [colored underline differences #1178](https://github.com/herdrdev/herdr/issues/1178)), whereas Ferryx draws directly to a WGPU child surface at display rate.
 
-**What survives what.** Both keep agents alive when the client goes away. Herdr's README is precise about the rest: after a server or machine restart it restores the saved layout and can resume supported agent sessions, but "the original processes do not survive" ([session state](https://herdr.dev/docs/session-state/)). Ferryx is in the same position: a headless Rust PTY daemon owns the pseudoterminals, closing or reloading the window leaves agents running, and a 512 KiB sequenced ring buffer replays missed output on reconnect, but if the daemon or its host dies, the PTYs end. Both have one server as a single point of failure. Herdr users have reported [one crash taking down every Claude Code session at once](https://github.com/herdrdev/herdr/issues/1228) (closed as not planned), and Ferryx only restarts a crashed daemon automatically on macOS.
+**What survives what.** Both keep agents alive when the client disconnects, and both document that a daemon or host reboot ends live processes ([Herdr session state](https://herdr.dev/docs/session-state/)). Both restore layouts and resume supported agents afterward; Ferryx also performs daemon-to-daemon upgrade handovers so PTYs stay alive across software updates.
 
-**Worktrees.** Both manage git worktrees and open each one as its own workspace. Ferryx keeps them inside the repository at `.ferryx-worktrees/<workspace-id>/<slug>` on a branch named `ferryx/<workspace-id>/<slug>`, with paths jailed to the repository root. Herdr's `herdr worktree create` puts checkouts under a configurable directory, `~/.herdr/worktrees/<repo>/<branch-slug>` by default, and groups them with the parent repo workspace ([CLI reference](https://herdr.dev/docs/cli-reference/)). Herdr's location is configurable and Ferryx's is not; the trade-off is a tidy repository against worktrees that live with the code.
+**Worktrees.** Both manage git worktrees per agent. Ferryx jails managed paths inside the repository at `.ferryx-worktrees/<workspace-id>/<slug>` on `ferryx/<workspace-id>/<slug>`. Herdr places checkouts under a configurable directory (`~/.herdr/worktrees/<repo>/<branch-slug>` by default) ([CLI reference](https://herdr.dev/docs/cli-reference/)).
 
-**Agent status.** Both read pane state to tell you which agent is stuck. Herdr also lets agents drive it through a CLI and socket API: they can spawn panes, prompt each other, and wait until another agent is genuinely blocked ([agent skill](https://herdr.dev/docs/agent-skill/)). Ferryx has no equivalent agent-to-agent control surface.
+**Agent-to-agent control.** Both now expose structured control surfaces so agents can coordinate other agents: Herdr through its socket API and skill ([agent skill](https://herdr.dev/docs/agent-skill/)), and Ferryx through `ferryx-cli agents`, `ferryx-cli mcp`, and OSC 7501 ([agent control](/docs/agent-control/)).
 
 ## What Herdr does better
 
-Herdr runs anywhere a terminal does, as one lightweight binary with no Electron and no desktop environment, so it works over plain SSH on a headless box. It puts several machines in one window with a combined agent list and independent reconnects. Its socket API lets agents orchestrate other agents, it has a plugin marketplace, and its permissive Apache-2.0 license clears corporate open-source policies that the source-available Ferryx License may not.
+Herdr runs anywhere a terminal does as one lightweight binary with zero GUI dependencies, works seamlessly inside your existing terminal emulator over plain SSH, ships a plugin marketplace, enjoys massive community adoption, and uses an Apache-2.0 license (with an explicit patent grant).
 
 ## When Herdr is the better choice
 
-If you live in the terminal, already have a terminal you like, and mostly work on remote machines over SSH, Herdr is the better choice: nothing to install on a desktop, tmux-style keys you already know, and agents that can coordinate through its socket API. It's also the safer pick when your company requires an OSI-approved license.
+If you live in the terminal, already love your terminal emulator, mostly work over plain SSH, or prefer Apache-2.0's explicit patent grant, Herdr is the better choice.
 
-Ferryx is the better fit when you want a desktop window with browser tabs beside terminals, managed worktrees, a rendering surface of its own rather than one nested in another terminal, and a phone client for checking on runs.
+Ferryx is the better fit when you want a dedicated desktop workspace with a native WGPU surface, Chromium browser tabs beside panes, a zero-read Agent Vault, peer-to-peer remote desktop and computer use, and an integrated multi-channel supervisor.
 
 ## Where to read next
 

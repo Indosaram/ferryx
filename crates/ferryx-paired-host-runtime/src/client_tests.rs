@@ -1036,6 +1036,64 @@ fn the_agent_control_refusal_marker_survives_the_projection() {
 }
 
 #[test]
+fn a_remote_desktop_input_failure_keeps_its_known_reason_and_applied_count_only() {
+    let project = |code: &str, details: serde_json::Value| {
+        let error = project_remote_error(m::MachineError {
+            code: code.into(),
+            message: "Bearer fixture-secret".into(),
+            retryable: false,
+            request_id: "3941b9de-b16d-4d9a-ae0a-118f90fd91f4".into(),
+            details: details.as_object().cloned().unwrap_or_default(),
+        });
+        serde_json::to_value(error.details).unwrap()
+    };
+    // The remote's own steps never pass; this build writes them from the reason.
+    let remote = json!({
+        "reason": "backend_error",
+        "next": ["run fixture-secret"],
+        "applied": 4,
+        "secret": "fixture-secret",
+    });
+    assert_eq!(
+        project("RD_INPUT_FAILED", remote.clone()),
+        json!({
+            "reason": "backend_error",
+            "next": ["rd_release_all", "rd_get_screen_info"],
+            "applied": 4,
+        })
+    );
+    assert_eq!(project("RD_NO_FRAME", remote.clone()), json!({}));
+    assert_eq!(project("INVALID_REQUEST", remote), json!({}));
+    assert_eq!(
+        project(
+            "INVALID_REQUEST",
+            json!({"reason": "empty_hotkey", "next": ["run fixture-secret"], "applied": 2})
+        ),
+        json!({
+            "reason": "empty_hotkey",
+            "next": [r#"rd_hotkey {"keys":["Ctrl","A"]}"#],
+            "applied": 2,
+        })
+    );
+    // An unknown reason is dropped with its steps; the count stands on its own.
+    for reason in [json!("fixture-secret"), json!("Timeout"), json!(7)] {
+        assert_eq!(
+            project(
+                "RD_INPUT_FAILED",
+                json!({"reason": reason, "next": ["run fixture-secret"], "applied": 4})
+            ),
+            json!({"applied": 4})
+        );
+    }
+    for applied in [json!(-1), json!(1.5), json!("4"), json!((1u64 << 20) + 1)] {
+        assert_eq!(
+            project("RD_INPUT_FAILED", json!({"applied": applied})),
+            json!({})
+        );
+    }
+}
+
+#[test]
 fn a_replacement_session_id_survives_the_projection_only_on_not_found() {
     let project = |code: &str, replacement: serde_json::Value| {
         project_remote_error(m::MachineError {
@@ -3602,6 +3660,10 @@ fn rd_agent_error_envelopes_preserve_typed_rd_codes_through_projection() {
         (reqwest::StatusCode::CONFLICT, "RD_DRIVER_EXPIRED"),
         (reqwest::StatusCode::CONFLICT, "RD_HANDOFF_ACTIVE"),
         (reqwest::StatusCode::FORBIDDEN, "RD_PERMISSION_DENIED"),
+        (reqwest::StatusCode::CONFLICT, "RD_SHARE_LIMIT"),
+        (reqwest::StatusCode::FORBIDDEN, "RD_SHARE_REFUSED"),
+        (reqwest::StatusCode::FORBIDDEN, "RD_SHARE_RELAY_REQUIRED"),
+        (reqwest::StatusCode::CONFLICT, "RD_SHARE_UNSUPPORTED"),
         (
             reqwest::StatusCode::PAYLOAD_TOO_LARGE,
             "RD_SCREENSHOT_TOO_LARGE",
@@ -3629,4 +3691,134 @@ fn rd_agent_error_envelopes_preserve_typed_rd_codes_through_projection() {
             Some(code)
         );
     }
+}
+
+/// Answers the share route `action` with `answer` and reports the request body it got.
+fn share_route(
+    action: &str,
+    answer: Vec<u8>,
+) -> (Router, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
+    let (seen, requests) = tokio::sync::mpsc::unbounded_channel();
+    let route = Router::new().route(
+        &format!("/api/v1/remote-desktop/share/{action}"),
+        post(move |body: axum::body::Bytes| async move {
+            seen.send(body.to_vec()).unwrap();
+            ([("content-type", "application/octet-stream")], answer)
+        }),
+    );
+    (route, requests)
+}
+
+#[tokio::test]
+async fn share_operations_carry_the_binary_wire_bodies_and_read_json() {
+    use crate::rd_share;
+    use ferryx_daemon_client::daemon::protocol::RdShareScope;
+    use ferryx_rd_proto::{
+        ShareGrantIssueRequest, ShareGrantIssueResponse, ShareGrantListRequest,
+        ShareGrantListResponse, ShareGrantRedeemRequest, ShareGrantRedeemResponse,
+        ShareGrantRevokeRequest, ShareGrantRevokeResponse, ShareGrantSummary, ShareScope,
+        WireCodec,
+    };
+    for (op, request, answer, expected) in [
+        (
+            RdShareOp::Issue {
+                label: "Alice".into(),
+                scope: RdShareScope::Control,
+                ttl_secs: 3600,
+            },
+            ShareGrantIssueRequest {
+                label: "Alice".into(),
+                scope: ShareScope::Control,
+                ttl_secs: 3600,
+            }
+            .encode(),
+            ShareGrantIssueResponse {
+                grant_id: "g".into(),
+                scope: ShareScope::Control,
+                ttl_secs: 3600,
+                issued_at_unix: 1000,
+                expires_at_unix: 4600,
+                ticket: "t".into(),
+            }
+            .encode(),
+            json!({"grantId": "g", "scope": "control", "issuedAtUnix": 1000, "expiresAtUnix": 4600,
+                "ticket": "t", "ticketExpiresAtUnix": 1600}),
+        ),
+        (
+            RdShareOp::List,
+            ShareGrantListRequest {}.encode(),
+            ShareGrantListResponse {
+                grants: vec![ShareGrantSummary {
+                    grant_id: "g".into(),
+                    scope: ShareScope::Watch,
+                    label: "Alice".into(),
+                    issued_at_unix: 1000,
+                    expires_at_unix: 4600,
+                    active: true,
+                }],
+            }
+            .encode(),
+            json!({"shares": [{"grantId": "g", "scope": "watch", "label": "Alice",
+                "issuedAtUnix": 1000, "expiresAtUnix": 4600, "joined": true}]}),
+        ),
+        (
+            RdShareOp::Revoke {
+                grant_id: "g".into(),
+            },
+            ShareGrantRevokeRequest {
+                grant_id: "g".into(),
+            }
+            .encode(),
+            ShareGrantRevokeResponse { revoked: true }.encode(),
+            json!({"grantId": "g", "revoked": true}),
+        ),
+        (
+            RdShareOp::Redeem {
+                grant_id: "g".into(),
+                ticket: "t".into(),
+            },
+            ShareGrantRedeemRequest {
+                grant_id: "g".into(),
+                ticket: "t".into(),
+            }
+            .encode(),
+            ShareGrantRedeemResponse {
+                scope: ShareScope::Watch,
+                expires_at_unix: 4600,
+            }
+            .encode(),
+            json!({"grantId": "g", "scope": "watch", "expiresAtUnix": 4600}),
+        ),
+    ] {
+        let (route, mut requests) = share_route(rd_share::action(&op), answer.unwrap());
+        let (root, service, host, relay) = fixture(route).await;
+        let answer = MachineClient::new()
+            .remote_desktop_share(
+                &service,
+                host.host_id.clone(),
+                host.generation,
+                &op,
+                rd_share::encode(&op).unwrap(),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{op:?}: {error:?}"));
+        assert_eq!(requests.try_recv().unwrap(), request.unwrap(), "{op:?}");
+        assert_eq!(rd_share::decode(&op, &answer).unwrap(), expected);
+        cleanup(root, relay).await;
+    }
+}
+
+#[tokio::test]
+async fn only_a_share_opens_a_remote_desktop_without_a_machine_grant() {
+    let (root, _service, mut host, relay) = fixture(Router::new()).await;
+    assert!(check_remote_desktop_access(&host, None).is_ok());
+    host.grant_scope = GrantScope::Mirror;
+    let refused = check_remote_desktop_access(&host, None).unwrap_err();
+    assert_eq!(refused.code, "MACHINE_ACCESS_REQUIRED");
+    assert!(check_remote_desktop_access(&host, Some("ab12")).is_ok());
+    for malformed in ["", "ab 12", "ab\r\n12"] {
+        let refused = check_remote_desktop_access(&host, Some(malformed)).unwrap_err();
+        assert_eq!(refused.code, "INVALID_REQUEST", "{malformed:?}");
+    }
+    cleanup(root, relay).await;
 }

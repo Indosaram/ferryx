@@ -107,6 +107,18 @@ ferryx-cli rd clipboard write <text>
   handles short strings and accented/CJK characters cleanly. For long multi-line code, paragraphs,
   or apps that drop synthetic key events, pass `--paste` (or use `rd clipboard write` followed by
   the OS paste hotkey) when `allowClipboard` is `true`.
+- **Prefer the clipboard for anything long**: one typed action takes at most 2048 characters;
+  longer text is refused before any input is sent. A paste is one short key chord, so it cannot
+  stop halfway through the text. It replaces the host clipboard, so never put a secret in it.
+- **Clipboard bypass, step by step**: pipe multi-line text through `--stdin` so the shell does not
+  alter it, paste with the host's shortcut, then verify the field with a fresh screenshot:
+
+```
+printf '%s' "$text" | ferryx-cli rd clipboard write --stdin
+ferryx-cli rd hotkey Control+v    # Command+v when hostOs is macos
+```
+
+- **If typing fails partway**, do not run the same `rd type` again; follow section 8.
 
 ## 5. Security, secrets & human handoff
 
@@ -135,7 +147,8 @@ ferryx-cli rd handoff done [--outcome <completed|cancelled>]
 
 ## 6. Typed refusals and recovery
 
-Match on the JSON `code` field, never on human message text:
+Match on the JSON `code` field, never on human message text. When the failure also carries a
+`reason`, use section 7 to choose the next step:
 
 | Code | Meaning | Next step |
 | --- | --- | --- |
@@ -150,6 +163,9 @@ Match on the JSON `code` field, never on human message text:
 | `RD_DRIVER_BUSY` | Another controller currently holds the host's single driver lease | Wait until the other controller finishes or its lease expires; never fight over the mouse |
 | `RD_HANDOFF_ACTIVE` | A human handoff request is pending on the host | Wait for the owner to complete or cancel the handoff; poll `rd handoff status` |
 | `RD_SESSION_DISCONNECTED` | Loopback RD capture/input session dropped | Retry once after checking `rd status`; verify the screen with a fresh screenshot before acting |
+| `RD_INPUT_FAILED` | Input stopped while it was being sent; part of it may have reached the host | Do not repeat the action. Run `rd release-all`, take a fresh screenshot, and for typed text follow section 8 |
+| `RD_CLIPBOARD_FAILED` | The clipboard read or write itself failed | Retry once; then use `rd type` for text of up to 2048 characters |
+| `RD_NO_FRAME` | The session has not received a picture yet | Run `rd wait-change`, then take the screenshot again |
 | `RD_SCREENSHOT_TOO_LARGE` | Encoded screenshot exceeded the 6 MiB payload limit | Retry with `--format jpeg --quality 80` and/or `--max-edge 1280` or `--crop` |
 | `OPERATION_OUTCOME_UNKNOWN` | Transport dropped after a mutating command was sent to a paired host | **Never retry blindly.** Take a fresh screenshot and inspect state before deciding |
 
@@ -162,3 +178,114 @@ Match on the JSON `code` field, never on human message text:
 | 3 | not found or daemon unavailable (`NOT_FOUND`, `DAEMON_NOT_RUNNING`) |
 | 4 | refused by policy, lease, handoff, or capability (`RD_AGENT_DISABLED`, `RD_DRIVER_BUSY`, `RD_HANDOFF_ACTIVE`, `RD_UNSUPPORTED`, etc.) |
 | 5 | transport/internal error or unknown outcome (`OPERATION_OUTCOME_UNKNOWN`, `TIMEOUT`, `INTERNAL`) |
+
+## 7. `reason` and `next`: choosing the recovery step
+
+A structured failure adds up to three fields to the message:
+
+| Field | Meaning |
+| --- | --- |
+| `reason` | Stable snake_case string. Branch on this |
+| `next` | Array of suggested commands. Omitted when there is nothing to suggest |
+| `applied` | Number of input **events** accepted before the failure. Omitted when nothing was attempted |
+
+Example, as the standalone MCP server reports it:
+
+```json
+{"reason":"unknown_key","next":["remote_key_press {\"key\":\"Enter\"}","remote_type_text {\"text\":\"<characters to type>\"}"]}
+```
+
+**Where to find them**
+
+- Standalone `ferryx-rd-client --mcp` (`remote_*` tools): the second text item of an `isError`
+  result is this JSON object (also in `result.data`). For a JSON-RPC error, read `error.data`.
+- Standalone HTTP (`/api/v1/...`): top-level fields next to `ok: false` and `error`.
+- `ferryx-cli rd` and the `ferryx-rd` MCP server: the failure always has `code` and `message`. These
+  routes may leave out `reason`, `next` and `applied`.
+
+**Procedure**
+
+1. Stop the input sequence. Parse the JSON; never search the message text.
+2. If `reason` is present, find it in the table below. If it is missing or not listed, use `code`
+   and the table in section 6. With neither, run `rd release-all`, take a fresh screenshot, and
+   decide from what it shows.
+3. Read `next` in order and run the first entry that fits your goal. Entries are templates: replace
+   `<...>` and `...` before running one. They name the tools of the surface that failed, so if you
+   drive through `ferryx-cli`, run the command in the right-hand column instead.
+4. Policy still applies to `next`: it never permits skipping a lease, a handoff or an owner setting.
+5. Try one recovery per failure. If the same `reason` comes back, stop and report it to the user.
+
+| `reason` | What happened | `ferryx-cli` recovery |
+| --- | --- | --- |
+| `action_too_large` | Text over 2048 characters, or a drag with too many steps. Nothing was sent | `rd type --paste`, or split the text; for a drag, lower `--steps` |
+| `unknown_key` / `unmappable_key` | The key name is not recognized, or has no key on the host | `rd key <key>` with a name such as `Enter`; use `rd type` for characters |
+| `empty_hotkey` | No keys were given | `rd hotkey Control+a` |
+| `invalid_coordinates` | The coordinates are not usable numbers | `rd info`, then recompute from a fresh screenshot |
+| `invalid_request` / `unknown_tool` / `unknown_method` | Wrong arguments or name | Fix the call; on MCP, read `tools/list` |
+| `human_in_control` | A person has taken control of the desktop | Send no input and do not claim the lease back. Watch with `rd wait-change`; continue only when the person returns control, starting from a fresh screenshot |
+| `permission_denied` | The host OS or its settings refused the action | `rd status`, then ask the owner (section 5) |
+| `unauthorized` | The request's access token is missing or wrong | Ask the owner; do not retry |
+| `session_closed` | The desktop session ended | `rd status`, then a fresh screenshot before any input; a typed text may be partly in place (section 8) |
+| `timeout` | No answer in time; an input may still have happened | `rd info` and a fresh screenshot; repeat only what the screen shows is missing |
+| `pairing_required` / `host_unreachable` | Not paired, or the host cannot be reached | `rd status`; ask the owner to pair or wake the machine |
+| `clipboard_disabled` | Clipboard sharing is off | `rd type` without `--paste`, or ask the owner |
+| `clipboard_unsupported` | This session has no clipboard | `rd type` without `--paste` |
+| `display_switch_unsupported` / `disconnect_unsupported` / `unsupported` | This session cannot do that | Do not retry; continue without it |
+| `screenshot_too_large` | The image is over the size limit | `rd screenshot --format jpeg --max-edge 1280` |
+| `screenshot_busy` | Another screenshot is being made | Wait for it, then repeat `rd screenshot` once |
+| `no_frame` | No picture has arrived yet | `rd wait-change`, then `rd screenshot` |
+| `backend_error` | Sending failed for another reason | `rd release-all`, then `rd info`; for typed text, section 8 |
+
+## 8. Resending text that was only partly typed
+
+Typed text goes out as input events in batches of at most 256. If sending fails, `applied` says how
+many events were accepted. Resend only `events[applied..]`, never the part before it: resending the
+whole text types its beginning twice.
+
+**`applied` counts events, not characters.** Do not cut the text at character `applied`. A typed
+ASCII character is 2 events (key down, key up), and the key down already types it. Any other
+character is 1 event per UTF-16 unit, so 1 for most and 2 for emoji.
+
+1. Do not repeat the failed command. Run `rd release-all`, and if the session closed, check
+   `rd status` and claim the driver lease again when it is refused.
+2. Find the first character that was not typed:
+   - The last `next` entry may say `<the same text from character N (0-based) on>`. Use that N.
+   - Otherwise compute it from `applied` and the exact text you sent:
+
+```python
+def resume_index(text: str, applied: int) -> int:
+    used = 0
+    for index, char in enumerate(text):
+        ascii_key = char in "\n\r\t" or " " <= char <= "~"
+        needed = 2 if ord(char) > 0xFFFF else 1
+        if used + needed > applied:
+            return index
+        used += 2 if ascii_key else needed
+    return len(text)
+```
+
+3. Take a fresh screenshot. Check that the field is still focused, the cursor is at the end of the
+   typed part, and the text ends where step 2 says. If the screen disagrees, trust the screen:
+   accepted events can still be lost when a session drops.
+4. Send only `text[N:]`. If N is the length of the text, send nothing. Put `--` before the rest so a
+   leading `-` is not read as a flag:
+
+```
+ferryx-cli rd type -- <text>
+```
+
+5. If this send fails too, its `applied` counts from the start of the **rest**, not of the original
+   text. Repeat from step 1 with the rest as the new text.
+6. Verify the complete text with a screenshot before you press Enter or submit.
+
+Example: `hello world` fails with `applied: 10`. That is 5 characters, so send `" world"`.
+
+- **`applied: 0`**: nothing was typed. Fix the cause, then send the whole text.
+- **No `applied`, and the request was refused before sending** (`action_too_large`,
+  `INVALID_REQUEST`): nothing was typed. Fix the request and send it again.
+- **No `applied` after any other failure** (`RD_INPUT_FAILED`, `timeout`,
+  `OPERATION_OUTCOME_UNKNOWN`): the amount is unknown. Read what arrived from a screenshot and send
+  only the missing end. If you cannot read it exactly, clear the field (only if it held nothing but
+  your text) and start again, with `--paste` when `allowClipboard` is `true`.
+- **A failed `--paste`**: `applied` counts the clipboard write and the paste keys, not text. Do not
+  cut the text. Look at the field: paste again only if the text is absent.

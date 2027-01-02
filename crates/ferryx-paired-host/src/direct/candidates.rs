@@ -143,53 +143,60 @@ pub async fn gather_candidates(
     budget: Duration,
 ) -> GatheredCandidates {
     let deadline = tokio::time::Instant::now() + budget;
-    let resolved = resolve_stun_names(stun_servers, deadline).await;
-    // One server address per name and family, as `diagnose_nat` does, so two answers compare
-    // two different servers.
-    let v4_servers: Vec<SocketAddr> = resolved
-        .iter()
-        .filter_map(|addrs| addrs.iter().copied().find(SocketAddr::is_ipv4))
-        .collect();
-    let v6_servers: Vec<SocketAddr> = resolved
-        .iter()
-        .filter_map(|addrs| addrs.iter().copied().find(SocketAddr::is_ipv6))
-        .collect();
+    let stun_work = async {
+        let resolved = resolve_stun_names(stun_servers, deadline).await;
+        // One server address per name and family, as `diagnose_nat` does, so two answers compare
+        // two different servers.
+        let v4_servers: Vec<SocketAddr> = resolved
+            .iter()
+            .filter_map(|addrs| addrs.iter().copied().find(SocketAddr::is_ipv4))
+            .collect();
+        let v6_servers: Vec<SocketAddr> = resolved
+            .iter()
+            .filter_map(|addrs| addrs.iter().copied().find(SocketAddr::is_ipv6))
+            .collect();
 
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    let (v4_done_tx, mut v4_done_rx) = tokio::sync::oneshot::channel::<bool>();
-    let mapped_v4 = async move {
-        let mapped = probe_nat_mapping(v4, &v4_servers, remaining).await;
-        let _ = v4_done_tx.send(mapped.iter().any(Option::is_some));
-        mapped
-    };
-    let reflexive_v6 = async {
-        match v6 {
-            Some(socket) if !v6_servers.is_empty() => {
-                let v6_call = discover_public_endpoint_v6(socket, &v6_servers);
-                tokio::pin!(v6_call);
-                tokio::select! {
-                    res = tokio::time::timeout_at(deadline, &mut v6_call) => {
-                        res.ok().and_then(Result::ok)
-                    }
-                    has_v4 = &mut v4_done_rx => {
-                        let wait_until = if matches!(has_v4, Ok(true)) {
-                            deadline.min(tokio::time::Instant::now() + V6_REFLEXIVE_GRACE)
-                        } else {
-                            deadline
-                        };
-                        tokio::time::timeout_at(wait_until, &mut v6_call)
-                            .await
-                            .ok()
-                            .and_then(Result::ok)
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return (Vec::new(), None);
+        }
+        let (v4_done_tx, mut v4_done_rx) = tokio::sync::oneshot::channel::<bool>();
+        let mapped_v4 = async move {
+            let mapped = probe_nat_mapping(v4, &v4_servers, remaining).await;
+            let _ = v4_done_tx.send(mapped.iter().any(Option::is_some));
+            mapped
+        };
+        let reflexive_v6 = async {
+            match v6 {
+                Some(socket) if !v6_servers.is_empty() => {
+                    let v6_call = discover_public_endpoint_v6(socket, &v6_servers);
+                    tokio::pin!(v6_call);
+                    tokio::select! {
+                        res = tokio::time::timeout_at(deadline, &mut v6_call) => {
+                            res.ok().and_then(Result::ok)
+                        }
+                        has_v4 = &mut v4_done_rx => {
+                            let wait_until = if matches!(has_v4, Ok(true)) {
+                                deadline.min(tokio::time::Instant::now() + V6_REFLEXIVE_GRACE)
+                            } else {
+                                deadline
+                            };
+                            tokio::time::timeout_at(wait_until, &mut v6_call)
+                                .await
+                                .ok()
+                                .and_then(Result::ok)
+                        }
                     }
                 }
+                _ => None,
             }
-            _ => None,
-        }
+        };
+        tokio::join!(mapped_v4, reflexive_v6)
     };
-    let interfaces = list_interface_ips(deadline);
-    let (mapped_v4, reflexive_v6, interface_ips): (_, _, Vec<IpAddr>) =
-        tokio::join!(mapped_v4, reflexive_v6, interfaces);
+    // Enumerate local interfaces concurrently with STUN DNS/probing under the same deadline so a
+    // slow or offline DNS resolver cannot starve LAN/Tailscale host candidates.
+    let ((mapped_v4, reflexive_v6), interface_ips) =
+        tokio::join!(stun_work, list_interface_ips(deadline));
 
     let reflexive_v4 = mapped_v4.iter().flatten().next().copied();
     let nat_class = NatClass::from_mapped(&mapped_v4);
@@ -356,5 +363,27 @@ mod tests {
         assert!(out
             .iter()
             .all(|addr| addr.is_ipv4() || reflexive.contains(addr)));
+    }
+
+    #[tokio::test]
+    async fn gather_candidates_respects_single_budget_with_silent_stun_servers() {
+        let silent_1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let stun_servers = vec![
+            silent_1.local_addr().unwrap().to_string(),
+            silent_2.local_addr().unwrap().to_string(),
+        ];
+        let v4 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let budget = Duration::from_millis(120);
+        let started = std::time::Instant::now();
+        let gathered = gather_candidates(&v4, None, &stun_servers, budget).await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(gathered.reflexive_v4, None);
+        assert_eq!(gathered.nat_class, NatClass::Unknown);
+        assert!(
+            elapsed < budget * 3,
+            "gather_candidates must share one budget deadline, took {elapsed:?}"
+        );
     }
 }

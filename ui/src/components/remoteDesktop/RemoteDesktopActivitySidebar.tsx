@@ -54,6 +54,9 @@ const RD_CODE_COPY: Record<string, string> = {
   RD_NOT_FOUND: "The remote desktop session no longer exists.",
   RD_CONNECT_FAILED: "Could not connect to the remote desktop.",
   RD_HOST_START_FAILED: "That machine's remote desktop host could not start.",
+  RD_SHARE_REFUSED: "That share has ended or belongs to another device.",
+  RD_SHARE_RELAY_REQUIRED: "A shared desktop opens only through the relay.",
+  RD_SHARE_UNSUPPORTED: "The remote desktop service on that machine cannot host shares.",
 };
 
 function rdSessionPlainError(error: { code: string; message: string }): PlainError {
@@ -155,6 +158,8 @@ export type RemoteDesktopActivitySidebarProps = {
    * pane host (the mobile app has no pane tree), which hides the action instead of faking it.
    */
   onOpenBesideTerminal?: (hostId: string) => void;
+  /** Horizontal macOS traffic-light overhang (px) when the drawer sits directly beside the Activity Bar. */
+  trafficLightClearancePx?: number;
 };
 
 /**
@@ -207,6 +212,7 @@ export function RemoteDesktopActivitySidebar({
   activeHostId,
   onSelectHost,
   onOpenBesideTerminal,
+  trafficLightClearancePx = 0,
 }: RemoteDesktopActivitySidebarProps) {
   const remoteState = useSyncExternalStore(remoteHostStore.subscribe, remoteHostStore.getState);
   const rdState = useSyncExternalStore(remoteDesktopStore.subscribe, remoteDesktopStore.getState, remoteDesktopStore.getState);
@@ -307,6 +313,7 @@ export function RemoteDesktopActivitySidebar({
       <header
         data-tauri-drag-region
         className="flex h-titlebar shrink-0 items-center justify-between gap-2 border-b border-border px-3"
+        style={trafficLightClearancePx > 0 ? { paddingLeft: `${trafficLightClearancePx + 12}px` } : undefined}
       >
         <h2 className="truncate text-[13px] font-semibold tracking-[-0.01em] text-foreground">Remote Desktop</h2>
         <span className="inline-flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full border border-border/60 bg-background/60 px-1.5 text-[12px] font-medium tabular-nums text-muted-foreground md:text-[11px]">

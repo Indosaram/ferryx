@@ -84,6 +84,45 @@ function inspectRolesOnElement(element: Element): ThemeColorRole[] {
     if (cur.hasAttribute("data-chat-header")) push("toolbar");
     if (cur.getAttribute("data-workspace-area") === "conversation") push("canvas");
 
+    if (cur.hasAttribute("data-maho-toolbar") || cur.classList.contains("maho-contents-header")) {
+      push("toolbar");
+    }
+    if (
+      ((cur.classList.contains("maho-row") || cur.classList.contains("maho-favorite-tile"))
+        && cur.getAttribute("data-selected") === "true")
+      || (cur.classList.contains("maho-library-rail__item")
+        && cur.getAttribute("aria-selected") === "true")
+    ) {
+      push("sidebarRowSelected");
+    }
+    if (
+      cur.classList.contains("maho-command-panel")
+      || cur.classList.contains("maho-switcher-panel")
+      || cur.classList.contains("maho-mini-card")
+      || cur.classList.contains("maho-space-popover")
+      || cur.getAttribute("data-maho-library-overlay") === "true"
+    ) {
+      push("surfaceOverlay");
+    }
+    if (
+      cur.classList.contains("maho-now-playing")
+      || cur.classList.contains("maho-agent-tasks")
+      || cur.classList.contains("maho-canvas__empty-pill")
+    ) {
+      push("surfaceRaised");
+    }
+    if (
+      cur.classList.contains("maho-drawer")
+      || cur.classList.contains("maho-sidebar")
+      || (cur.getAttribute("data-maho-library") === "true"
+        && cur.getAttribute("data-maho-library-overlay") !== "true")
+    ) {
+      push("sidebar");
+    }
+    if (cur.classList.contains("maho-canvas__empty") || cur.classList.contains("maho-canvas")) {
+      push("canvas");
+    }
+
     const className = typeof cur.className === "string" ? cur.className : "";
     for (const [pattern, role] of CLASS_TOKEN_TO_ROLE) {
       if (pattern.test(className)) push(role);

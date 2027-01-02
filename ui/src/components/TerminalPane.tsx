@@ -53,6 +53,13 @@ import { CompatibilityTerminal } from "./CompatibilityTerminal";
 import { isNativeRendererUnavailable, subscribeNativeRendererAvailability } from "../lib/nativeTerminalLifecycle";
 import { TerminalSearchOverlay } from "./TerminalSearchOverlay";
 import { DagPaneBadge } from "./dag/DagPaneBadge";
+import { USAGE_LIMIT_PILL_HEIGHT, UsageLimitPausePill } from "./UsageLimitPausePill";
+import {
+  isActiveUsageLimitPause,
+  usageLimitPauseStore,
+  useAutoResumeOnLimitReset,
+  useUsageLimitPause,
+} from "../lib/usageLimitAutoResume";
 import { useAdvancedFeatures } from "../lib/advancedFeatures";
 import { remoteHostStore } from "../state/remoteHostStore";
 
@@ -231,6 +238,9 @@ export function TerminalPane({
     subscribeNativeRendererAvailability,
     isNativeRendererUnavailable,
   );
+  const usageLimitPause = useUsageLimitPause(session.id);
+  const globalAutoResumeOnLimitReset = useAutoResumeOnLimitReset();
+  const activeUsageLimitPause = isActiveUsageLimitPause(usageLimitPause) ? usageLimitPause : null;
 
   const mountedRef = useRef(true);
   const currentAutoResumeKey = `${session.id}:${session.backendSessionId ?? "none"}`;
@@ -1046,12 +1056,29 @@ export function TerminalPane({
           {continuityNotice}
         </div>
       ) : null}
+      {activeUsageLimitPause ? (
+        <UsageLimitPausePill
+          pause={activeUsageLimitPause}
+          globalAutoResumeEnabled={globalAutoResumeOnLimitReset}
+          topOffset={
+            (dockSearch ? TERMINAL_SEARCH_DOCK_HEIGHT : 0) +
+            (unsavedNotice ? UNSAVED_NOTICE_HEIGHT : 0)
+          }
+          onToggleSessionAutoResume={(enabled) => {
+            usageLimitPauseStore.toggleSessionAutoResume(session.id, enabled);
+          }}
+          onCancel={() => {
+            usageLimitPauseStore.cancelPause(session.id);
+          }}
+        />
+      ) : null}
       <div
         data-testid="terminal-native-viewport"
         className="absolute inset-x-0 bottom-0 min-h-0 min-w-0"
         style={{
           top: (dockSearch ? TERMINAL_SEARCH_DOCK_HEIGHT : 0) + (topDocked ? statusBarHeight : 0)
-            + (unsavedNotice ? UNSAVED_NOTICE_HEIGHT : 0),
+            + (unsavedNotice ? UNSAVED_NOTICE_HEIGHT : 0)
+            + (activeUsageLimitPause ? USAGE_LIMIT_PILL_HEIGHT : 0),
           bottom: topDocked ? 0 : statusBarHeight,
         }}
       >

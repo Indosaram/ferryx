@@ -446,7 +446,9 @@ pub async fn clear_credentials(store: CarStore) -> Result<(), CarError> {
 /// - On Android, delegates audio capture, Bluetooth SCO/HFP routing, and playback to
 ///   `com.ferryx.mobile.auto.LiveVoiceForegroundService` via JNI; its `nativeLiveStart` call
 ///   resolves this one and forwards every `LiveVoiceServerEvent`.
-/// - On iOS and host targets, opens the session directly over `CarTransport`.
+/// - Elsewhere this call has no native audio capture or playback attached (iOS CarPlay uses the C
+///   FFI `ferryx_car_live_start` with `CarPlayAudioEngine` instead), so it returns
+///   `LiveUnavailable` and the caller falls back to its own audio.
 pub async fn start_live_voice(
     store: CarStore,
     request: CarLiveStartRequest,
@@ -462,9 +464,11 @@ pub async fn start_live_voice(
 
     #[cfg(not(target_os = "android"))]
     {
-        let on_event = move |event_json: &str| events.on_event(event_json.to_owned());
-        let on_pcm = move |_pcm_bytes: &[u8]| {};
-        live_session::start_live(store, request, on_event, on_pcm).await
+        let _ = (store, request, events);
+        Err(CarError::new(
+            CarErrorCode::LiveUnavailable,
+            "Native live audio is unavailable here; falling back to the caller's audio.",
+        ))
     }
 }
 

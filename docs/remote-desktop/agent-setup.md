@@ -82,6 +82,27 @@ ferryx-cli rd release-all
 ferryx-cli rd driver release
 ```
 
+### Sharing a desktop
+
+A share lets one other device of the account use a desktop for a limited time. It works only
+through the relay.
+
+```sh
+ferryx-cli [<host>] rd share issue --scope <watch|control> --ttl <secs> [--label <text>]
+ferryx-cli [<host>] rd share list
+ferryx-cli [<host>] rd share revoke <share-id>
+ferryx-cli <host> rd share join '#join=<share-id>.<secret>' [--open]
+ferryx-cli <host> rd share open <share-id>
+```
+
+`issue` prints `ticket` (`<share-id>.<secret>`) and `link` (`#join=<ticket>`) once; `list` never
+shows them again. The ticket works once, within 10 minutes or the share's `--ttl`, whichever is
+shorter. The link names no machine and may follow any address, so the viewer also names the machine
+that issued it. Quote the link: a shell drops everything after an unquoted `#`.
+
+`join --open` joins the share and shows the desktop in the running Ferryx app on the viewer's
+machine; `open` shows it again later, until the share ends. A `watch` share is view-only.
+
 ## 5. Standalone `ferryx-rd-client` fallback (LAN / QA)
 
 When running standalone `ferryx-rd-host` and `ferryx-rd-client` directly without the Ferryx

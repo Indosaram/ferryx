@@ -1191,6 +1191,13 @@ pub enum DaemonRequest {
     SetAgentIntegration {
         enabled: bool,
     },
+    /// Reads whether the daemon persists redacted scrollback tails across restarts and reboots.
+    GetScrollbackPersistence,
+    /// Enables or disables persisting redacted scrollback tails across restarts and reboots.
+    #[serde(rename_all = "camelCase")]
+    SetScrollbackPersistence {
+        enabled: bool,
+    },
     /// Reads the command guard settings.
     GetAgentGuard,
     /// Changes the command guard settings; panes that are already open follow them too.
@@ -2040,6 +2047,14 @@ pub enum DaemonRequest {
         controller_label: String,
         op: RdAgentOp,
     },
+    /// Runs one remote desktop share operation locally (`host: None`) or on a paired host.
+    /// Gated by `remoteDesktopShareV1`.
+    #[serde(rename_all = "camelCase")]
+    RemoteDesktopShare {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        op: RdShareOp,
+    },
     /// Mints a local loopback remote desktop pairing for an authenticated SSH `rd-bridge` session.
     #[serde(rename_all = "camelCase")]
     RemoteDesktopLocalPair {
@@ -2684,6 +2699,10 @@ pub enum DaemonResponse {
         enabled: bool,
     },
     #[serde(rename_all = "camelCase")]
+    ScrollbackPersistenceOk {
+        enabled: bool,
+    },
+    #[serde(rename_all = "camelCase")]
     AgentGuardOk {
         settings: AgentGuardSettings,
     },
@@ -2873,6 +2892,10 @@ pub enum DaemonResponse {
     },
     #[serde(rename_all = "camelCase")]
     RemoteDesktopAgentOk {
+        value: serde_json::Value,
+    },
+    #[serde(rename_all = "camelCase")]
+    RemoteDesktopShareOk {
         value: serde_json::Value,
     },
     #[serde(rename_all = "camelCase")]

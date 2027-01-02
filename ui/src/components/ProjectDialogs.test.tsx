@@ -8,6 +8,7 @@ const native = vi.hoisted(() => ({
   listProjectRefs: vi.fn(),
   createWorktree: vi.fn(),
   previewGitHubIssue: vi.fn(),
+  previewTrackerIssue: vi.fn(),
   getWorktreeSettings: vi.fn(),
   setWorktreeSettings: vi.fn(),
 }));
@@ -65,7 +66,7 @@ import {
   RemoveProjectDialog,
   deriveWorkspaceId,
 } from "./ProjectDialogs";
-import type { GitHubIssuePreview, RegisteredProject } from "../lib/tauri";
+import type { GitHubIssuePreview, RegisteredProject, TrackerIssuePreview } from "../lib/tauri";
 import type { SshHost } from "../lib/sshHosts";
 import type { RemoteDirectoryListing } from "../lib/remoteDirectories";
 
@@ -115,6 +116,7 @@ beforeEach(() => {
   native.listProjectRefs.mockReset();
   native.createWorktree.mockReset();
   native.previewGitHubIssue.mockReset();
+  native.previewTrackerIssue.mockReset();
   native.getWorktreeSettings.mockReset();
   native.getWorktreeSettings.mockResolvedValue({
     workspaceId: "orca-lite",
@@ -1822,6 +1824,211 @@ describe("AddWorktreeDialog GitHub issue intake", () => {
 
     expect(screen.queryByLabelText("GitHub issue")).toBeNull();
     expect(native.previewGitHubIssue).not.toHaveBeenCalled();
+  });
+});
+
+describe("AddWorktreeDialog multi-provider issue tracker intake", () => {
+  const issueProject: RegisteredProject = {
+    workspaceId: "orca-lite",
+    repoRoot: "/repo/orca-lite",
+    gitRoot: "/repo/orca-lite",
+  };
+
+  async function renderDialog(options: {
+    onCreated?: (worktree: unknown) => void | Promise<void>;
+    onClose?: () => void;
+  } = {}) {
+    native.listProjectRefs.mockResolvedValue({
+      branches: [{ name: "main", isCurrent: true }],
+      tags: [],
+    });
+    render(
+      <AddWorktreeDialog
+        project={issueProject}
+        onClose={options.onClose ?? vi.fn()}
+        onCreated={options.onCreated ?? vi.fn()}
+      />,
+    );
+    await act(async () => {});
+  }
+
+  it("offers GitHub, Linear, GitLab, and Jira in the provider selector", async () => {
+    await renderDialog();
+
+    const selector = screen.getByLabelText("Issue tracker provider") as HTMLSelectElement;
+    expect(selector.value).toBe("github");
+    expect(Array.from(selector.options).map((opt) => opt.value)).toEqual([
+      "github",
+      "linear",
+      "gitlab",
+      "jira",
+    ]);
+
+    fireEvent.change(selector, { target: { value: "linear" } });
+    expect(screen.getByLabelText("Linear issue")).toBeInTheDocument();
+
+    fireEvent.change(selector, { target: { value: "gitlab" } });
+    expect(screen.getByLabelText("GitLab issue")).toBeInTheDocument();
+
+    fireEvent.change(selector, { target: { value: "jira" } });
+    expect(screen.getByLabelText("Jira issue")).toBeInTheDocument();
+  });
+
+  it("auto-detects a pasted Linear URL, loads preview, and creates a worktree", async () => {
+    const linearPreview: TrackerIssuePreview = {
+      provider: "linear",
+      id: "lin-uuid-1",
+      key: "ENG-123",
+      title: "Fix auth",
+      body: "Refresh token race condition",
+      bodyTruncated: false,
+      url: "https://linear.app/acme/issue/ENG-123/fix-auth",
+      state: "In Progress",
+      labels: ["bug", "auth"],
+      assignee: "Ada",
+      suggestedBranchSlug: "lin-eng-123-fix-auth",
+    };
+    native.previewTrackerIssue.mockResolvedValue(linearPreview);
+    native.createWorktree.mockResolvedValue({ path: "/repo/.ferryx-worktrees/orca-lite/lin-eng-123-fix-auth" });
+
+    const onCreated = vi.fn();
+    await renderDialog({ onCreated });
+
+    fireEvent.change(screen.getByLabelText("GitHub issue"), {
+      target: { value: "https://linear.app/acme/issue/ENG-123/fix-auth" },
+    });
+
+    // Provider selector auto-switches to Linear and shows detected key.
+    expect(screen.getByLabelText("Issue tracker provider")).toHaveValue("linear");
+    expect(screen.getByLabelText("Linear issue")).toBeInTheDocument();
+    expect(screen.getByTestId("detected-issue-ref")).toHaveTextContent("Detected Linear · ENG-123");
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Load issue" }));
+    });
+
+    expect(native.previewGitHubIssue).not.toHaveBeenCalled();
+    expect(native.previewTrackerIssue).toHaveBeenCalledWith({
+      workspaceId: "orca-lite",
+      provider: "linear",
+      issueRef: "https://linear.app/acme/issue/ENG-123/fix-auth",
+    });
+    expect(screen.getByLabelText("Issue preview")).toBeInTheDocument();
+    expect(screen.getByText("In Progress")).toBeInTheDocument();
+    expect(screen.getByText("auth")).toBeInTheDocument();
+    expect(screen.queryByRole("link")).toBeNull();
+    expect(screen.getByLabelText("Worktree slug")).toHaveValue("lin-eng-123-fix-auth");
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Create Worktree from Issue ENG-123" }));
+    });
+
+    expect(native.createWorktree).toHaveBeenCalledWith({
+      workspaceId: "orca-lite",
+      worktree: { wsId: "orca-lite", slug: "lin-eng-123-fix-auth" },
+      baseRef: "main",
+    });
+    expect(onCreated).toHaveBeenCalledOnce();
+  });
+
+  it("auto-detects self-hosted GitLab and Jira URLs and switches back to GitHub on GitHub URLs", async () => {
+    const gitlabPreview: TrackerIssuePreview = {
+      provider: "gitlab",
+      id: "4200",
+      key: "#42",
+      title: "Fix race",
+      body: "Self-hosted GitLab issue",
+      bodyTruncated: false,
+      url: "https://git.corp.internal/platform/api/-/issues/42",
+      state: "opened",
+      labels: ["daemon"],
+      assignee: null,
+      suggestedBranchSlug: "gl-42-fix-race",
+    };
+    const jiraPreview: TrackerIssuePreview = {
+      provider: "jira",
+      id: "10099",
+      key: "PROJ-99",
+      title: "Add SSO",
+      body: "Support OIDC login",
+      bodyTruncated: false,
+      url: "https://acme.atlassian.net/browse/PROJ-99",
+      state: "To Do",
+      labels: ["sso"],
+      assignee: "Linus",
+      suggestedBranchSlug: "jira-proj-99-add-sso",
+    };
+    native.previewTrackerIssue
+      .mockResolvedValueOnce(gitlabPreview)
+      .mockResolvedValueOnce(jiraPreview);
+
+    await renderDialog();
+
+    // 1. Self-hosted GitLab URL
+    fireEvent.change(screen.getByLabelText("GitHub issue"), {
+      target: { value: "https://git.corp.internal/platform/api/-/issues/42" },
+    });
+    expect(screen.getByLabelText("Issue tracker provider")).toHaveValue("gitlab");
+    expect(screen.getByTestId("detected-issue-ref")).toHaveTextContent("Detected GitLab · #42");
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Load issue" }));
+    });
+    expect(native.previewTrackerIssue).toHaveBeenCalledWith({
+      workspaceId: "orca-lite",
+      provider: "gitlab",
+      issueRef: "https://git.corp.internal/platform/api/-/issues/42",
+    });
+    expect(screen.getByLabelText("Worktree slug")).toHaveValue("gl-42-fix-race");
+
+    // 2. Jira Cloud URL
+    fireEvent.change(screen.getByLabelText("GitLab issue"), {
+      target: { value: "https://acme.atlassian.net/browse/PROJ-99" },
+    });
+    expect(screen.getByLabelText("Issue tracker provider")).toHaveValue("jira");
+    expect(screen.getByTestId("detected-issue-ref")).toHaveTextContent("Detected Jira · PROJ-99");
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Load issue" }));
+    });
+    expect(native.previewTrackerIssue).toHaveBeenLastCalledWith({
+      workspaceId: "orca-lite",
+      provider: "jira",
+      issueRef: "https://acme.atlassian.net/browse/PROJ-99",
+    });
+    expect(screen.getByLabelText("Worktree slug")).toHaveValue("jira-proj-99-add-sso");
+    expect(screen.getByRole("button", { name: "Create Worktree from Issue PROJ-99" })).toBeInTheDocument();
+
+    // 3. GitHub URL switches back to GitHub
+    fireEvent.change(screen.getByLabelText("Jira issue"), {
+      target: { value: "https://github.com/acme/widgets/issues/12" },
+    });
+    expect(screen.getByLabelText("Issue tracker provider")).toHaveValue("github");
+    expect(screen.getByTestId("detected-issue-ref")).toHaveTextContent("Detected GitHub · #12");
+  });
+
+  it("shows provider-specific authentication guidance on unauthorized tracker errors", async () => {
+    native.previewTrackerIssue.mockRejectedValue({
+      code: "UNAUTHORIZED",
+      message: "Linear rejected credentials (HTTP 401)",
+    });
+
+    await renderDialog();
+
+    fireEvent.change(screen.getByLabelText("Issue tracker provider"), {
+      target: { value: "linear" },
+    });
+    fireEvent.change(screen.getByLabelText("Linear issue"), {
+      target: { value: "ENG-123" },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Load issue" }));
+    });
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      /Couldn't authenticate with Linear\. Check your ferryx-vault item or tracker secret\./,
+    );
+    expect(screen.queryByLabelText("Issue preview")).toBeNull();
   });
 });
 

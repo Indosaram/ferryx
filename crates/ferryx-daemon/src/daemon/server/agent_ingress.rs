@@ -921,6 +921,10 @@ impl DaemonServer {
                 })
                 .and_then(|observation| observation.last_action);
             let session_id = state.session_id.clone();
+            let previous_state = states.current(&session_id).map(|current| current.state);
+            let new_state = state.state.clone();
+            let turn_agent = state.agent.clone();
+            let turn_started_flag = line.as_ref().is_some_and(|line| line.turn_started);
             // Stored first: the publish makes the observer read the pane's dialog again.
             if let Some(pending) = line.as_ref().and_then(|line| line.permissions.clone()) {
                 self.remote_state
@@ -933,6 +937,44 @@ impl DaemonServer {
                     &session_id,
                     current.provider_session.as_ref().map(|s| s.id.as_str()),
                 );
+            }
+            if crate::daemon::turn_checkpoint::should_capture_turn_checkpoint(
+                previous_state.as_deref(),
+                &new_state,
+                turn_started_flag,
+            ) {
+                let target = sessions
+                    .session_metadata
+                    .read()
+                    .get(&session_id)
+                    .map(|meta| {
+                        (
+                            meta.cwd.clone(),
+                            meta.workspace_id.clone(),
+                            meta.worktree.is_some(),
+                        )
+                    });
+                if let Some((cwd, workspace_id, has_managed_worktree)) = target {
+                    let now_ms = crate::agent_accounts::now_ms();
+                    drop(ferryx_foundation::task::spawn(async move {
+                        if let Err(error) =
+                            crate::daemon::turn_checkpoint::maybe_capture_managed_turn_checkpoint(
+                                cwd,
+                                workspace_id,
+                                has_managed_worktree,
+                                turn_agent,
+                                None,
+                                now_ms,
+                            )
+                            .await
+                        {
+                            tracing::debug!(
+                                %error,
+                                "Could not capture automatic turn worktree checkpoint"
+                            );
+                        }
+                    }));
+                }
             }
             if let Some(line) = line {
                 if line.turn_failed {
@@ -1111,39 +1153,23 @@ impl DaemonServer {
         let Some((id, source, launched_here, transcript_path)) = discovered else {
             return false;
         };
-        let cwd_fallback = source == ferryx_scope::agent_discovery::DiscoverySource::CwdFallback;
-        // pi keeps no transcript open on idle and reports its exact transcript path through its
-        // extension (ctx.sessionManager), so never bind a CWD guess for pi.
-        if cwd_fallback && agent == "pi" {
+        // A CWD-based store/cache lookup is not process-bound and can point to another session in
+        // the same directory, so never bind it to this pane; keep probing until a live handle or
+        // hook report names the real conversation.
+        if source == ferryx_scope::agent_discovery::DiscoverySource::CwdFallback {
             return false;
         }
         // Still the best guess for a pane nothing else names, but it must not replace the
-        // conversation a client already stored. A CWD fallback is never treated as confirmed.
-        let launch_argv = cwd_fallback
-            || (!launched_here && binding_discovery(agent, id.clone(), source).is_none());
-        // Never assign a CWD-guessed conversation that another live pane already owns.
-        if cwd_fallback
-            && self.agent_states.continue_sources().iter().any(|other| {
-                other.session_id != session_id
-                    && other.agent.as_deref().is_some_and(|other_agent| {
-                        crate::terminal::foreground::same_agent_family(other_agent, agent)
-                    })
-                    && other
-                        .provider_session
-                        .as_ref()
-                        .is_some_and(|provider| provider.id == id)
-            })
-        {
-            return false;
-        }
+        // conversation a client already stored.
+        let launch_argv = !launched_here && binding_discovery(agent, id.clone(), source).is_none();
         let retained = self.agent_states.retained_state(session_id);
         let current = self.agent_states.current(session_id);
         let already_published = retained
             .as_ref()
             .and_then(|state| state.provider_session.as_ref())
             .is_some_and(|provider| provider.id == id);
-        // An id marked as read from an older launch or CWD fallback is news once a live handle
-        // or new launch names it.
+        // An id marked as read from an older launch is news once a live handle or new launch names
+        // it.
         let confirms = !launch_argv
             && current
                 .as_ref()
@@ -1157,7 +1183,7 @@ impl DaemonServer {
             baseline.as_ref(),
         );
         if (already_published && !confirms) || holds_live {
-            return !cwd_fallback;
+            return true;
         }
         let report = discovered_machine_report_with_transcript(
             session_id,
@@ -1194,9 +1220,7 @@ impl DaemonServer {
                     self.agent_states
                         .publish_discovered(state, baseline.as_ref());
                 }
-                // Keep probing with backoff after a CWD fallback so a live open handle or hook
-                // report can confirm or replace the guess.
-                !cwd_fallback
+                true
             }
             Some((outcome, _)) => {
                 tracing::debug!(

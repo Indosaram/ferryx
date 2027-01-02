@@ -142,7 +142,7 @@ Ferryx is a good fit if you:
 - run more than one CLI coding agent (for example Claude Code and Codex) on the same repository and want one worktree convention for all of them;
 - want agent sessions to keep running after you close the window, and to replay missed output when you come back;
 - want to check on or steer a long agent run from your phone;
-- are an individual or a company small enough to use it free (see the [license FAQ](https://ferryx.dev/docs/license/)).
+- want an MIT-licensed open-source workspace you can audit, modify, or self-host for any team size (see the [license FAQ](https://ferryx.dev/docs/license/)).
 
 Ferryx is probably not for you yet if you:
 
@@ -315,18 +315,19 @@ ferryx/
 
 ## Contributing
 
-Contributions are welcome. Branch from `main`, run the validation commands above, sign the
-[CLA](CLA.md), and open a pull request describing the user-visible result.
+Contributions are welcome. Branch from `main`, run the validation commands above, and open a pull
+request describing the user-visible result. Contributions are accepted under the
+[MIT License](LICENSE) (inbound = outbound); see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 Questions and ideas are welcome in [Discord](https://discord.gg/Z2hBkQEHUG).
 
 ## License
 
-Source-available under the [Ferryx License](LICENSE). See the [license FAQ](https://ferryx.dev/docs/license/) for allowed and disallowed cases with governing clauses.
+Open source under the [MIT License](LICENSE). See the [license FAQ](https://ferryx.dev/docs/license/) for common questions and historical release details.
 
-- **Free for:** personal use, education at an accredited school or university, open-source work not paid for by a larger company, non-profits, and companies (with affiliates) having fewer than 50 employees/contractors and less than USD 5M in annual revenue.
-- **Team plan required for:** larger companies using Ferryx for work (per seat, after a 90-day transition period once the Team plan opens).
-- **Self-hosted relay, earlier releases & CLA:** anyone may run `ferryx-relay` free of charge (desktop app, CLI, and mobile app still follow the company-size rule). Releases before the Ferryx License remain under SUL-1.0. Contributions require signing the [CLA](CLA.md); see [CONTRIBUTING.md](CONTRIBUTING.md).
+- **Free for everyone:** the desktop app, headless CLI, mobile companion, and self-hosted relay (`ferryx-relay`) are MIT open source with no company-size cap or commercial-use restriction.
+- **Trademarks & hosted service:** the MIT License covers source code and does not grant rights to the Ferryx name, logo, or official hosted service branding (`ferryx.dev` / `relay.ferryx.dev`); see [TRADEMARK.md](TRADEMARK.md). Optional paid plans cover the official hosted managed relay network and enterprise services ([Pricing & Plans](https://ferryx.dev/docs/pricing/)).
+- **Earlier releases & contributions:** releases published before the MIT transition remain under the license they shipped with (Ferryx License 1.0 or SUL-1.0). Contributions follow standard MIT inbound = outbound; see [CONTRIBUTING.md](CONTRIBUTING.md) and [CLA.md](CLA.md).
 
 ## Code Signing Policy
 

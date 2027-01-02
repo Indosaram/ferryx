@@ -5,6 +5,7 @@ use super::{
     reachability::ReachabilityState,
     service::PairedHostService,
 };
+use ferryx_daemon_client::daemon::protocol::RdShareOp;
 pub use ferryx_daemon_client::paired_host::client::BROWSER_MAX_FRAME_BYTES;
 pub use ferryx_daemon_client::paired_host::client::CHAT_TURN_TOO_LARGE;
 pub use ferryx_daemon_client::paired_host::client::VAULT_SYNC_REQUEST_TIMEOUT;
@@ -15,6 +16,7 @@ pub use ferryx_daemon_client::paired_host::client::{
 use ferryx_daemon_client::paired_host::client::{Result, Route};
 use ferryx_daemon_client::remote::machine_protocol as m;
 use ferryx_foundation::scoped_contracts::Epoch;
+use ferryx_rd_proto::{ferryx_rd_step, AgentErrorReason, AgentSurface};
 use reqwest::{Method, Url};
 use serde::{de::DeserializeOwned, Deserialize};
 use std::time::Duration;
@@ -56,6 +58,57 @@ fn is_wire_code(code: &str) -> bool {
         && code
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// The most input events a failed remote desktop request can report as already applied. Far above
+/// any real request; a larger count is dropped, because a clamped one would misplace the resume.
+const RD_MAX_APPLIED_EVENTS: u64 = 1 << 20;
+
+/// What a failed remote desktop input request may tell the agent: a known `reason`, the `next`
+/// steps this build suggests for it, and how many input events were applied before the failure.
+fn rd_input_failure_details(
+    code: &str,
+    remote: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    use AgentErrorReason as Reason;
+    let mut details = serde_json::Map::new();
+    let reason = remote
+        .get("reason")
+        .and_then(|reason| Reason::deserialize(reason).ok());
+    // `INVALID_REQUEST` is every route's code; only these reasons mark a refused input action.
+    if code == "INVALID_REQUEST"
+        && !matches!(
+            reason,
+            Some(
+                Reason::ActionTooLarge
+                    | Reason::UnknownKey
+                    | Reason::UnmappableKey
+                    | Reason::EmptyHotkey
+                    | Reason::InvalidCoordinates
+            )
+        )
+    {
+        return details;
+    }
+    if let Some(reason) = reason {
+        details.insert("reason".into(), serde_json::json!(reason));
+        let next: Vec<String> = reason
+            .next(AgentSurface::Mcp)
+            .iter()
+            .map(|step| ferryx_rd_step(step))
+            .collect();
+        if !next.is_empty() {
+            details.insert("next".into(), next.into());
+        }
+    }
+    if let Some(applied) = remote
+        .get("applied")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|applied| *applied <= RD_MAX_APPLIED_EVENTS)
+    {
+        details.insert("applied".into(), applied.into());
+    }
+    details
 }
 
 /// Remote prose and arbitrary detail keys never cross the native boundary.
@@ -183,6 +236,11 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
         | "RD_DISPLAY_SWITCH_FAILED"
         | "RD_CLIPBOARD_FAILED"
         | "RD_INPUT_FAILED"
+        // Remote desktop share refusals.
+        | "RD_SHARE_LIMIT"
+        | "RD_SHARE_REFUSED"
+        | "RD_SHARE_RELAY_REQUIRED"
+        | "RD_SHARE_UNSUPPORTED"
         | "MACHINE_SERVICES_UNAVAILABLE" => error.code.as_str(),
         // A supervisor wire code (the hub contract maps it to a status other than 500): a
         // standby's forwarded call reports the holder's typed refusal, not a generic one. Only
@@ -284,6 +342,9 @@ fn project_remote_error(error: m::MachineError) -> m::MachineError {
     }
     if code == "CONTROL_CONFLICT" {
         details.extend(control_conflict_details(&error.details));
+    }
+    if matches!(code, "RD_INPUT_FAILED" | "INVALID_REQUEST") {
+        details.extend(rd_input_failure_details(code, &error.details));
     }
     if matches!(
         code,
@@ -984,9 +1045,13 @@ fn relay_session_kind(ticket_target: &str) -> ferryx_remote_core::relay_protocol
 /// UDP datagram, with headroom.
 pub const REMOTE_DESKTOP_MAX_FRAME_BYTES: usize = 256 * 1024;
 const REMOTE_DESKTOP_PAIR_MAX_BYTES: usize = 64 * 1024;
+/// Above the largest share list: 64 grants of at most 404 bytes each.
+const REMOTE_DESKTOP_SHARE_MAX_BYTES: usize = 64 * 1024;
 const REMOTE_DESKTOP_DIRECT_BUDGET: Duration = Duration::from_secs(3);
 /// Request header a direct remote desktop stream sends to opt into QUIC datagram media.
 pub const RD_DGRAM_OPT_IN_HEADER: &str = "x-ferryx-rd-dgram";
+/// Request header naming the redeemed share a remote desktop request uses.
+pub const RD_SHARE_HEADER: &str = "x-ferryx-rd-share";
 /// HTTP 101 response header carrying the hex datagram channel id the host minted.
 pub const RD_DGRAM_ID_HEADER: &str = "x-ferryx-rd-dgram-id";
 
@@ -1024,20 +1089,34 @@ fn rd_dgram_channel_id(headers: &tokio_tungstenite::tungstenite::http::HeaderMap
     u64::from_str_radix(value.trim(), 16).ok()
 }
 
+/// A remote desktop needs a Machine grant, or a joined share (an alphanumeric id).
+fn check_remote_desktop_access(host: &HostView, share: Option<&str>) -> Result<()> {
+    match share {
+        Some(id) if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) => {
+            Err(ClientError::local("INVALID_REQUEST"))
+        }
+        None if host.grant_scope != GrantScope::Machine => {
+            Err(ClientError::local("MACHINE_ACCESS_REQUIRED"))
+        }
+        _ => Ok(()),
+    }
+}
+
 impl MachineClient {
     /// `POST /api/v1/remote-desktop/pair` on a Machine-scope paired host and returns the
-    /// raw JSON body. A token the host rotates on this request is not adopted: the
-    /// inventory belongs to the daemon, and the previous token stays valid until expiry.
+    /// raw JSON body. With `share`, a grant this device joined, no Machine scope is needed and
+    /// the request stays on the relay, the only way the host serves a share. A token the host
+    /// rotates on this request is not adopted: the inventory belongs to the daemon, and the
+    /// previous token stays valid until expiry.
     pub async fn remote_desktop_pair(
         &self,
         service: &PairedHostService,
         host_id: String,
         generation: Epoch,
+        share: Option<&str>,
     ) -> Result<Vec<u8>> {
         let (host, lease) = service.capture_operation(host_id, generation).await?;
-        if host.grant_scope != GrantScope::Machine {
-            return Err(ClientError::local("MACHINE_ACCESS_REQUIRED"));
-        }
+        check_remote_desktop_access(&host, share)?;
         let route = Route {
             method: Method::POST,
             segments: vec!["remote-desktop".to_owned(), "pair".to_owned()],
@@ -1056,13 +1135,12 @@ impl MachineClient {
             budget_secs: Some(30),
             conflict_is_answer: false,
             saw_conflict: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            e2e_only: false,
+            e2e_only: share.is_some(),
+            relay_only: share.is_some(),
+            rd_share: share.map(str::to_owned),
+            media_type: "application/json",
         };
-        let http = self.http_client();
-        super::direct_client::ensure_direct(&http, &host, &lease, REMOTE_DESKTOP_DIRECT_BUDGET)
-            .await;
-        let (bytes, _rotated) = self.http_rotating(&host, &lease, &route).await?;
-        Ok(bytes)
+        self.remote_desktop_post(&host, &lease, &route).await
     }
 
     /// `POST /api/v1/remote-desktop/agent` on a Machine-scope Control paired host (`remoteDesktopAgentV1`).
@@ -1097,14 +1175,73 @@ impl MachineClient {
             conflict_is_answer: false,
             saw_conflict: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             e2e_only: false,
+            relay_only: false,
+            rd_share: None,
+            media_type: "application/json",
         };
-        let http = self.http_client();
-        super::direct_client::ensure_direct(&http, &host, &lease, REMOTE_DESKTOP_DIRECT_BUDGET)
-            .await;
-        match self.http_rotating(&host, &lease, &route).await {
+        self.remote_desktop_post(&host, &lease, &route).await
+    }
+
+    /// Runs one operation on a paired host's remote desktop shares. `body` and the answer are
+    /// the wire bytes of [`super::rd_share`]. An owner operation needs a Machine grant; redeeming
+    /// needs none, but the host takes a ticket only from a relayed device.
+    pub async fn remote_desktop_share(
+        &self,
+        service: &PairedHostService,
+        host_id: String,
+        generation: Epoch,
+        op: &RdShareOp,
+        body: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        let redeem = matches!(op, RdShareOp::Redeem { .. });
+        let (host, lease) = service.capture_operation(host_id, generation).await?;
+        if !redeem && host.grant_scope != GrantScope::Machine {
+            return Err(ClientError::local("MACHINE_ACCESS_REQUIRED"));
+        }
+        let route = Route {
+            method: Method::POST,
+            segments: ["remote-desktop", "share", super::rd_share::action(op)]
+                .map(str::to_owned)
+                .to_vec(),
+            query: vec![],
+            body: Some(body),
+            capability: None,
+            conversation_guard_capability: None,
+            bots_capability: None,
+            bot_wire_id: None,
+            request_id: None,
+            response_limit: REMOTE_DESKTOP_SHARE_MAX_BYTES,
+            request_limit: REMOTE_DESKTOP_SHARE_MAX_BYTES,
+            too_large: "PAYLOAD_TOO_LARGE",
+            idempotent: matches!(op, RdShareOp::List),
+            budget_secs: Some(30),
+            conflict_is_answer: false,
+            saw_conflict: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            e2e_only: redeem,
+            relay_only: redeem,
+            rd_share: None,
+            media_type: "application/octet-stream",
+        };
+        self.remote_desktop_post(&host, &lease, &route).await
+    }
+
+    /// Sends `route` over the best path. A lost answer to a route that is not idempotent
+    /// surfaces as `OPERATION_OUTCOME_UNKNOWN`.
+    async fn remote_desktop_post(
+        &self,
+        host: &HostView,
+        lease: &CredentialLease,
+        route: &Route,
+    ) -> Result<Vec<u8>> {
+        if !route.relay_only {
+            let http = self.http_client();
+            super::direct_client::ensure_direct(&http, host, lease, REMOTE_DESKTOP_DIRECT_BUDGET)
+                .await;
+        }
+        match self.http_rotating(host, lease, route).await {
             Ok((bytes, _rotated)) => Ok(bytes),
             Err(err)
-                if mutating
+                if !route.idempotent
                     && matches!(
                         err.code.as_str(),
                         "TIMEOUT"
@@ -1123,23 +1260,27 @@ impl MachineClient {
     /// the direct adapter when one is published and the end-to-end relay tunnel otherwise.
     /// The gateway authorizes this route with the bearer itself (no socket ticket), so the
     /// direct attempt sends only the Authorization header and the datagram opt-in.
+    /// `share` names a joined share, as in [`Self::remote_desktop_pair`].
     pub async fn remote_desktop_stream_with_transport(
         &self,
         service: &PairedHostService,
         host_id: String,
         generation: Epoch,
+        share: Option<&str>,
     ) -> Result<RdStreamConnection> {
         let (host, lease) = service.capture_operation(host_id, generation).await?;
-        if host.grant_scope != GrantScope::Machine {
-            return Err(ClientError::local("MACHINE_ACCESS_REQUIRED"));
-        }
-        let http = self.http_client();
-        super::direct_client::ensure_direct(&http, &host, &lease, REMOTE_DESKTOP_DIRECT_BUDGET)
-            .await;
+        check_remote_desktop_access(&host, share)?;
         let segments = ["api", "v1", "remote-desktop", "stream"].map(str::to_owned);
-        let base = super::direct_client::request_base(&host)?;
-        let direct = match base.direct_epoch {
-            Some(epoch) => match self.remote_desktop_direct_socket(&base.url, &lease).await {
+        let base = if share.is_none() {
+            let http = self.http_client();
+            super::direct_client::ensure_direct(&http, &host, &lease, REMOTE_DESKTOP_DIRECT_BUDGET)
+                .await;
+            Some(super::direct_client::request_base(&host)?)
+        } else {
+            None
+        };
+        let direct = match base.and_then(|base| Some((base.direct_epoch?, base.url))) {
+            Some((epoch, url)) => match self.remote_desktop_direct_socket(&url, &lease).await {
                 Ok((socket, dgram_channel_id)) => Some(RdStreamConnection {
                     socket,
                     transport: RdBridgeTransport::Direct {
@@ -1172,6 +1313,7 @@ impl MachineClient {
                         REMOTE_DESKTOP_STREAM_TARGET,
                         REMOTE_DESKTOP_MAX_FRAME_BYTES,
                         false,
+                        share,
                     )
                     .await?;
                 RdStreamConnection {
@@ -1193,7 +1335,7 @@ impl MachineClient {
         host_id: String,
         generation: Epoch,
     ) -> Result<super::secure_http::PairedSocket> {
-        self.remote_desktop_stream_with_transport(service, host_id, generation)
+        self.remote_desktop_stream_with_transport(service, host_id, generation, None)
             .await
             .map(|connection| connection.socket)
     }
@@ -1208,7 +1350,7 @@ impl MachineClient {
         generation: Epoch,
     ) -> Result<(super::secure_http::PairedSocket, RemoteDesktopRoute)> {
         let connection = self
-            .remote_desktop_stream_with_transport(service, host_id, generation)
+            .remote_desktop_stream_with_transport(service, host_id, generation, None)
             .await?;
         let route = match connection.transport {
             RdBridgeTransport::Direct { .. } => RemoteDesktopRoute::Direct,
@@ -1980,6 +2122,7 @@ impl MachineClient {
                     ticket_target,
                     max_frame,
                     base.direct_epoch.is_some(),
+                    None,
                 )
                 .await?;
             let direct_epoch = if path == super::path_select::AttachPath::Direct {
@@ -2011,6 +2154,7 @@ impl MachineClient {
                     ticket_target,
                     max_frame,
                     false,
+                    None,
                 )
                 .await
                 .map(|(socket, _)| (socket, None))
@@ -2032,6 +2176,7 @@ impl MachineClient {
         ticket_target: &str,
         max_frame: usize,
         prefer_direct_mux: bool,
+        rd_share: Option<&str>,
     ) -> Result<(
         super::secure_http::PairedSocket,
         super::path_select::AttachPath,
@@ -2064,9 +2209,10 @@ impl MachineClient {
             _ = cancelled.changed() => Err(ClientError::local("PAIRED_HOST_STALE_GENERATION")),
             result = async {
                 if prefer_direct_mux {
-                    let _ = super::secure_http::promote_mux_to_direct(&target).await;
+                    let _ = super::secure_http::promote_mux_to_direct_for_path(&target, &path).await;
                 }
-                super::secure_http::open_secure_websocket_with_path(&target, &path, config).await
+                super::secure_http::open_secure_websocket_with_path(&target, &path, rd_share, config)
+                    .await
             } => result,
         }
     }
@@ -2302,14 +2448,17 @@ impl MachineClient {
         let bearer = lease.token()?.to_owned();
         let mut headers = vec![
             ("Authorization", format!("Bearer {bearer}")),
-            ("Accept", "application/json".to_owned()),
+            ("Accept", route.media_type.to_owned()),
             (
                 "X-Ferryx-Client-Build",
                 super::secure_http::CLIENT_BUILD.to_owned(),
             ),
         ];
         if route.body.is_some() {
-            headers.push(("Content-Type", "application/json".to_owned()));
+            headers.push(("Content-Type", route.media_type.to_owned()));
+        }
+        if let Some(share) = &route.rd_share {
+            headers.push((RD_SHARE_HEADER, share.clone()));
         }
         let limit = if directory {
             m::DIRECTORY_JSON_MAX_BYTES
@@ -2333,10 +2482,20 @@ impl MachineClient {
             session_kind: ferryx_remote_core::relay_protocol::SessionKind::Http,
         };
         let mut cancellation = lease.cancellation();
-        let response = tokio::select! { biased;
-            _ = cancellation.changed() => return Err(ClientError::local("PAIRED_HOST_STALE_GENERATION")),
-            result = tokio::time::timeout(
-                budget,
+        let request = async {
+            if route.relay_only {
+                // Boxed: every paired operation polls through this frame.
+                Box::pin(super::secure_http::relay_request(
+                    &target,
+                    route.method.as_str(),
+                    &path,
+                    &headers,
+                    route.body.as_deref(),
+                    limit,
+                    route.idempotent,
+                ))
+                .await
+            } else {
                 super::secure_http::shared_request(
                     &target,
                     route.method.as_str(),
@@ -2345,8 +2504,13 @@ impl MachineClient {
                     route.body.as_deref(),
                     limit,
                     route.idempotent,
-                ),
-            ) => result.map_err(|_| ClientError::local("TIMEOUT"))??,
+                )
+                .await
+            }
+        };
+        let response = tokio::select! { biased;
+            _ = cancellation.changed() => return Err(ClientError::local("PAIRED_HOST_STALE_GENERATION")),
+            result = tokio::time::timeout(budget, request) => result.map_err(|_| ClientError::local("TIMEOUT"))??,
         };
         let status = reqwest::StatusCode::from_u16(response.status)
             .map_err(|_| ClientError::local("PAIRED_HOST_INVALID_RESPONSE"))?;
@@ -2359,10 +2523,10 @@ impl MachineClient {
         let content_type = response
             .header("content-type")
             .and_then(|v| reqwest::header::HeaderValue::from_str(v).ok());
-        let json = response
+        let expected_type = response
             .header("content-type")
-            .is_some_and(|v| v.split(';').next().map(str::trim) == Some("application/json"));
-        if status.is_success() && !json {
+            .is_some_and(|v| v.split(';').next().map(str::trim) == Some(route.media_type));
+        if status.is_success() && !expected_type {
             return Err(ClientError::local("PAIRED_HOST_INVALID_RESPONSE"));
         }
         let rotated = response
@@ -2418,7 +2582,7 @@ impl MachineClient {
         }
         if let Some(body) = &route.body {
             request = request
-                .header("content-type", "application/json")
+                .header("content-type", route.media_type)
                 .body(body.clone());
         }
         let mut cancellation = lease.cancellation();
@@ -2433,8 +2597,8 @@ impl MachineClient {
                 let limit=if directory {m::DIRECTORY_JSON_MAX_BYTES} else {route.response_limit};
                 if response.content_length().is_some_and(|n| n>limit as u64) { return Err(ClientError::local("PAYLOAD_TOO_LARGE")); }
                 if status.as_u16() == 204 { return Ok((b"null".to_vec(), None)); }
-                let json=response.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(';').next().map(str::trim)==Some("application/json"));
-                if status.is_success() && !json { return Err(ClientError::local("PAIRED_HOST_INVALID_RESPONSE")); }
+                let expected_type=response.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|v| v.split(';').next().map(str::trim)==Some(route.media_type));
+                if status.is_success() && !expected_type { return Err(ClientError::local("PAIRED_HOST_INVALID_RESPONSE")); }
                 let content_type = response.headers().get("content-type").cloned();
                 let relay_stage = response
                     .headers()

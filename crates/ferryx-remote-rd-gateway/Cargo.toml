@@ -46,6 +46,7 @@ windows-sys = { version = "0.59", default-features = false, features = [
 ] }
 
 [dev-dependencies]
+ferryx-rd-host = { path = "../ferryx-rd/ferryx-rd-host", default-features = false, features = ["testing"] }
 ferryx-remote-core = { path = "../ferryx-remote-core", features = ["test-support"] }
 tempfile = "3.17"
 tokio = { version = "1.53", features = ["test-util"] }

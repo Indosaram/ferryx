@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use crate::apns::{ApnsEnvironment, ApnsSender};
 use crate::fcm::{FcmCredentials, FcmSender};
-use crate::signal::MailSignal;
+use crate::signal::{MailSignal, SealedMailEnvelope, SEALED_ALERT_TTL_SECS};
 use crate::{non_empty_env, unix_now, Attempt};
 
 const MAX_BACKOFF: Duration = Duration::from_secs(15 * 60);
@@ -32,6 +32,14 @@ pub enum DeliveryOutcome {
     /// No credentials are configured for this platform. Nothing was sent.
     Unavailable,
     Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SealedAlertOutcome {
+    Delivered,
+    Gone,
+    RateLimited,
+    Unavailable(&'static str),
 }
 
 /// Wall clock and waiting, replaceable so retry tests never sleep.
@@ -163,6 +171,50 @@ impl MailPushService {
                     }
                     self.clock.sleep(delay).await;
                     backoff = (backoff * 2).min(MAX_BACKOFF);
+                }
+            }
+        }
+    }
+
+    /// Sends one sealed agent alert without backoff sleeps (retrying at most once on an expired
+    /// provider token). Never logs tokens or envelopes.
+    pub async fn send_sealed_alert(
+        &self,
+        destination: Destination<'_>,
+        envelope: &SealedMailEnvelope,
+        urgent: bool,
+    ) -> SealedAlertOutcome {
+        let now = self.clock.now();
+        let expires_at = now.saturating_add(SEALED_ALERT_TTL_SECS);
+        let mut reauthenticated = false;
+        loop {
+            let attempt = match destination {
+                Destination::Apns { environment, token } => {
+                    let Some(apns) = &self.apns else {
+                        return SealedAlertOutcome::Unavailable("APNS_UNCONFIGURED");
+                    };
+                    let request = envelope.apns_alert_request(urgent, expires_at);
+                    apns.attempt(environment, token, &request).await
+                }
+                Destination::Fcm { token } => {
+                    let Some(fcm) = &self.fcm else {
+                        return SealedAlertOutcome::Unavailable("FCM_UNCONFIGURED");
+                    };
+                    let message = envelope.fcm_alert_message(token, urgent, SEALED_ALERT_TTL_SECS);
+                    fcm.attempt(&message).await
+                }
+            };
+            match attempt {
+                Attempt::Delivered => return SealedAlertOutcome::Delivered,
+                Attempt::Gone => return SealedAlertOutcome::Gone,
+                Attempt::Reauthenticate(_) if !reauthenticated => {
+                    reauthenticated = true;
+                }
+                Attempt::Retry { message, .. } if message.contains("answered 429") => {
+                    return SealedAlertOutcome::RateLimited;
+                }
+                Attempt::Reauthenticate(_) | Attempt::Retry { .. } | Attempt::Failed(_) => {
+                    return SealedAlertOutcome::Unavailable("PROVIDER_UNAVAILABLE");
                 }
             }
         }

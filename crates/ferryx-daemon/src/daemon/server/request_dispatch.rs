@@ -246,7 +246,8 @@ impl DaemonServer {
             DaemonRequest::AgentMemoryBlock { .. }
             | DaemonRequest::Mail { .. }
             | DaemonRequest::Browser { .. }
-            | DaemonRequest::RemoteDesktopAgent { .. } => false,
+            | DaemonRequest::RemoteDesktopAgent { .. }
+            | DaemonRequest::RemoteDesktopShare { .. } => false,
             _ => request_session_id(request).is_some_and(barred),
         }
     }
@@ -1493,8 +1494,8 @@ impl DaemonServer {
                     if self.session_router.is_local_session(&session_id) {
                         // Prefer a conversation this daemon already learned for the same agent
                         // family before walking the process table; if none is stored yet, fall
-                        // back to launch-argv / CWD discovery so a resumed idle pane is still
-                        // recoverable rather than returning None.
+                        // back to launch-argv discovery so a resumed idle pane is still
+                        // recoverable without binding a CWD-guessed conversation from another pane.
                         let existing_learned = self
                             .agent_states
                             .current(&session_id)
@@ -1520,21 +1521,6 @@ impl DaemonServer {
                             .terminal_service
                             .get_session(&session_id)
                             .and_then(|session| session.pid());
-                        let claimed_elsewhere: std::collections::HashSet<String> = self
-                            .agent_states
-                            .continue_sources()
-                            .into_iter()
-                            .filter(|other| {
-                                other.session_id != session_id
-                                    && other.agent.as_deref().is_some_and(|other_agent| {
-                                        crate::terminal::foreground::same_agent_family(
-                                            other_agent,
-                                            &agent_type,
-                                        )
-                                    })
-                            })
-                            .filter_map(|other| other.provider_session.map(|p| p.id))
-                            .collect();
                         let provider_session_id = match maybe_pid {
                             Some(pid) => {
                                 let agent_type = agent_type.clone();
@@ -1543,13 +1529,9 @@ impl DaemonServer {
                                     let (id, source) =
                                         ferryx_scope::agent_discovery::discover_agent_session(pid, &agent_type)?;
                                     binding_discovery(&agent_type, id.clone(), source).or_else(|| {
-                                        if !allow_fallback {
-                                            return None;
-                                        }
-                                        if source
-                                            == ferryx_scope::agent_discovery::DiscoverySource::CwdFallback
-                                            && (agent_type.trim().eq_ignore_ascii_case("pi")
-                                                || claimed_elsewhere.contains(&id))
+                                        if !allow_fallback
+                                            || source
+                                                == ferryx_scope::agent_discovery::DiscoverySource::CwdFallback
                                         {
                                             return None;
                                         }
@@ -2734,10 +2716,13 @@ impl DaemonServer {
                         error: crate::paired_host::service::ServiceError::unavailable(),
                     },
                 },
-                Ok(DaemonRequest::PairedHostForget { host_id, expected_generation }) => match self.paired_hosts.forget(host_id, expected_generation).await {
-                    Ok(()) => DaemonResponse::PairedHostForgetOk,
-                    Err(error) => DaemonResponse::PairedHostError { error },
-                },
+                Ok(DaemonRequest::PairedHostForget { host_id, expected_generation }) => {
+                    tracing::info!(%host_id, generation = expected_generation.0, "a local client asked to forget a paired host");
+                    match self.paired_hosts.forget(host_id, expected_generation).await {
+                        Ok(()) => DaemonResponse::PairedHostForgetOk,
+                        Err(error) => DaemonResponse::PairedHostError { error },
+                    }
+                }
                 Ok(DaemonRequest::PairedHostRevoke { host_id, generation }) => {
                     // Sent only after an operation answered UNAUTHORIZED: revoked only when a
                     // fresh Capabilities re-check confirms the rejection.
@@ -2767,9 +2752,18 @@ impl DaemonServer {
                     self.handle_remote_desktop_agent(host, controller_id, controller_label, op)
                         .await
                 }
+                // Boxed like the pane gates: this loop's poll frame holds every arm's future.
+                Ok(DaemonRequest::RemoteDesktopShare { host, op }) => {
+                    Box::pin(self.handle_remote_desktop_share(host, op)).await
+                }
                 Ok(DaemonRequest::GetAgentIntegration) => DaemonResponse::AgentIntegrationOk {
                     enabled: self.agent_integration.enabled(),
                 },
+                Ok(DaemonRequest::GetScrollbackPersistence) => {
+                    DaemonResponse::ScrollbackPersistenceOk {
+                        enabled: self.session_service.scrollback_persistence_enabled(),
+                    }
+                }
                 #[cfg(feature = "hub")]
                 Ok(DaemonRequest::SupervisorSnapshot { .. }) => DaemonResponse::SupervisorSnapshotOk {
                     snapshot: crate::hub_runtime::supervisor_snapshot(self.remote_state()).await,
@@ -3110,6 +3104,27 @@ impl DaemonServer {
                         Some(message) => DaemonResponse::Error {
                             message,
                             code: Some(crate::daemon::protocol::AGENT_INTEGRATION_ERROR_CODE.into()),
+                            details: None,
+                        },
+                    }
+                }
+                Ok(DaemonRequest::SetScrollbackPersistence { enabled }) => {
+                    let setting = Arc::clone(self.session_service.scrollback_persistence.setting());
+                    let saved = ferryx_foundation::blocking::run_blocking(move || {
+                        setting.set_blocking(enabled).map_err(|error| {
+                            ferryx_foundation::ipc_error::IpcError::internal(format!(
+                                "Failed to save scrollback persistence setting: {error}"
+                            ))
+                        })
+                    })
+                    .await;
+                    match saved {
+                        Ok(()) => DaemonResponse::ScrollbackPersistenceOk { enabled },
+                        Err(error) => DaemonResponse::Error {
+                            message: error.message,
+                            code: Some(
+                                crate::daemon::protocol::SCROLLBACK_PERSISTENCE_ERROR_CODE.into(),
+                            ),
                             details: None,
                         },
                     }

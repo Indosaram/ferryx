@@ -142,6 +142,12 @@ describe("readiness and actionFor", () => {
     expect(action.description.length).toBeGreaterThan(0);
   });
 
+  it("does not declare the supervisor macOS-or-Linux-only on legacy unsupported_platform status", () => {
+    const action = actionFor(status("unsupported_platform"));
+    expect(action.description).not.toMatch(/macOS or Linux/i);
+    expect(action.description).toContain("Update Ferryx");
+  });
+
   it("is unknown without a status and never asks", () => {
     expect(readiness(null)).toBe("unknown");
     expect(setupNeedsAttention(null)).toBe(false);

@@ -75,6 +75,7 @@ pub use ferryx_remote_gateway::daemon::workload_window;
 pub mod rollback;
 pub mod runtime_fs;
 pub mod runtime_stage;
+pub mod scrollback_persistence;
 pub mod server;
 pub use ferryx_terminal::session_lifecycle;
 #[cfg(windows)]
@@ -84,6 +85,7 @@ pub mod sidebar_snapshot;
 pub mod split_journal;
 pub mod supervisor;
 pub mod tunnel_dispatch;
+pub mod turn_checkpoint;
 #[cfg(feature = "hub")]
 pub use ferryx_hub_runtime::daemon::supervisor_lease_role;
 #[cfg(feature = "hub")]

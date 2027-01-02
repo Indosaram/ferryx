@@ -21,8 +21,60 @@ pub async fn cmd_voice_call_set_key(api_key: String) -> Result<SpeechKeyState, I
 }
 
 #[cfg_attr(feature = "desktop", tauri::command)]
-pub async fn cmd_voice_call_transcribe(wav_base64: String) -> Result<serde_json::Value, IpcError> {
-    ferryx_hub_runtime::voice_call::voice_call_transcribe(wav_base64).await
+pub async fn cmd_voice_call_transcribe(
+    wav_base64: String,
+    vocabulary: Option<Vec<String>>,
+    locale: Option<String>,
+) -> Result<serde_json::Value, IpcError> {
+    ferryx_hub_runtime::voice_call::voice_call_transcribe_with_options(
+        wav_base64,
+        vocabulary.unwrap_or_default(),
+        locale,
+    )
+    .await
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub fn cmd_voice_stt_local_status() -> ferryx_hub::local_stt::LocalSttStatus {
+    ferryx_hub_runtime::voice_call::voice_stt_local_status()
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn cmd_voice_stt_set_settings(
+    engine: String,
+    locale: Option<String>,
+    whisper_cli_path: Option<String>,
+    whisper_model: Option<String>,
+    custom_stt_base_url: Option<String>,
+) -> Result<ferryx_hub::local_stt::LocalSttStatus, IpcError> {
+    ferryx_hub_runtime::voice_call::voice_stt_set_settings(
+        engine,
+        locale,
+        whisper_cli_path,
+        whisper_model,
+        custom_stt_base_url,
+    )
+    .await
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn cmd_voice_stt_request_apple_permission(
+) -> Result<ferryx_hub::local_stt::LocalSttStatus, IpcError> {
+    ferryx_hub_runtime::voice_call::voice_stt_request_apple_permission().await
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn cmd_voice_stt_download_whisper_model(
+    model_id: String,
+) -> Result<ferryx_hub::local_stt::LocalWhisperModelInfo, IpcError> {
+    ferryx_hub_runtime::voice_call::voice_stt_download_whisper_model(model_id).await
+}
+
+#[cfg_attr(feature = "desktop", tauri::command)]
+pub async fn cmd_voice_stt_remove_whisper_model(
+    model_id: String,
+) -> Result<ferryx_hub::local_stt::LocalSttStatus, IpcError> {
+    ferryx_hub_runtime::voice_call::voice_stt_remove_whisper_model(model_id).await
 }
 
 #[cfg_attr(feature = "desktop", tauri::command)]

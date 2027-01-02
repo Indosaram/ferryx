@@ -328,19 +328,22 @@ impl DaemonSessionService {
                 crate::terminal::resume_cwd::resolve_agent_resume_cwd(Some(&startup))
                     .map_err(|_| "AGENT_TRANSCRIPT_UNVERIFIED")?
                     .ok_or("AGENT_TRANSCRIPT_UNVERIFIED")?;
-            if std::fs::canonicalize(transcript_cwd).map_err(|_| "AGENT_TRANSCRIPT_UNVERIFIED")?
-                != cwd
+            if !std::fs::canonicalize(transcript_cwd)
+                .map_err(|_| "AGENT_TRANSCRIPT_UNVERIFIED")?
+                .starts_with(&cwd)
             {
                 return Err("AGENT_CWD_MISMATCH".into());
             }
         } else if crate::terminal::resume_cwd::machine_spawn_admits_agent(agent) {
             // Every other family whose store records a cwd gets the same proof, read through the
             // resume-cwd lookup a remote spawn uses: the store record for this id must name the
-            // pane's own directory. copilot is the exception: its store writes no cwd
+            // pane's own directory or a folder inside it. copilot is the exception: its store writes no cwd
             // (`MACHINE_RESUME_NO_CWD_PROOF`), so there is nothing to compare; it is published on
             // the process-discovery proof alone and a remote spawn of it stays refused.
-            crate::terminal::resume_cwd::verify_machine_resume_cwd(agent, provider, &cwd, None)
-                .map_err(|code| code.to_string())?;
+            crate::terminal::resume_cwd::verify_machine_resume_cwd(
+                agent, provider, &cwd, &cwd, None,
+            )
+            .map_err(|code| code.to_string())?;
         }
         let claim =
             ProviderSessionClaimKey::from_startup(Some(&startup)).ok_or("AGENT_RESUME_INVALID")?;

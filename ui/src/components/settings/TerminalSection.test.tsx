@@ -101,6 +101,34 @@ describe("TerminalSection", () => {
     expect(screen.getByRole("switch", { name: /compress idle scrollback/i })).toHaveAttribute("aria-checked", "false");
   });
 
+  it("renders the persist scrollback across restarts toggle on by default and reports changes", () => {
+    const onPersistScrollbackAcrossReboots = vi.fn();
+    const { rerender } = render(
+      <TerminalSection
+        {...defaultProps}
+        onPersistScrollbackAcrossReboots={onPersistScrollbackAcrossReboots}
+      />,
+    );
+
+    const toggle = screen.getByRole("switch", { name: /preserve scrollback across restarts/i });
+    expect(toggle).toHaveAttribute("aria-checked", "true");
+
+    fireEvent.click(toggle);
+    expect(onPersistScrollbackAcrossReboots).toHaveBeenCalledExactlyOnceWith(false);
+
+    rerender(
+      <TerminalSection
+        {...defaultProps}
+        persistScrollbackAcrossReboots={false}
+        onPersistScrollbackAcrossReboots={onPersistScrollbackAcrossReboots}
+      />,
+    );
+    expect(screen.getByRole("switch", { name: /preserve scrollback across restarts/i })).toHaveAttribute(
+      "aria-checked",
+      "false",
+    );
+  });
+
   it("buffers font family changes and commits only on blur or Enter", () => {
     const onFontFamily = vi.fn();
     render(<TerminalSection {...defaultProps} onFontFamily={onFontFamily} />);

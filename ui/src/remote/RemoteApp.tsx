@@ -8864,25 +8864,10 @@ export const RemoteHostConnection: React.FC<{
       return { status: response.status, body };
     };
   }, [token, transportBaseUrl]);
-  const openChatLiveWs = useCallback(
-    async (path: string): Promise<WebSocket | TunnelWebSocket> => {
-      if (!transportBaseUrl || !token) throw new Error("No chat host connection is open.");
-      return remoteOpenSocket(transportBaseUrl, path, token);
-    },
-    [token, transportBaseUrl],
-  );
-  const chatLiveVoicePort = useMemo(
-    () =>
-      chatVoiceFetch
-        ? mobileNativeLiveVoicePort(remoteLiveVoicePort(chatVoiceFetch, openChatLiveWs))
-        : null,
-    [chatVoiceFetch, openChatLiveWs],
-  );
   const chatVoicePort = useMemo(() => {
     if (!chatVoiceFetch) return null;
-    const voicePort = remoteVoicePort(chatVoiceFetch);
-    return chatLiveVoicePort ? attachLiveVoicePort(voicePort, chatLiveVoicePort) : voicePort;
-  }, [chatLiveVoicePort, chatVoiceFetch]);
+    return remoteVoicePort(chatVoiceFetch);
+  }, [chatVoiceFetch]);
   const chatVoiceConversation = useVoiceConversation({
     port: chatVoicePort,
     send: (text) => handleChatComposerSend(text, false),
@@ -8893,6 +8878,7 @@ export const RemoteHostConnection: React.FC<{
     return {
       port: chatVoicePort,
       enabled: chatVoiceConversation.status.available === true,
+      transcribe: (wav, vocabulary) => chatVoicePort.transcribe(wav, { vocabulary }),
     };
   }, [chatVoiceConversation?.status, chatVoicePort]);
   const mobileKeyboardOpen = softKeyboardOpen && !desktopSidebar;

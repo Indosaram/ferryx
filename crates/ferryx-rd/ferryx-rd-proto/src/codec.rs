@@ -74,6 +74,50 @@ impl<'a> Decoder<'a> {
         ]))
     }
 
+    pub(crate) fn u16_be(&mut self, field: &'static str) -> Result<u16, CodecError> {
+        Ok(self.u16(field)?.swap_bytes())
+    }
+
+    pub(crate) fn u32_be(&mut self, field: &'static str) -> Result<u32, CodecError> {
+        Ok(self.u32(field)?.swap_bytes())
+    }
+
+    pub(crate) fn u64_be(&mut self, field: &'static str) -> Result<u64, CodecError> {
+        Ok(self.u64(field)?.swap_bytes())
+    }
+
+    /// Reads a UTF-8 string behind a `u8` length, at most `max` bytes long.
+    pub(crate) fn str_u8(&mut self, field: &'static str, max: usize) -> Result<String, CodecError> {
+        let length = self.u8(field)? as usize;
+        self.limited_utf8(length, field, max)
+    }
+
+    /// Reads a UTF-8 string behind a big-endian `u16` length, at most `max` bytes long.
+    pub(crate) fn str_u16_be(
+        &mut self,
+        field: &'static str,
+        max: usize,
+    ) -> Result<String, CodecError> {
+        let length = self.u16_be(field)? as usize;
+        self.limited_utf8(length, field, max)
+    }
+
+    fn limited_utf8(
+        &mut self,
+        length: usize,
+        field: &'static str,
+        max: usize,
+    ) -> Result<String, CodecError> {
+        if length > max {
+            return Err(CodecError::LengthLimit {
+                field,
+                actual: length,
+                max,
+            });
+        }
+        self.utf8(length, field)
+    }
+
     pub(crate) fn f32(&mut self, field: &'static str) -> Result<f32, CodecError> {
         Ok(f32::from_bits(self.u32(field)?))
     }
@@ -123,6 +167,44 @@ pub(crate) fn push_u64(output: &mut Vec<u8>, value: u64) {
     output.extend_from_slice(&value.to_le_bytes());
 }
 
+pub(crate) fn push_u16_be(output: &mut Vec<u8>, value: u16) {
+    output.extend_from_slice(&value.to_be_bytes());
+}
+
+pub(crate) fn push_u32_be(output: &mut Vec<u8>, value: u32) {
+    output.extend_from_slice(&value.to_be_bytes());
+}
+
+pub(crate) fn push_u64_be(output: &mut Vec<u8>, value: u64) {
+    output.extend_from_slice(&value.to_be_bytes());
+}
+
+/// Writes `value` behind a `u8` length.
+pub(crate) fn push_str_u8(
+    output: &mut Vec<u8>,
+    value: &str,
+    field: &'static str,
+    max: usize,
+) -> Result<(), CodecError> {
+    let bytes = checked_bytes(value, field, max)?;
+    output.push(usize_to_u8(bytes.len(), field)?);
+    output.extend_from_slice(bytes);
+    Ok(())
+}
+
+/// Writes `value` behind a big-endian `u16` length.
+pub(crate) fn push_str_u16_be(
+    output: &mut Vec<u8>,
+    value: &str,
+    field: &'static str,
+    max: usize,
+) -> Result<(), CodecError> {
+    let bytes = checked_bytes(value, field, max)?;
+    push_u16_be(output, usize_to_u16(bytes.len(), field)?);
+    output.extend_from_slice(bytes);
+    Ok(())
+}
+
 pub(crate) fn push_f32(output: &mut Vec<u8>, value: f32) {
     push_u32(output, value.to_bits());
 }
@@ -149,4 +231,29 @@ pub(crate) fn usize_to_u32(value: usize, field: &'static str) -> Result<u32, Cod
         actual: value,
         max: u32::MAX as usize,
     })
+}
+
+/// Asserts that `value` round-trips, that every shorter input is truncated and that a longer one
+/// is refused.
+#[cfg(test)]
+pub(crate) fn assert_exact_codec<T>(value: &T)
+where
+    T: crate::WireCodec + PartialEq + std::fmt::Debug,
+{
+    let mut wire = value.encode().unwrap();
+    assert_eq!(&T::decode(&wire).unwrap(), value);
+    for length in 0..wire.len() {
+        assert!(
+            matches!(
+                T::decode(&wire[..length]),
+                Err(CodecError::Truncated { .. })
+            ),
+            "{value:?} cut to {length} bytes"
+        );
+    }
+    wire.push(0);
+    assert!(matches!(
+        T::decode(&wire),
+        Err(CodecError::TrailingBytes { remaining: 1, .. })
+    ));
 }

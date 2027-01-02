@@ -24,6 +24,8 @@ function CallOverlay({
   projectId,
   port,
   livePort,
+  activeSessionRef,
+  activeSessionTitle,
   onConverse,
   onClose,
 }: {
@@ -32,6 +34,8 @@ function CallOverlay({
   projectId: string | null;
   port?: (() => VoiceCallPort) | null;
   livePort?: (() => LiveVoicePort | null) | LiveVoicePort | null;
+  activeSessionRef?: string | null;
+  activeSessionTitle?: string | null;
   onConverse?: (text: string) => Promise<string>;
   onClose: () => void;
 }) {
@@ -58,6 +62,8 @@ function CallOverlay({
       projectId={projectId}
       port={voice}
       livePort={live}
+      activeSessionRef={activeSessionRef}
+      activeSessionTitle={activeSessionTitle}
       onConverse={onConverse}
       onClose={onClose}
     />,
@@ -71,6 +77,8 @@ export function SupervisorCallButton({
   projectId,
   port,
   livePort,
+  activeSessionRef,
+  activeSessionTitle,
   onConverse,
   variant = "icon",
   disabled = false,
@@ -81,6 +89,8 @@ export function SupervisorCallButton({
   projectId: string | null;
   port?: (() => VoiceCallPort) | null;
   livePort?: (() => LiveVoicePort | null) | LiveVoicePort | null;
+  activeSessionRef?: string | null;
+  activeSessionTitle?: string | null;
   onConverse?: (text: string) => Promise<string>;
   variant?: "icon" | "pill" | "mobile";
   /** Keeps its place while there is nobody to call. */
@@ -124,6 +134,8 @@ export function SupervisorCallButton({
           projectId={projectId}
           port={port}
           livePort={livePort}
+          activeSessionRef={activeSessionRef}
+          activeSessionTitle={activeSessionTitle}
           onConverse={onConverse}
           onClose={() => setOpen(false)}
         />

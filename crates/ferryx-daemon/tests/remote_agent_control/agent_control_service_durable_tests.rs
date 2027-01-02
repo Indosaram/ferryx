@@ -128,6 +128,7 @@ async fn a_retried_answer_after_a_restart_replays_under_a_new_runtime_and_a_revo
         owner_route: None,
         cron_deliver: None,
         account_quota: None,
+        tracker_registry: None,
         runtime: ferryx_hub::supervisor::SupervisorRuntime::new(),
     };
     let retry = serde_json::json!({

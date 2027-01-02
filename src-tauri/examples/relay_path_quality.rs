@@ -1037,7 +1037,12 @@ async fn establish_direct(
     loop {
         GLOBAL_DIRECT_ROUTES.clear_backoff_all();
         let connection = client
-            .remote_desktop_stream_with_transport(service, host.host_id.clone(), host.generation)
+            .remote_desktop_stream_with_transport(
+                service,
+                host.host_id.clone(),
+                host.generation,
+                None,
+            )
             .await
             .map_err(|error| format!("cannot open the media stream: {error:?}"))?;
         if matches!(connection.transport, RdBridgeTransport::Direct { .. }) {
@@ -1556,7 +1561,7 @@ async fn watch_media(
 ) -> Series {
     let mut series = Series::default();
     let mut connection = match client
-        .remote_desktop_stream_with_transport(service, host.host_id.clone(), host.generation)
+        .remote_desktop_stream_with_transport(service, host.host_id.clone(), host.generation, None)
         .await
     {
         Ok(connection) => connection,

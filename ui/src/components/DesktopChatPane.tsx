@@ -1,9 +1,17 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { X } from "lucide-react";
 import {
   MobileChatWorkspace,
   type MobileChatWorkspaceProps,
   type ToolCallVisibility,
 } from "../remote/chat/MobileChatWorkspace";
+import {
+  formatElementChipLabel,
+  formatElementContextPrompt,
+  formatElementDimensions,
+  subscribeDesignElementContext,
+  type DesignElementContextChip,
+} from "../lib/designModeContext";
 import type { MobileChatComposerHandle } from "../remote/chat/MobileChatComposer";
 import type { ComposerHarnessChoices } from "../remote/chat/composer/composerTypes";
 import { ReferencePromptCard } from "../remote/chat/ReferencePromptCard";
@@ -19,11 +27,41 @@ import type { AnnounceLevel } from "../remote/chat/messages/announcer";
 import { imageActionHandlers } from "../remote/chat/messages/imageActions";
 import type { HostSttOption } from "../remote/chat/useMultiDictation";
 import { usePaneChatPreferences } from "../lib/usePaneChatPreferences";
-import type { VoiceCallPort } from "../lib/voiceCall";
+import {
+  VOICE_SETTINGS_CHANGED_EVENT,
+  type VoiceCallPort,
+  type VoiceCallStatus,
+} from "../lib/voiceCall";
 import { desktopVoicePort } from "../lib/voiceCallPort";
 import { useVoiceConversation } from "../lib/useVoiceConversation";
+import {
+  TOGGLE_CHAT_DICTATION_EVENT,
+  type ToggleChatDictationDetail,
+} from "../lib/useTerminalDictation";
 import type { TerminalActivityState } from "../lib/activity";
+import { listWorktreeCheckpoints, type WorktreeCheckpoint } from "../lib/tauri";
 import type { TerminalSession } from "../lib/types";
+import { isLocalManagedWorktree, matchCheckpointsToTurns } from "../lib/worktreeCheckpoints";
+import {
+  TurnRewindButton,
+  WorktreeCheckpointsButton,
+  type WorktreeCheckpointsApi,
+} from "./WorktreeCheckpointsPopover";
+
+function mergeContextVocabulary(
+  base: readonly string[],
+  extras: readonly (string | null | undefined)[],
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of [...base, ...extras]) {
+    const trimmed = item?.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
 
 function fallbackWorkspaceLabel(session: TerminalSession): string | undefined {
   const cwd = session.cwd?.trim();
@@ -95,8 +133,10 @@ export interface DesktopChatPaneProps {
   readonly readsWithoutAgent?: boolean;
   /** Told whether the transcript's last read failed; the owner then shows it and the pane draws no warning. */
   readonly onReconnecting?: (reconnecting: boolean) => void;
-  /** The Live conversation port; the desktop one when absent, none when null. */
+  /** Explicit voice conversation port (e.g. SupervisorChatSurface); omitted in regular coding tabs. */
   readonly voicePort?: VoiceCallPort | null;
+  /** Optional checkpoint IPC override for worktree checkpoints and turn rewind actions. */
+  readonly checkpointsApi?: WorktreeCheckpointsApi;
 }
 
 export function DesktopChatPane({
@@ -137,6 +177,7 @@ export function DesktopChatPane({
   readsWithoutAgent,
   onReconnecting,
   voicePort: ownVoicePort,
+  checkpointsApi,
 }: DesktopChatPaneProps) {
   const lane = useDesktopChat({ session, activityState, identity, transport, visible, pollMs, fileStaging, readsWithoutAgent });
   // A pane nobody pointed at is not the active one; a caller that says nothing gets the
@@ -152,12 +193,214 @@ export function DesktopChatPane({
   // The desktop app has no file-save IPC of its own for chat images, so the save is the same
   // anchor download the lightbox falls back to, and the copy is the async clipboard.
   const imageActions = useMemo(() => imageActionHandlers(), []);
+  const paneRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<MobileChatComposerHandle | null>(null);
+  const [designElementChips, setDesignElementChips] = useState<readonly DesignElementContextChip[]>([]);
   const [defaultVoicePort] = useState(() => (ownVoicePort === undefined ? desktopVoicePort() : null));
+
+  useEffect(() => {
+    if (!paneActive || readOnly || lane.exited) return;
+    return subscribeDesignElementContext((chip) => {
+      setDesignElementChips((prev) => {
+        const deduped = prev.filter((item) => item.id !== chip.id);
+        return [...deduped, chip].slice(-5);
+      });
+      composerRef.current?.focus();
+    });
+  }, [lane.exited, paneActive, readOnly]);
+
+  const handleSendWithDesignContext = useCallback(
+    (text: string): boolean | void => {
+      if (designElementChips.length === 0) {
+        return lane.send(text);
+      }
+      const blocks = designElementChips.map((chip) => formatElementContextPrompt(chip.payload)).join("\n\n");
+      const trimmed = text.trim();
+      const combined = trimmed ? `${blocks}\n\n${trimmed}` : blocks;
+      const result = lane.send(combined);
+      if (result !== false) {
+        setDesignElementChips([]);
+      }
+      return result;
+    },
+    [designElementChips, lane],
+  );
+
+  const designChipsHeader = designElementChips.length > 0 ? (
+    <div
+      data-testid="chat-design-element-chips"
+      aria-label="Inspected browser elements"
+      className="flex flex-wrap items-center gap-1.5 border-b border-border/60 px-2.5 py-1.5"
+    >
+      {designElementChips.map((chip) => (
+        <span
+          key={chip.id}
+          data-testid="chat-design-element-chip"
+          className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-primary/30 bg-primary/10 px-2 py-0.5 text-[11px] text-foreground"
+        >
+          {chip.payload.screenshotPngBase64 ? (
+            <img
+              alt={`${chip.payload.tagName} preview`}
+              src={`data:image/png;base64,${chip.payload.screenshotPngBase64}`}
+              className="size-4 shrink-0 rounded-sm border border-border object-cover"
+            />
+          ) : null}
+          <span className="truncate font-mono text-[11px]" title={chip.payload.selector}>
+            {formatElementChipLabel(chip.payload)}
+          </span>
+          <span className="shrink-0 text-[10px] text-muted-foreground">
+            {formatElementDimensions(chip.payload)}
+          </span>
+          <button
+            type="button"
+            aria-label={`Remove ${formatElementChipLabel(chip.payload)}`}
+            onClick={() =>
+              setDesignElementChips((prev) => prev.filter((item) => item.id !== chip.id))
+            }
+            className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-background/60 hover:text-foreground"
+          >
+            <X className="size-3" aria-hidden="true" />
+          </button>
+        </span>
+      ))}
+    </div>
+  ) : undefined;
   const voicePort = ownVoicePort === undefined ? defaultVoicePort : ownVoicePort;
-  const voiceConversation = useVoiceConversation({ port: voicePort, send: lane.send, messages: lane.messages });
+  // Regular coding agent tabs (`voicePort` omitted) use draft dictation via `hostStt`, never V1
+  // auto-TTS conversation. Callers that explicitly pass `voicePort` (e.g. SupervisorChatSurface)
+  // keep `voiceConversation`.
+  const conversationPort = ownVoicePort !== undefined ? ownVoicePort : null;
+  const voiceConversation = useVoiceConversation({ port: conversationPort, send: lane.send, messages: lane.messages });
+  const [probedVoiceStatus, setProbedVoiceStatus] = useState<VoiceCallStatus | null>(null);
+  useEffect(() => {
+    if (hostStt !== null || ownVoicePort !== undefined || !voicePort) {
+      setProbedVoiceStatus(null);
+      return;
+    }
+    let alive = true;
+    const probe = () => {
+      void voicePort
+        .status()
+        .then((next) => {
+          if (alive) setProbedVoiceStatus(next);
+        })
+        .catch(() => {
+          if (alive) setProbedVoiceStatus(null);
+        });
+    };
+    probe();
+    window.addEventListener(VOICE_SETTINGS_CHANGED_EVENT, probe);
+    return () => {
+      alive = false;
+      window.removeEventListener(VOICE_SETTINGS_CHANGED_EVENT, probe);
+    };
+  }, [hostStt, ownVoicePort, voicePort]);
+
   const worktreeLabel = session.worktree?.slug ?? undefined;
+  const managedWorktree = isLocalManagedWorktree(session.workspaceId, session.worktree)
+    ? session.worktree
+    : null;
+  const [worktreeCheckpoints, setWorktreeCheckpoints] = useState<WorktreeCheckpoint[]>([]);
+
+  const loadCheckpoints = useCallback(async () => {
+    if (!managedWorktree) {
+      setWorktreeCheckpoints([]);
+      return;
+    }
+    try {
+      const listFn = checkpointsApi?.list ?? listWorktreeCheckpoints;
+      const items = await listFn({ workspaceId: session.workspaceId, worktree: managedWorktree });
+      setWorktreeCheckpoints(items);
+    } catch {
+      // Keep the chat pane responsive when checkpoints are unavailable.
+    }
+  }, [checkpointsApi, managedWorktree, session.workspaceId]);
+
+  useEffect(() => {
+    if (!visible || !managedWorktree) return;
+    void loadCheckpoints();
+  }, [visible, managedWorktree, lane.isRunning, lane.messages.length, loadCheckpoints]);
+
+  const decoratedMessages = useMemo(() => {
+    const base = decorateMessages ? decorateMessages(lane.messages) : lane.messages;
+    if (!managedWorktree || worktreeCheckpoints.length === 0) return base;
+    const byTurn = matchCheckpointsToTurns(base, worktreeCheckpoints);
+    if (byTurn.size === 0) return base;
+    return base.map((msg) => {
+      const checkpoint = byTurn.get(msg.id);
+      if (!checkpoint) return msg;
+      const rewindButton = (
+        <TurnRewindButton
+          workspaceId={session.workspaceId}
+          worktree={managedWorktree}
+          checkpoint={checkpoint}
+          restoreCheckpoint={checkpointsApi?.restore}
+          onRestored={() => void loadCheckpoints()}
+        />
+      );
+      return {
+        ...msg,
+        headerSlot: msg.headerSlot ? (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {msg.headerSlot}
+            {rewindButton}
+          </div>
+        ) : (
+          rewindButton
+        ),
+      };
+    });
+  }, [
+    checkpointsApi?.restore,
+    decorateMessages,
+    lane.messages,
+    loadCheckpoints,
+    managedWorktree,
+    session.workspaceId,
+    worktreeCheckpoints,
+  ]);
+
+  const effectiveHeaderActions = managedWorktree ? (
+    <>
+      <WorktreeCheckpointsButton
+        workspaceId={session.workspaceId}
+        worktree={managedWorktree}
+        worktreeLabel={branchName ?? worktreeLabel}
+        api={checkpointsApi}
+        onCheckpointsChanged={setWorktreeCheckpoints}
+        onRestored={() => void loadCheckpoints()}
+      />
+      {headerActions}
+    </>
+  ) : (
+    headerActions
+  );
   const resolvedWorkspaceLabel = workspaceLabel?.trim() || fallbackWorkspaceLabel(session);
+  const effectiveVoiceStatus = ownVoicePort !== undefined ? (voiceConversation?.status ?? null) : probedVoiceStatus;
+  const resolvedHostStt = useMemo<HostSttOption | null>(() => {
+    if (hostStt !== null) return hostStt;
+    if (!voicePort || effectiveVoiceStatus?.available !== true) return null;
+    const contextTerms = [resolvedWorkspaceLabel, worktreeLabel, branchName, title];
+    return {
+      port: voicePort,
+      enabled: true,
+      transcribe: (wav, vocab) =>
+        voicePort.transcribe(wav, {
+          vocabulary: mergeContextVocabulary(vocab, contextTerms),
+        }),
+    };
+  }, [branchName, effectiveVoiceStatus?.available, hostStt, resolvedWorkspaceLabel, title, voicePort, worktreeLabel]);
+
+  useEffect(() => {
+    if (!visible || !paneActive) return;
+    const onToggleDictation = (event: Event) => {
+      const detail = (event as CustomEvent<ToggleChatDictationDetail>).detail;
+      if (!detail || detail.sessionId !== session.id) return;
+      paneRef.current?.querySelector<HTMLButtonElement>('[data-testid="dictation-mic-button"]')?.click();
+    };
+    window.addEventListener(TOGGLE_CHAT_DICTATION_EVENT, onToggleDictation);
+    return () => window.removeEventListener(TOGGLE_CHAT_DICTATION_EVENT, onToggleDictation);
+  }, [paneActive, session.id, visible]);
   // The composer's prompt recall (t3code composerPromptHistory) recalls what THIS lane sent,
   // newest last: the user turns of the transcript, deduplicated in order.
   const sentPrompts = useMemo(() => {
@@ -236,6 +479,7 @@ export function DesktopChatPane({
 
   return (
     <div
+      ref={paneRef}
       data-testid="desktop-chat-pane"
       data-session-id={session.id}
       data-exited={lane.exited ? "true" : "false"}
@@ -264,7 +508,7 @@ export function DesktopChatPane({
             attaching={lane.attaching}
             attachError={attachError}
             headerTitle={title ?? "Chat"}
-            headerActions={headerActions}
+            headerActions={effectiveHeaderActions}
             headerSubtitle={session.cwd}
             headerBranch={branchName}
             headerPr={prBadge}
@@ -276,7 +520,7 @@ export function DesktopChatPane({
             onContinueInNewPane={onContinueInNewPane}
             continuationHeld={continuationHeld}
             harnessChoices={harnessChoices}
-            messages={decorateMessages ? decorateMessages(lane.messages) : lane.messages}
+            messages={decoratedMessages}
             banner={banner}
             emptyState={emptyState}
             decisionCards={decisionCards}
@@ -284,8 +528,9 @@ export function DesktopChatPane({
             warnings={warnings}
             isRunning={lane.isRunning}
             activityState={lane.isRunning && lane.prompt === null ? "thinking" : "idle"}
-            onSendMessage={lane.send}
-            voiceConversation={voiceConversation}
+            onSendMessage={handleSendWithDesignContext}
+            composerCardHeader={designChipsHeader}
+            voiceConversation={ownVoicePort !== undefined ? voiceConversation : undefined}
             onStopExecution={() => void lane.stop()}
             queuedMessages={lane.queuedMessages}
             onQueueMessage={lane.queueMessage}
@@ -325,9 +570,10 @@ export function DesktopChatPane({
             onCopyImage={onCopyImage ?? imageActions.onCopyImage}
             onOpenFile={onOpenFile}
             onOpenExternal={onOpenExternal}
-            hostStt={hostStt}
+            hostStt={resolvedHostStt}
             disabled={lane.exited || lane.target === null}
-            dictationSuspended={!visible}
+            dictationFence={session.id}
+            dictationSuspended={!visible || !paneActive}
           />
         </div>
       )}

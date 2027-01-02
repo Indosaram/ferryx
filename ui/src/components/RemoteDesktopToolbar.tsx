@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import * as SliderPrimitive from "@radix-ui/react-slider";
-import { Activity, AlertTriangle, MousePointer2, Volume2, VolumeX } from "lucide-react";
+import { Activity, AlertTriangle, Eye, Hand, MousePointer2, Volume2, VolumeX } from "lucide-react";
 
 import { cn } from "../lib/cn";
 import { rdErrorMessage, type RdPlayoutMode, type RdScaleMode } from "../lib/remoteDesktop";
@@ -13,6 +13,7 @@ import {
 } from "../lib/storageKeys";
 import { toIpcError } from "../lib/tauri";
 import { RdMicButton, RdMicNotice } from "./remoteDesktop/RdMicControls";
+import type { ControlOwnership } from "./remoteDesktop/useControlOwnership";
 import { Button } from "./ui/button";
 import { SegmentedControl, type SegmentedControlOption } from "./ui/SegmentedControl";
 
@@ -167,6 +168,7 @@ export type RemoteDesktopToolbarProps = {
   statsOpen: boolean;
   pointerLocked: boolean;
   refreshHz?: number | null;
+  control?: ControlOwnership;
   onPlayoutModeChange: (mode: RdPlayoutMode) => Promise<void> | void;
   onScaleModeChange: (mode: RdScaleMode) => Promise<void> | void;
   onAudioChange: (muted: boolean, volume: number) => Promise<void> | void;
@@ -197,6 +199,7 @@ export function RemoteDesktopToolbar({
   statsOpen,
   pointerLocked,
   refreshHz,
+  control,
   onPlayoutModeChange,
   onScaleModeChange,
   onAudioChange,
@@ -291,6 +294,13 @@ export function RemoteDesktopToolbar({
   };
 
   const showMicError = (error: unknown) => setWarning(rdErrorMessage(toIpcError(error)));
+
+  const canTakeControl = control?.canTake === true;
+  const changeControl = () => {
+    blurFocusedControl();
+    if (canTakeControl) control?.takeControl();
+    else control?.releaseControl();
+  };
 
   const togglePointerLock = () => {
     blurFocusedControl();
@@ -432,6 +442,31 @@ export function RemoteDesktopToolbar({
           <MousePointer2 className="size-3.5" aria-hidden="true" />
           <span>Lock</span>
         </Button>
+
+        {canTakeControl || control?.isOwner ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            data-testid={canTakeControl ? "rd-take-control" : "rd-release-control"}
+            className="h-9 gap-1 px-2.5 text-[12px] font-medium text-foreground/75 hover:bg-surface-hover hover:text-foreground md:h-7 md:px-1.5 md:text-[11px] [&_svg]:size-3.5"
+            onClick={changeControl}
+            disabled={disabled || control?.pending}
+          >
+            <Hand className="size-3.5" aria-hidden="true" />
+            <span>{canTakeControl ? "Take control" : "Release control"}</span>
+          </Button>
+        ) : null}
+
+        {!disabled && control?.viewOnlyReason ? (
+          <span
+            data-testid="rd-view-only-badge"
+            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-border/80 bg-background/75 px-2 py-0.5 text-[12px] font-medium text-foreground/80 md:text-[11px]"
+          >
+            <Eye className="size-3.5" aria-hidden="true" />
+            View only
+          </span>
+        ) : null}
       </div>
 
       {refreshHz !== null && refreshHz !== undefined && Number.isFinite(refreshHz) && refreshHz > 0 ? (

@@ -15,6 +15,10 @@
 //! four-byte big-endian length prefix, and keyframes include cached VPS/SPS/PPS
 //! (or SPS/PPS for H.264) before the access unit.
 //!
+//! Region control: none is exposed. This type drives the transform through force-keyframe
+//! and mean-bitrate properties only; it sets no QP map or ROI sample attribute, whose support
+//! differs by MFT. Dirty rects therefore only skip whole unchanged frames (`idle_gate.rs`).
+//!
 //! CI validates all Windows bindings. Runtime QA still requires real Intel,
 //! AMD, and NVIDIA systems to exercise driver selection, format negotiation,
 //! bitrate reconfiguration, keyframe requests, and sustained encode load.

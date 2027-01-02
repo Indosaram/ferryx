@@ -58,6 +58,7 @@ type WorktreeListProps = {
   readonly onCreateWorktree?: (worktree: Worktree) => void;
   readonly onDelete: (worktree: Worktree) => void;
   readonly onResetAgentState?: (worktree: Worktree) => void;
+  readonly onOpenCheckpoints?: (worktree: Worktree) => void;
   readonly sortableWorkspaceId?: string;
   readonly label?: string;
   /** Rendered when the list is empty. The sidebar passes a hint; other callers keep an empty list silent. */
@@ -84,6 +85,7 @@ export type WorktreeRowProps = {
   readonly onCreateWorktree?: (worktree: Worktree) => void;
   readonly onDelete: (worktree: Worktree) => void;
   readonly onResetAgentState?: (worktree: Worktree) => void;
+  readonly onOpenCheckpoints?: (worktree: Worktree) => void;
   /** The server-reported lifecycle state of this row, when one was read. */
   readonly laneState?: LaneLifecycleState | null;
   /**
@@ -100,7 +102,7 @@ export type WorktreeListRowContext = Pick<
   WorktreeListProps,
   "repoRoot" | "activePath" | "activeWorkspaceId" | "statuses" | "unreadWorktreePaths" | "activityByWorktreePath" |
   "previewByWorktreePath" | "summariesEnabled" |
-  "onSelect" | "onCreateWorktree" | "onDelete" | "onResetAgentState" | "sortableWorkspaceId"
+  "onSelect" | "onCreateWorktree" | "onDelete" | "onResetAgentState" | "onOpenCheckpoints" | "sortableWorkspaceId"
 > & {
   readonly agentsByPath: ReadonlyMap<string, ActiveAgent>;
   readonly laneState?: LaneLifecycleState | null;
@@ -131,6 +133,9 @@ export function worktreeListRowProps(worktree: Worktree, context: WorktreeListRo
     onCreateWorktree: context.onCreateWorktree,
     onDelete: context.onDelete,
     onResetAgentState: context.onResetAgentState,
+    ...(context.onOpenCheckpoints
+      ? { onOpenCheckpoints: (row: Worktree) => context.onOpenCheckpoints?.(ownedWorktreeRow(row, effectiveWorkspaceId)) }
+      : {}),
     laneState: context.laneState ?? null,
     ...(context.onLaneAction ? { onLaneAction: (row: Worktree, action: LaneLifecycleAction) =>
       context.onLaneAction?.(ownedWorktreeRow(row, effectiveWorkspaceId), action) } : {}),
@@ -191,6 +196,7 @@ export const WorktreeRow = memo(function WorktreeRow({
   onCreateWorktree,
   onDelete,
   onResetAgentState,
+  onOpenCheckpoints,
   laneState,
   onLaneAction,
   live,
@@ -230,6 +236,7 @@ export const WorktreeRow = memo(function WorktreeRow({
     : isRemote
       ? "Local reveal unavailable over SSH"
       : fileManagerActionLabel();
+  const canCheckpoints = Boolean(onOpenCheckpoints) && !isRemote && !isPaired && worktreeIdentity(worktree) !== null;
   const openWorktreeMenu = (position: NativeMenuPoint) => {
     const actionEntries = buildWorktreeRowActions({
       isRemote,
@@ -237,6 +244,7 @@ export const WorktreeRow = memo(function WorktreeRow({
       isDisabled,
       hasBranch: Boolean(worktree.branch),
       canResetAgentState: Boolean(onResetAgentState),
+      canCheckpoints,
       canLaneAction: Boolean(onLaneAction),
       laneState,
       canDelete,
@@ -269,6 +277,7 @@ export const WorktreeRow = memo(function WorktreeRow({
         menuUnlistenRef.current?.();
         menuUnlistenRef.current = null;
         if (id === "reveal") handleReveal();
+        else if (id === "checkpoints") onOpenCheckpoints?.(worktree);
         else if (id === "copy-path") copyPath();
         else if (id === "copy-branch") {
           const branchName = (worktree.branch ?? "").replace(/^refs\/heads\//, "");
@@ -458,6 +467,7 @@ export function WorktreeList({
   onCreateWorktree,
   onDelete,
   onResetAgentState,
+  onOpenCheckpoints,
   sortableWorkspaceId,
   label = "Worktrees",
   emptyState,
@@ -512,7 +522,7 @@ export function WorktreeList({
         const rowProps = worktreeListRowProps(worktree, {
           repoRoot, activePath, activeWorkspaceId, statuses, unreadWorktreePaths, activityByWorktreePath,
           previewByWorktreePath, summariesEnabled,
-          onSelect, onCreateWorktree, onDelete, onResetAgentState, sortableWorkspaceId, agentsByPath,
+          onSelect, onCreateWorktree, onDelete, onResetAgentState, onOpenCheckpoints, sortableWorkspaceId, agentsByPath,
         });
         const rowMeta = resolveRowMeta(worktree);
         const rowExtras = hoverPreloadProps ? { hoverPreloadProps } : {};

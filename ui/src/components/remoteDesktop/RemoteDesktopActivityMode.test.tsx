@@ -465,6 +465,31 @@ describe("Remote Desktop Activity mode", () => {
     expect(canvas).toHaveClass("bg-background");
     expect(canvas).not.toHaveClass("bg-transparent");
   });
+
+  it("clears the macOS traffic-light overhang in the drawer header and collapsed canvas tab bar", () => {
+    const { rerender } = render(
+      <>
+        <RemoteDesktopActivitySidebar activeHostId={null} onSelectHost={() => undefined} trafficLightClearancePx={24} />
+        <GlobalRemoteDesktopCanvas active activeHostId={null} onSelectHost={() => undefined} trafficLightClearancePx={0} />
+      </>,
+    );
+
+    const header = within(screen.getByTestId("activity-drawer-remote-desktop"))
+      .getByRole("heading", { name: "Remote Desktop" })
+      .closest("header");
+    const tablist = screen.getByRole("tablist", { name: "Remote desktop hosts" });
+    expect(header).toHaveStyle({ paddingLeft: "36px" });
+    expect(tablist.style.paddingLeft).toBe("");
+
+    rerender(
+      <>
+        <RemoteDesktopActivitySidebar activeHostId={null} onSelectHost={() => undefined} trafficLightClearancePx={0} />
+        <GlobalRemoteDesktopCanvas active activeHostId={null} onSelectHost={() => undefined} trafficLightClearancePx={24} />
+      </>,
+    );
+    expect(header?.style.paddingLeft).toBe("");
+    expect(tablist).toHaveStyle({ paddingLeft: "32px" });
+  });
 });
 
 describe("mergeSshHostsForRemoteDesktop", () => {

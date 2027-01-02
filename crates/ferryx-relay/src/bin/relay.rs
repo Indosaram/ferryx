@@ -858,6 +858,9 @@ fn control_router(config: &RelayConfig) -> axum::Router {
     );
     // Installs the registry's push sender; it stays unavailable without APNs or FCM credentials.
     let mail_signals = ferryx_relay::mail_push::install_from_env(&account_state);
+    if let Some(signals) = mail_signals.as_ref() {
+        state.set_push_alerts(Some(signals.push_service()));
+    }
     let standby = account_state.is_read_only();
     let admin_auth = match resolve_server_admin_auth(config, &data_dir, standby) {
         Ok(auth) => auth,

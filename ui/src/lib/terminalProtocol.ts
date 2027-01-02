@@ -614,3 +614,16 @@ export type RemoteWriteInputIdentity = {
 };
 
 export { parseInputControlMessage, type InputAckMessage, type InputResetMessage } from "@ferryx/remote-core/terminalInput";
+
+/** Additive lightweight `inputAck` frame carrying a monotonic `inputSeq` (older clients ignore it). */
+export type SimpleInputAckMessage = {
+  readonly type: "inputAck";
+  readonly inputSeq: number;
+};
+
+/** Parses an additive lightweight `{"type":"inputAck","inputSeq":N}` frame, ignoring unknown fields. */
+export function parseSimpleInputAck(value: unknown): SimpleInputAckMessage | null {
+  if (typeof value !== "object" || value === null) return null;
+  const { type, inputSeq } = value as Record<string, unknown>;
+  return type === "inputAck" && typeof inputSeq === "number" && Number.isSafeInteger(inputSeq) && inputSeq >= 1 ? { type, inputSeq } : null;
+}

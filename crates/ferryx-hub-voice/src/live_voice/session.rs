@@ -10,7 +10,7 @@ use tokio::task::JoinHandle;
 use super::tools::{parse_tool_call, tool_status_summary, LiveVoiceToolCall};
 use super::types::{
     LiveVoiceClientEvent, LiveVoicePendingDecision, LiveVoiceProvider, LiveVoiceServerEvent,
-    LiveVoiceState,
+    LiveVoiceSessionSummary, LiveVoiceState,
 };
 use super::LiveVoiceCredentials;
 
@@ -36,6 +36,18 @@ pub trait LiveVoiceToolExecutor: Send + Sync {
         prompt_id: String,
         option_index: usize,
     ) -> Result<LiveVoiceDecisionAnswerResult, String>;
+
+    async fn list_sessions(&self) -> Result<Vec<LiveVoiceSessionSummary>, String> {
+        Ok(Vec::new())
+    }
+
+    async fn send_message_to_session(
+        &self,
+        _session_ref: String,
+        _text: String,
+    ) -> Result<String, String> {
+        Err("Sending messages directly to a session is unavailable on this host.".to_owned())
+    }
 }
 
 /// Complete configuration required to open one upstream full-duplex live voice session.
@@ -225,6 +237,38 @@ pub async fn execute_tool_call(
             }
             Err(error) => (json!({ "ok": false, "error": error }), None),
         },
+        LiveVoiceToolCall::ListSessions => match executor.list_sessions().await {
+            Ok(sessions) => (
+                json!({
+                    "ok": true,
+                    "count": sessions.len(),
+                    "sessions": sessions,
+                }),
+                None,
+            ),
+            Err(error) => (json!({ "ok": false, "error": error }), None),
+        },
+        LiveVoiceToolCall::SendMessageToSession { session_ref, text } => {
+            let _ = server_event_tx
+                .send(LiveVoiceServerEvent::StateChanged {
+                    state: LiveVoiceState::Thinking,
+                })
+                .await;
+            match executor
+                .send_message_to_session(session_ref.clone(), text)
+                .await
+            {
+                Ok(summary) => (
+                    json!({
+                        "ok": true,
+                        "session_ref": session_ref,
+                        "summary": summary,
+                    }),
+                    None,
+                ),
+                Err(error) => (json!({ "ok": false, "error": error }), None),
+            }
+        }
         LiveVoiceToolCall::EndCall { reason } => {
             let close_reason = reason.unwrap_or_else(|| "user_ended".to_owned());
             (

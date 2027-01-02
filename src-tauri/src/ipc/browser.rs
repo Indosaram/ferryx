@@ -202,6 +202,80 @@ pub async fn cmd_browser_finish_element_pick<R: tauri::Runtime>(
 }
 
 #[tauri::command]
+pub async fn cmd_browser_pick_element_start<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: State<'_, Arc<BrowserManager>>,
+    browser_id: String,
+) -> Result<(), IpcError> {
+    crate::browser::desktop_hooks::ensure_installed();
+    ferryx_browser_desktop::ipc_browser::cmd_browser_pick_element_start(app, manager, browser_id)
+        .await
+}
+
+#[tauri::command]
+pub async fn cmd_browser_pick_element_cancel<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: State<'_, Arc<BrowserManager>>,
+    browser_id: String,
+) -> Result<(), IpcError> {
+    crate::browser::desktop_hooks::ensure_installed();
+    ferryx_browser_desktop::ipc_browser::cmd_browser_pick_element_cancel(app, manager, browser_id)
+        .await
+}
+
+#[tauri::command]
+pub async fn cmd_browser_pick_element_finish<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: State<'_, Arc<BrowserManager>>,
+    browser_id: String,
+) -> Result<crate::browser::agent::cdp::PickedElementPayload, IpcError> {
+    crate::browser::desktop_hooks::ensure_installed();
+    ferryx_browser_desktop::ipc_browser::cmd_browser_pick_element_finish(app, manager, browser_id)
+        .await
+}
+
+#[tauri::command]
+pub async fn cmd_browser_pick_element_at_point<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: State<'_, Arc<BrowserManager>>,
+    browser_id: String,
+    x: f64,
+    y: f64,
+) -> Result<crate::browser::agent::cdp::PickedElementPayload, IpcError> {
+    crate::browser::desktop_hooks::ensure_installed();
+    ferryx_browser_desktop::ipc_browser::cmd_browser_pick_element_at_point(
+        app, manager, browser_id, x, y,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn cmd_browser_external_chrome_list_targets(
+    enabled: bool,
+    port: Option<u16>,
+) -> Result<Vec<crate::browser::agent::external_chrome::ExternalChromeTarget>, IpcError> {
+    ferryx_browser_desktop::ipc_browser::cmd_browser_external_chrome_list_targets(enabled, port)
+        .await
+}
+
+#[tauri::command]
+pub async fn cmd_browser_external_chrome_check_auth_wall(
+    enabled: bool,
+    port: Option<u16>,
+    target_id: String,
+    initial_url: String,
+) -> Result<Option<crate::browser::agent::external_chrome::ExternalChromeAuthWallSignal>, IpcError>
+{
+    ferryx_browser_desktop::ipc_browser::cmd_browser_external_chrome_check_auth_wall(
+        enabled,
+        port,
+        target_id,
+        initial_url,
+    )
+    .await
+}
+
+#[tauri::command]
 pub async fn cmd_browser_navigate<R: tauri::Runtime>(
     app: AppHandle<R>,
     manager: State<'_, Arc<BrowserManager>>,

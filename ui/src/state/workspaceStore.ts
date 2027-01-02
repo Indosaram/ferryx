@@ -114,6 +114,7 @@ import type {
 import { settledWithin } from "./layoutSync";
 import { createLayoutState, createTabForPaneContent, getFocusedGroupId, getGroupForTab, getTabsForGroup, layoutReducer, pruneTabWithoutSessions } from "./layout";
 import { collectLeafIds, type PaneDirection, type PaneView, type ResolvedSeam } from "./paneTree";
+import { paneExecutionModesEqual, resolvePaneExecutionMode, type PaneExecutionMode } from "../lib/paneExecutionMode";
 import { moveTabIntoPaneSplit } from "./tabPaneDrop";
 import { hasRecentObservationInteraction } from "../lib/observationInteraction";
 import { planLocalPaneUpdate, type LocalPaneRow, type NamedReplacement } from "../lib/localPaneRebind";
@@ -1179,6 +1180,7 @@ export type WorkspaceAction =
   | { type: "BROWSER_SESSION_GONE"; browserId: string }
   | { type: "FOCUS_PANE"; tabId: string; leafId: string }
   | { type: "SET_PANE_VIEW"; tabId: string; leafId: string; view: PaneView }
+  | { type: "SET_SESSION_EXECUTION_MODE"; sessionId: string; executionMode: PaneExecutionMode }
   | {
       type: "SET_PANE_RATIO";
       tabId: string;
@@ -4586,6 +4588,11 @@ function useWorkspaceStoreCore({
     (tabId: string, leafId: string, view: PaneView) => dispatch({ type: "SET_PANE_VIEW", tabId, leafId, view }),
     [dispatch],
   );
+  const setSessionExecutionMode = useCallback(
+    (sessionId: string, executionMode: PaneExecutionMode) =>
+      dispatch({ type: "SET_SESSION_EXECUTION_MODE", sessionId, executionMode }),
+    [dispatch],
+  );
   /**
    * Pane zoom: the leaf fills its tab's split area and its siblings stay mounted but hidden, so
    * native surfaces and PTY panes survive the toggle. Passing the already-expanded leaf restores
@@ -5137,6 +5144,7 @@ function useWorkspaceStoreCore({
     commitLaneLifecycle,
     focusPane,
     setPaneView,
+    setSessionExecutionMode,
     togglePaneExpanded,
     setPaneRatio,
     equalizePaneRun,
@@ -6771,6 +6779,22 @@ export function workspaceReducer(state: WorkspaceState, action: WorkspaceAction)
     case "SET_PANE_VIEW": {
       const layout = layoutReducer(state.layout, action);
       return layout === state.layout ? state : { ...state, layout };
+    }
+    case "SET_SESSION_EXECUTION_MODE": {
+      const existing = state.sessions[action.sessionId];
+      if (!existing) return state;
+      const normalized = resolvePaneExecutionMode(action.executionMode);
+      if (paneExecutionModesEqual(existing.executionMode, normalized)) return state;
+      return {
+        ...state,
+        sessions: {
+          ...state.sessions,
+          [action.sessionId]: {
+            ...existing,
+            executionMode: normalized,
+          },
+        },
+      };
     }
     case "FOCUS_PANE": {
       const layout = layoutReducer(state.layout, { type: "FOCUS_PANE", tabId: action.tabId, leafId: action.leafId });

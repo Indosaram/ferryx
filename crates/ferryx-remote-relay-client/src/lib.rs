@@ -26,13 +26,17 @@ use ferryx_remote_core::auth::{
 };
 use ferryx_remote_core::relay_protocol::{
     AccountGrantOfferDelivered, AccountGrantOfferDelivery, ControlAuth, ControlAuthResponse,
-    ControlChallenge, HomeRelay, HomeRelayFrame, HomeRelayState, HomeRoute, SupervisorBotAck,
-    SupervisorBotRequest, SupervisorLeaseAck, SupervisorLeaseRequest, WsBridgeOpen, WsBridgeReady,
+    ControlChallenge, HomeRelay, HomeRelayFrame, HomeRelayState, HomeRoute, PushAlertAck,
+    PushAlertOutcome, PushAlertSend, PushPlatform, SupervisorBotAck, SupervisorBotRequest,
+    SupervisorLeaseAck, SupervisorLeaseRequest, WsBridgeOpen, WsBridgeReady,
     DAEMON_CAPABILITIES_HEADER, DAEMON_WS_BRIDGE_CAPABILITIES, HOME_RELAY_CAPABILITY,
-    ROUTE_EPOCH_HEADER, SUPERVISOR_LEASE_CAPABILITY, SUPERVISOR_LEASE_V2_CAPABILITY,
-    WS_BRIDGE_VERSION,
+    PUSH_ALERT_CAPABILITY, ROUTE_EPOCH_HEADER, SUPERVISOR_LEASE_CAPABILITY,
+    SUPERVISOR_LEASE_V2_CAPABILITY, WS_BRIDGE_VERSION,
 };
 use ferryx_remote_core::relay_routes::{is_valid_node_id, CONTROL_NODE_ID, MAX_SAFE_JS_INTEGER};
+use ferryx_remote_push::push::{
+    RelayPushError, RelayPushOutcome, RelayPushPlatform, RelayPushRequest, RelayPushSender,
+};
 use futures_util::{SinkExt, StreamExt};
 use rand::Rng;
 use std::path::PathBuf;
@@ -210,11 +214,20 @@ pub struct SupervisorLeaseCall {
     pub ack: oneshot::Sender<Result<SupervisorLeaseAck, LeaseCallError>>,
 }
 
+const PUSH_ALERT_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_IN_FLIGHT_PUSH_ALERTS: usize = 32;
+
 /// One supervisor bot registry request (`supervisorLeaseV2`) queued for the control session,
 /// answered exactly once.
 pub struct SupervisorBotCall {
     pub request: SupervisorBotRequest,
     pub ack: oneshot::Sender<Result<SupervisorBotAck, LeaseCallError>>,
+}
+
+/// One sealed push alert queued for the control session, answered once.
+struct PushAlertCall {
+    request: PushAlertSend,
+    ack: oneshot::Sender<Result<PushAlertAck, RelayPushError>>,
 }
 
 /// Queue and capability state shared by every clone of one [`RelayClient`].
@@ -231,12 +244,17 @@ struct LeaseCalls {
     bots: Arc<std::sync::atomic::AtomicBool>,
     bot_tx: mpsc::Sender<SupervisorBotCall>,
     bot_rx: Arc<Mutex<mpsc::Receiver<SupervisorBotCall>>>,
+    /// Whether the live session's relay advertised [`PUSH_ALERT_CAPABILITY`].
+    push_alert: Arc<std::sync::atomic::AtomicBool>,
+    push_tx: mpsc::Sender<PushAlertCall>,
+    push_rx: Arc<Mutex<mpsc::Receiver<PushAlertCall>>>,
 }
 
 impl LeaseCalls {
     fn new() -> Self {
         let (tx, rx) = mpsc::channel(1);
         let (bot_tx, bot_rx) = mpsc::channel(1);
+        let (push_tx, push_rx) = mpsc::channel(MAX_IN_FLIGHT_PUSH_ALERTS);
         let (capability, _) = watch::channel(None);
         Self {
             tx,
@@ -245,6 +263,9 @@ impl LeaseCalls {
             bots: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             bot_tx,
             bot_rx: Arc::new(Mutex::new(bot_rx)),
+            push_alert: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            push_tx,
+            push_rx: Arc::new(Mutex::new(push_rx)),
         }
     }
 }
@@ -322,6 +343,49 @@ fn parse_supervisor_bot_ack(text: &str) -> Option<SupervisorBotAck> {
         return None;
     }
     serde_json::from_value(value).ok()
+}
+
+fn parse_push_alert_ack(text: &str) -> Option<PushAlertAck> {
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    if !matches!(
+        value.get("type").and_then(serde_json::Value::as_str),
+        Some("PushAlertAck" | "push-alert-ack")
+    ) {
+        return None;
+    }
+    serde_json::from_value(value).ok()
+}
+
+#[async_trait::async_trait]
+impl RelayPushSender for RelayClient {
+    async fn send_push(
+        &self,
+        request: RelayPushRequest,
+    ) -> Result<RelayPushOutcome, RelayPushError> {
+        let wire = PushAlertSend {
+            request_id: uuid::Uuid::new_v4().to_string(),
+            platform: match request.platform {
+                RelayPushPlatform::Apns => PushPlatform::Apns,
+                RelayPushPlatform::Fcm => PushPlatform::Fcm,
+            },
+            token: request.token,
+            sandbox: request.sandbox,
+            urgent: request.urgent,
+            envelope: request.envelope,
+        };
+        let ack = self.push_alert_request(wire, PUSH_ALERT_TIMEOUT).await?;
+        match ack.outcome {
+            PushAlertOutcome::Delivered => Ok(RelayPushOutcome::Delivered),
+            PushAlertOutcome::Gone => Ok(RelayPushOutcome::Gone),
+            PushAlertOutcome::RateLimited => Err(RelayPushError::RateLimited),
+            PushAlertOutcome::Refused => Err(RelayPushError::Refused(
+                ack.code.unwrap_or_else(|| "refused".into()),
+            )),
+            PushAlertOutcome::Unavailable => Err(RelayPushError::Unavailable(
+                ack.code.unwrap_or_else(|| "unavailable".into()),
+            )),
+        }
+    }
 }
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -753,6 +817,41 @@ impl RelayClient {
     pub fn lease_bots_capability(&self) -> bool {
         self.lease_capability() == Some(true)
             && self.lease.bots.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether the live control session's relay advertises [`PUSH_ALERT_CAPABILITY`].
+    pub fn push_alert_capability(&self) -> bool {
+        self.lease_capability().is_some()
+            && self
+                .lease
+                .push_alert
+                .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Sends one sealed push alert over the authenticated control channel with a bounded wait.
+    pub async fn push_alert_request(
+        &self,
+        request: PushAlertSend,
+        timeout: Duration,
+    ) -> Result<PushAlertAck, RelayPushError> {
+        if self.lease_capability().is_none() {
+            return Err(RelayPushError::NotConnected);
+        }
+        if !self.push_alert_capability() {
+            return Err(RelayPushError::Unsupported);
+        }
+        let (ack, wait) = oneshot::channel();
+        let call = PushAlertCall { request, ack };
+        let exchange = async {
+            match self.lease.push_tx.send(call).await {
+                Ok(()) => wait.await.unwrap_or(Err(RelayPushError::Dropped)),
+                Err(_) => Err(RelayPushError::NotConnected),
+            }
+        };
+        match tokio::time::timeout(timeout, exchange).await {
+            Ok(result) => result,
+            Err(_) => Err(RelayPushError::Timeout),
+        }
     }
 
     /// Sends one supervisor bot registry request (`supervisorLeaseV2`) over the control
@@ -1187,6 +1286,12 @@ impl RelayClient {
                 .any(|capability| capability == SUPERVISOR_LEASE_V2_CAPABILITY),
             std::sync::atomic::Ordering::Release,
         );
+        self.lease.push_alert.store(
+            capabilities
+                .iter()
+                .any(|capability| capability == PUSH_ALERT_CAPABILITY),
+            std::sync::atomic::Ordering::Release,
+        );
         let _lease_capability = LeaseCapabilityPublication::publish(
             &self.lease.capability,
             capabilities
@@ -1197,11 +1302,17 @@ impl RelayClient {
         let mut attachments = self.attach_rx.lock().await;
         let mut lease_calls = self.lease.rx.lock().await;
         let mut bot_calls = self.lease.bot_rx.lock().await;
+        let mut push_calls = self.lease.push_rx.lock().await;
         // At most one bot registry request is in flight; dropping it on exit answers `Dropped`.
         let mut pending_bot: Option<SupervisorBotCall> = None;
         let mut pending_attach: Option<AttachSessionRequest> = None;
         // At most one lease request is in flight; dropping it on exit answers `Dropped`.
         let mut pending_lease: Option<SupervisorLeaseCall> = None;
+        // Bounded in-flight sealed push requests; dropping on exit answers `Dropped`.
+        let mut pending_pushes: std::collections::HashMap<
+            String,
+            oneshot::Sender<Result<PushAlertAck, RelayPushError>>,
+        > = std::collections::HashMap::new();
         tracing::info!("relay control channel connected");
         let (mut write, mut read) = socket.split();
         let mut ping_interval = control_ping_interval(self.control_timeouts.ping);
@@ -1229,6 +1340,34 @@ impl RelayClient {
                 }
                 _ = ping_interval.tick() => {
                     ping_control(&mut write, last_inbound, self.control_timeouts.idle).await?;
+                    // Callers that timed out give their slot back even when the relay answers nothing.
+                    pending_pushes.retain(|_, tx| !tx.is_closed());
+                    continue;
+                }
+                request = push_calls.recv(), if pending_pushes.len() < MAX_IN_FLIGHT_PUSH_ALERTS => {
+                    if let Some(call) = request {
+                        // The caller gave up while the call was queued.
+                        if call.ack.is_closed() { continue; }
+                        // Queued before a reconnect to a relay without phone alerts.
+                        if !self.push_alert_capability() {
+                            let _ = call.ack.send(Err(RelayPushError::Unsupported));
+                            continue;
+                        }
+                        let payload = match serde_json::to_string(&call.request) {
+                            Ok(payload) => payload,
+                            Err(_) => {
+                                let _ = call.ack.send(Err(RelayPushError::Refused(
+                                    "push frame serialization failed".into(),
+                                )));
+                                continue;
+                            }
+                        };
+                        if let Err(err) = send_control(&mut write, Message::Text(payload.into())).await {
+                            let _ = call.ack.send(Err(RelayPushError::Dropped));
+                            return Err(err.context("relay phone alert failed"));
+                        }
+                        pending_pushes.insert(call.request.request_id, call.ack);
+                    }
                     continue;
                 }
                 request = attachments.recv(), if pending_attach.is_none() => {
@@ -1314,6 +1453,13 @@ impl RelayClient {
                             && pending_bot.take().unwrap().ack.send(Ok(ack)).is_err()
                         {
                             tracing::debug!("Supervisor bot ACK arrived after caller gave up");
+                        }
+                        continue;
+                    }
+                    if let Some(ack) = parse_push_alert_ack(&text) {
+                        pending_pushes.retain(|_, tx| !tx.is_closed());
+                        if let Some(tx) = pending_pushes.remove(&ack.request_id) {
+                            let _ = tx.send(Ok(ack));
                         }
                         continue;
                     }
@@ -1580,7 +1726,7 @@ impl RelayClient {
             let gateway_addr = gateway_addr.clone();
             let registry = Arc::clone(&registry);
             async move {
-                ferryx_remote_core::session_transport::connect_registered_gateway(
+                ferryx_remote_core::session_transport::connect_relayed_gateway(
                     gateway_addr,
                     device_key,
                     &registry,
@@ -2727,6 +2873,110 @@ mod tests {
             } else {
                 assert_eq!(result, Err(LeaseCallError::Unsupported));
                 assert!(seen_rx.try_recv().is_err(), "nothing sent to a v1 relay");
+            }
+            control.abort();
+            let _ = control.await;
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn push_alert_requests_round_trip_only_on_capable_relay() {
+        for capable in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = RelayClient::with_identity(
+                format!("http://{}", listener.local_addr().unwrap()),
+                test_identity(),
+                LOCAL_GATEWAY_ADDR,
+            );
+            let (seen_tx, mut seen_rx) = mpsc::unbounded_channel::<PushAlertSend>();
+            let server = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let mut capabilities = vec![SUPERVISOR_LEASE_CAPABILITY.to_string()];
+                if capable {
+                    capabilities.push(PUSH_ALERT_CAPABILITY.to_string());
+                }
+                let challenge = ControlChallenge {
+                    nonce: "push-challenge".into(),
+                    timestamp: 1234,
+                    audience: None,
+                    capabilities,
+                };
+                socket
+                    .send(Message::Text(
+                        serde_json::to_string(&challenge).unwrap().into(),
+                    ))
+                    .await
+                    .unwrap();
+                let _auth = socket.next().await.unwrap().unwrap();
+                let accepted = ControlAuthResponse {
+                    success: true,
+                    error: None,
+                };
+                socket
+                    .send(Message::Text(
+                        serde_json::to_string(&accepted).unwrap().into(),
+                    ))
+                    .await
+                    .unwrap();
+                while let Some(Ok(Message::Text(text))) = socket.next().await {
+                    let Ok(req) = serde_json::from_str::<PushAlertSend>(&text) else {
+                        continue;
+                    };
+                    let outcome = if req.token == "dead-tok" {
+                        PushAlertOutcome::Gone
+                    } else {
+                        PushAlertOutcome::Delivered
+                    };
+                    let req_id = req.request_id.clone();
+                    let _ = seen_tx.send(req);
+                    for id in ["stale-push-id".to_string(), req_id] {
+                        let ack = PushAlertAck {
+                            request_id: id,
+                            outcome,
+                            code: None,
+                        };
+                        socket
+                            .send(Message::Text(serde_json::to_string(&ack).unwrap().into()))
+                            .await
+                            .unwrap();
+                    }
+                }
+            });
+            let mut capability = client.subscribe_lease_capability();
+            let control = tokio::spawn({
+                let client = client.clone();
+                async move {
+                    client
+                        .run_control_session(&mut tokio::task::JoinSet::new())
+                        .await
+                }
+            });
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                capability.wait_for(|c| *c == Some(true)),
+            )
+            .await
+            .expect("capability published")
+            .expect("capability channel open");
+            assert_eq!(client.push_alert_capability(), capable);
+            let req = RelayPushRequest {
+                platform: RelayPushPlatform::Fcm,
+                token: "dead-tok".into(),
+                sandbox: false,
+                urgent: true,
+                envelope: serde_json::json!({"v": 1}),
+            };
+            let result = client.send_push(req).await;
+            if capable {
+                assert_eq!(result, Ok(RelayPushOutcome::Gone));
+                let sent = seen_rx.recv().await.expect("push sent");
+                assert_eq!(sent.platform, PushPlatform::Fcm);
+                assert!(sent.urgent);
+            } else {
+                assert_eq!(result, Err(RelayPushError::Unsupported));
+                assert!(seen_rx.try_recv().is_err(), "nothing sent to old relay");
             }
             control.abort();
             let _ = control.await;

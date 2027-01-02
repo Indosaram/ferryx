@@ -1,7 +1,11 @@
 ---
 title: "Ferryx Is Changing Its License: What It Means for You"
-description: "Ferryx moves from SUL-1.0 to the Ferryx License. Individuals and small companies stay free; larger companies need Team for work use after a grace period."
+description: "Historical 2026 announcement (superseded): Ferryx has since moved to the OSI-approved MIT License for individuals and companies of any size."
 ---
+
+:::note[Update — Ferryx is now open source under the MIT License]
+This post is kept as a historical record of Ferryx's 2026 move from SUL-1.0 to the Ferryx License 1.0. **Ferryx has since transitioned to the OSI-approved [MIT License](https://github.com/Indosaram/ferryx/blob/main/LICENSE)**, removing the 50-employee / USD 5M company-size restriction. See the current [License FAQ](/docs/license/) and [TRADEMARK.md](https://github.com/Indosaram/ferryx/blob/main/TRADEMARK.md).
+:::
 
 Starting with the next release, Ferryx ships under the [Ferryx License](https://github.com/Indosaram/ferryx/blob/main/LICENSE) instead of the Sustainable Use License (SUL-1.0). For almost everyone reading this, nothing changes: Ferryx stays free to download, free to use, and the source stays public.
 
