@@ -162,6 +162,9 @@ export interface Email {
   mdn_requested: string | null;
   /** Serialized `ComposeAttachment[]` of a local draft. */
   draft_attachments_json?: string | null;
+  email_references?: string | null;
+  /** Whether a local draft asks for a read receipt. */
+  read_receipt?: boolean | null;
 }
 
 export interface EmailSummary {

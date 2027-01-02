@@ -14,6 +14,7 @@ export default {
       "@": path.resolve(uiRoot, "src"),
       "@ferryx/remote-core": path.resolve(uiRoot, "../packages/remote-core/src"),
       "@ferryx/mail-html": path.resolve(uiRoot, "../packages/mail-html/src"),
+      "@ferryx/mail-editor": path.resolve(uiRoot, "../packages/mail-editor/src"),
       dompurify: path.resolve(uiRoot, "node_modules/dompurify"),
     },
     dedupe: ["react", "react-dom"],

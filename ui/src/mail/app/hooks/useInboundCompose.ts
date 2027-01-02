@@ -2,8 +2,7 @@ import { useEffect, useRef } from "react";
 import { getMailTransport, type InboundCompose } from "../../shellTransport";
 import { parseMailtoUrl } from "../../mailto";
 import type { ComposeAttachment } from "../types";
-import { safeAttachmentName } from "../utils/attachmentPolicy";
-import { getMimeType } from "./useComposeAttachments";
+import { getMimeType, safeAttachmentName } from "../utils/attachmentPolicy";
 
 export interface InboundDraft {
   to: string;

@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback, type MutableRefObject } from "react";
 import type { ComposeAttachment } from "../types";
 import i18next from "i18next";
-import { safeAttachmentName } from "../utils/attachmentPolicy";
+import { getMimeType, safeAttachmentName } from "../utils/attachmentPolicy";
 
 export const MAX_FILE_SIZE = 25 * 1024 * 1024;
 export const MAX_TOTAL_SIZE = 50 * 1024 * 1024;
@@ -37,33 +37,6 @@ export interface UseComposeAttachmentsReturn {
 
 function hasDraggedFiles(dataTransfer: DataTransfer | null): boolean {
   return Array.from(dataTransfer?.types ?? []).includes("Files");
-}
-
-export function getMimeType(filename: string): string {
-  const ext = filename.split(".").pop()?.toLowerCase() ?? "";
-  const mimeMap: Record<string, string> = {
-    pdf: "application/pdf",
-    doc: "application/msword",
-    docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-    xls: "application/vnd.ms-excel",
-    xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    ppt: "application/vnd.ms-powerpoint",
-    pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-    png: "image/png",
-    jpg: "image/jpeg",
-    jpeg: "image/jpeg",
-    gif: "image/gif",
-    svg: "image/svg+xml",
-    webp: "image/webp",
-    txt: "text/plain",
-    csv: "text/csv",
-    html: "text/html",
-    zip: "application/zip",
-    gz: "application/gzip",
-    mp3: "audio/mpeg",
-    mp4: "video/mp4",
-  };
-  return mimeMap[ext] ?? "application/octet-stream";
 }
 
 class AttachmentReadError extends Error {}
