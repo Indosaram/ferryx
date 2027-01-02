@@ -8,30 +8,36 @@ import {
   Text as ComposeText,
 } from "@expo/ui/jetpack-compose";
 import { fillMaxSize, verticalScroll } from "@expo/ui/jetpack-compose/modifiers";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { StyleSheet, View } from "react-native";
 
 import { haptic } from "./haptics";
 import type { MenuAction, MenuProps } from "./menuTypes";
 import { useTheme } from "./theme/ThemeProvider";
 
+/** How long Material takes to fade a closed menu out. */
+const CLOSING_MS = 200;
+
 /** A Material menu that opens beside its children. Compose draws only the menu, never the children. */
 export function Menu({ actions, onLongPress = false, children }: MenuProps) {
   const { colors, scheme } = useTheme();
-  const [state, setState] = useState<"unused" | "open" | "closed">("unused");
-  const [opened, setOpened] = useState(0);
+  const [state, setState] = useState<"gone" | "open" | "closing">("gone");
+  useEffect(() => {
+    if (state !== "closing") return;
+    const timer = setTimeout(() => setState("gone"), CLOSING_MS);
+    return () => clearTimeout(timer);
+  }, [state]);
   const open = () => {
     if (onLongPress) haptic("commit");
     setState("open");
-    setOpened((times) => times + 1);
   };
-  const close = () => setState("closed");
+  const close = () => setState("closing");
   return (
     <View>
       {children(open)}
-      {state === "unused" ? null : (
-        // A popup that was closed does not open a second time, so every opening gets a new one.
-        <Host key={opened} colorScheme={scheme} pointerEvents="none" style={StyleSheet.absoluteFill}>
+      {state === "gone" ? null : (
+        // Compose takes every touch on its host, also with `pointerEvents="none"`, so a closed menu leaves.
+        <Host colorScheme={scheme} pointerEvents="none" style={StyleSheet.absoluteFill}>
           <Box modifiers={[fillMaxSize()]}>
             <DropdownMenuPopup
               expanded={state === "open"}
