@@ -15,7 +15,7 @@ export const NOTICE_MS = 4_000;
 /** Why a terminal is not shown live and will not be by itself. */
 export type Outcome =
   | { readonly kind: "exited"; readonly code: number | null }
-  | { readonly kind: "blocked"; readonly reason: string; readonly holder: string | null };
+  | { readonly kind: "blocked"; readonly reason: string; readonly holder: string | null; readonly canTakeOver: boolean };
 
 export type TerminalView = {
   readonly status: "connecting" | "live" | "reconnecting" | "ended";
@@ -56,7 +56,7 @@ function holderOf(error: unknown): string | null {
 export function createTerminalSession(link: Link, target: TerminalTarget, handlers: SessionHandlers, ports: SocketPorts & InputPorts, options: { followsHost?: boolean } = {}) {
   const listeners = new Set<() => void>();
   let view = START;
-  let holder: string | null = null;
+  let refusal: unknown = null;
   /** Of a paired computer; an account computer's is known to the socket. */
   let generation: string | number | null = null;
   let reattaches = false;
@@ -164,6 +164,7 @@ export function createTerminalSession(link: Link, target: TerminalTarget, handle
           kind: "blocked",
           reason: typeof message.blockedReason === "string" ? message.blockedReason : "",
           holder: typeof message.blockedDetail === "string" ? message.blockedDetail : null,
+          canTakeOver: false,
         });
       }
       default:
@@ -186,7 +187,7 @@ export function createTerminalSession(link: Link, target: TerminalTarget, handle
         flushScroll();
         return handlers.onReady();
       case "stopped":
-        return set({ status: "ended", sending: false, outcome: state.code === "EXITED" ? { kind: "exited", code: null } : { kind: "blocked", reason: state.code, holder } });
+        return set({ status: "ended", sending: false, outcome: state.code === "EXITED" ? { kind: "exited", code: null } : { kind: "blocked", reason: state.code, holder: holderOf(refusal), canTakeOver: target.kind === "account" && (refusal as { takeoverSupported?: unknown } | null)?.takeoverSupported === true } });
       default:
         // The last screen stays visible meanwhile.
         return set({ status: view.status === "connecting" ? "connecting" : "reconnecting", outcome: null, sending: false });
@@ -202,7 +203,7 @@ export function createTerminalSession(link: Link, target: TerminalTarget, handle
           sentSeq = Math.max(sentSeq, message.inputSeq);
           set({ sending: true });
         },
-        refused: (error) => void (holder = holderOf(error)),
+        refused: (error) => void (refusal = error),
       }),
       target,
       {

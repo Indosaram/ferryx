@@ -585,16 +585,16 @@ public final class TerminalView: ExpoView, UITextInput {
 
   /// Sends `text` after everything typed before it, also what the keyboard was still composing.
   func press(_ text: String) {
-    send(sink.finish(field as String) + text)
+    send(sink.finish(field as String) + text, written: true)
     clearField()
   }
 
-  private func send(_ text: String) {
+  private func send(_ text: String, written: Bool = false) {
     if text.isEmpty { return }
     // Whoever types wants to see where.
     viewport.follow()
     select(nil)
-    onInput(["data": text, "timeStamp": now()])
+    onInput(["data": text, "timeStamp": now(), "written": written])
   }
 
   /// Milliseconds on the clock of input and drawing times.

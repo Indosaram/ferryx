@@ -23,6 +23,8 @@ export type TerminalInput = {
   data: string;
   /** When the keyboard delivered them, on the clock that TerminalRef.applyFrame answers with. */
   timeStamp: number;
+  /** They end with what TerminalRef.send was given; before that is only what it waited for. */
+  written: boolean;
 };
 
 /** How many cells fit in the view. */

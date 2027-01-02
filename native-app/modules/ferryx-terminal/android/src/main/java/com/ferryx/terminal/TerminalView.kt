@@ -586,7 +586,7 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
   /** Sends [text] after everything typed before it, also what the keyboard was still composing. */
   fun press(text: String) {
     val composing = BaseInputConnection.getComposingSpanStart(field) >= 0
-    send(sink.finish(field.toString()) + text)
+    send(sink.finish(field.toString()) + text, written = true)
     clearField()
     // A keyboard that was composing would go on with text that is gone.
     if (composing) keyboard.restartInput(this)
@@ -659,12 +659,12 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
     BaseInputConnection.getComposingSpanEnd(field)
   )
 
-  private fun send(text: String) {
+  private fun send(text: String, written: Boolean = false) {
     if (text.isEmpty()) return
     // Whoever types wants to see where.
     viewport.follow()
     select(null)
-    emitInput(mapOf("data" to text, "timeStamp" to now()))
+    emitInput(mapOf("data" to text, "timeStamp" to now(), "written" to written))
   }
 
   override fun onCheckIsTextEditor() = true

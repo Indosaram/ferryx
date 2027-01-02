@@ -26,7 +26,7 @@ export type OutcomeText = { readonly title: string; readonly message?: string; r
 export function describeOutcome(outcome: Outcome): OutcomeText {
   const say = strings.terminal.ended;
   if (outcome.kind === "exited") return { title: outcome.code === null ? say.exited : say.exitedWith(outcome.code), canRetry: false, canTakeOver: false };
-  const { reason, holder } = outcome;
-  if (reason === "CONTROL_CONFLICT") return { title: say.inUse, message: say.heldBy(holderName(holder)), canRetry: true, canTakeOver: true };
+  const { reason, holder, canTakeOver } = outcome;
+  if (reason === "CONTROL_CONFLICT") return { title: say.inUse, message: `${say.heldBy(holderName(holder))} ${canTakeOver ? say.takeOverHint : say.closeHint}`, canRetry: true, canTakeOver };
   return { title: say.blocked, message: say.reasons[reason] ?? say.unknownReason, canRetry: reason !== "SESSION_EXPIRED", canTakeOver: false };
 }

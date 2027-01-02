@@ -27,6 +27,7 @@ import { useFind } from "./useFind";
 import { useKeyboard } from "./useKeyboard";
 import { useTerminalSession } from "./useTerminalSession";
 
+const INTERRUPT = "\u0003";
 const NOTICE_MS = 2_500;
 /** A connection that comes back at once is not worth a word. */
 const PATIENCE_MS = 1_000;
@@ -110,7 +111,12 @@ export function Terminal({ link, target, onCustomizeKeys, onNeighbour, onBackToC
     setModifiers(releaseOnce(modifiers.current));
     write(sequence);
   };
-  const onInput = (text: string) => {
+  const onInput = (text: string, written: boolean) => {
+    if (written) {
+      if (!text.endsWith(INTERRUPT)) return send(text);
+      if (text !== INTERRUPT) send(text.slice(0, -INTERRUPT.length));
+      return session?.interrupt();
+    }
     if (text === "\u001ba" && questions && questions.count > 0) return questions.onJump();
     const chord = encodeTyped(text, modifiers.current);
     if (chord === null) return send(text);
@@ -122,10 +128,6 @@ export function Terminal({ link, target, onCustomizeKeys, onNeighbour, onBackToC
   const paste = (text: string) => write(terminalPaste(text, modes.bracketedPaste));
   const pasteClipboard = async () => {
     if ((await terminal.current?.pasteClipboard()) === false) setNotice(say.nothingToPaste);
-  };
-  const interrupt = async () => {
-    await terminal.current?.send("");
-    session?.interrupt();
   };
   const showKeyboard = () => {
     if (line) field.current?.focus();
@@ -180,7 +182,7 @@ export function Terminal({ link, target, onCustomizeKeys, onNeighbour, onBackToC
   const copyText = (text: string) => void device.copy(text).then(() => haptic("success"));
   const keys = {
     modifiers: modifiers.shown, onModifiers: setModifiers, onKey: press, onSequence: write,
-    onInterrupt: () => void interrupt(), onPaste: () => void pasteClipboard(), onHideKeyboard: hideKeyboard,
+    onInterrupt: () => write(INTERRUPT), onPaste: () => void pasteClipboard(), onHideKeyboard: hideKeyboard,
   };
 
   return (
@@ -199,7 +201,7 @@ export function Terminal({ link, target, onCustomizeKeys, onNeighbour, onBackToC
           keepAwake={keepAwake && focused}
           menuLabels={say.menu}
           found={find.marks}
-          onInput={({ nativeEvent }) => onInput(nativeEvent.data)}
+          onInput={({ nativeEvent }) => onInput(nativeEvent.data, nativeEvent.written)}
           onPaste={({ nativeEvent }) => paste(nativeEvent.text)}
           onPasteImage={({ nativeEvent }) => void pasteImage(nativeEvent)}
           onGeometryChange={({ nativeEvent: { cols, rows } }) => fit({ cols, rows }, borrowed)}
