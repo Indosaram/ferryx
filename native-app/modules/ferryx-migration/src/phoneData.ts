@@ -83,6 +83,8 @@ const PREFERENCES = {
     read: (stored) => (Number.isFinite(Number.parseFloat(stored ?? "")) ? Number.parseFloat(stored!) : null),
     write: (value) => (value === null ? null : String(value)),
   } as Codec<number | null>,
+  /** As ui/src/components/mobileKeyDockConfig.ts writes it. */
+  keyDock: text("ferryx.mobile.keyDockConfig:v1"),
   keepScreenOn: {
     key: "ferryx.remote.keepScreenOn",
     read: (stored) => stored === "true",

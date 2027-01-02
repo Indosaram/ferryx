@@ -50,13 +50,22 @@ struct Run: Equatable {
   var inverse: Bool { attributes & 8 != 0 }
 }
 
+/// One row. `wrapped` says that its text goes on in the row below.
+struct Line: Equatable {
+  let runs: [Run]
+  var wrapped = false
+}
+
 /// A `grid` frame, which replaces the screen, or a `gridDiff` frame, which replaces the rows it names.
 struct GridFrame {
   let isDiff: Bool
   let cols: Int
   let rows: Int
   let cursor: Cursor
-  let lines: [(row: Int, runs: [Run])]
+  let lines: [(row: Int, line: Line)]
+  /// Nil where the frame says nothing about it.
+  var bracketedPaste: Bool?
+  var search: Bool?
 
   /// Reads a frame as the gateway sends it (`RemoteGridFrame` in ferryx-daemon-client).
   init(_ text: String) throws {
@@ -69,22 +78,30 @@ struct Screen {
   let cols: Int
   let rows: Int
   let cursor: Cursor
-  let lines: [[Run]]
+  let lines: [Line]
+  /// The program wants to know where a paste starts and ends.
+  let bracketedPaste: Bool
+  /// The host can search its history.
+  let search: Bool
 
   init(after previous: Screen?, _ frame: GridFrame) {
     var lines = frame.isDiff ? Array(previous?.lines.prefix(frame.rows) ?? []) : []
-    lines += Array(repeating: [], count: frame.rows - lines.count)
-    for (row, runs) in frame.lines where row < frame.rows { lines[row] = runs }
+    lines += Array(repeating: Line(runs: []), count: frame.rows - lines.count)
+    for (row, line) in frame.lines where row < frame.rows { lines[row] = line }
     cols = frame.cols
     rows = frame.rows
     cursor = frame.cursor
     self.lines = lines
+    // A diff names a flag only when it changed; a full frame without it clears it.
+    let before = frame.isDiff ? previous : nil
+    bracketedPaste = frame.bracketedPaste ?? before?.bracketedPaste ?? false
+    search = frame.search ?? before?.search ?? false
   }
 }
 
 extension GridFrame: Decodable {
   private enum Kind: String, Decodable { case grid, gridDiff }
-  private enum CodingKeys: String, CodingKey { case type, cols, rows, cursor, lines }
+  private enum CodingKeys: String, CodingKey { case type, cols, rows, cursor, lines, bracketedPaste, search }
 
   init(from decoder: Decoder) throws {
     let frame = try decoder.container(keyedBy: CodingKeys.self)
@@ -103,21 +120,25 @@ extension GridFrame: Decodable {
         defer { column += cells }
         return Run(spans: spans, column: column, cells: cells, foreground: run.foreground, background: run.background, attributes: run.attributes)
       }
-      return (line.index, runs)
+      return (line.index, Line(runs: runs, wrapped: line.wrapped))
     }
+    bracketedPaste = try? frame.decodeIfPresent(Bool.self, forKey: .bracketedPaste)
+    search = try? frame.decodeIfPresent(Bool.self, forKey: .search)
   }
 }
 
 private struct WireLine: Decodable {
   let index: Int
   let runs: [WireRun]
+  let wrapped: Bool
 
-  private enum CodingKeys: String, CodingKey { case index, runs }
+  private enum CodingKeys: String, CodingKey { case index, runs, wrapped }
 
   init(from decoder: Decoder) throws {
     let line = try decoder.container(keyedBy: CodingKeys.self)
     index = try line.decodeCount(.index)
     runs = try line.decode([WireRun].self, forKey: .runs)
+    wrapped = (try? line.decode(Bool.self, forKey: .wrapped)) ?? false
   }
 }
 

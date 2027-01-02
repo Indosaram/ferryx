@@ -1,5 +1,6 @@
 package com.ferryx.terminal
 
+import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
@@ -10,10 +11,33 @@ import androidx.annotation.RequiresApi
 import kotlin.math.max
 import kotlin.math.roundToInt
 
-internal data class Theme(val foreground: Int, val background: Int, val cursor: Int)
+internal data class Theme(
+  val foreground: Int,
+  val background: Int,
+  val cursor: Int,
+  val selection: Int = 0x66346BF1,
+  /** What a search found, and the one of them the person is at. */
+  val match: Int = 0x66FBBF24,
+  val currentMatch: Int = 0xB3FB923C.toInt()
+)
 
-/** Draws a [Screen] on a grid of whole pixels. */
-internal class ScreenRenderer {
+/** What is marked on the screen. [current] is in row and first column of the view. */
+internal class Marks(
+  val selection: CellRange? = null,
+  matches: List<Match> = emptyList(),
+  val current: Cell? = null
+) {
+  /** Output may move a row: a match is marked on every row that still reads as it did. */
+  val matches: Map<String, List<Match>> = matches.groupBy { it.text }
+}
+
+private var symbols: Typeface? = null
+
+internal fun symbolFont(context: Context): Typeface =
+  symbols ?: Typeface.createFromAsset(context.assets, "FerryxSymbols.ttf").also { symbols = it }
+
+/** Draws a [Screen] on a grid of whole pixels. [symbols] has the letters of the private range. */
+internal class ScreenRenderer(private val symbols: Typeface? = null) {
   var theme = Theme(foreground = Color.WHITE, background = Color.BLACK, cursor = Color.WHITE)
     set(value) {
       if (field != value) rows.clear()
@@ -30,13 +54,30 @@ internal class ScreenRenderer {
   /** Stretches the font's letters, whose width is a fraction of a pixel, to exactly one cell. */
   private var letterScale = 1f
 
-  private val typefaces = arrayOf(Typeface.NORMAL, Typeface.BOLD, Typeface.ITALIC, Typeface.BOLD_ITALIC)
-    .map { Typeface.create(Typeface.MONOSPACE, it) }
+  private var typefaces = styles(Typeface.MONOSPACE)
   private val text = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG)
   private val fill = Paint()
 
   /** The drawn text of each row, by row number. */
   private val rows = ArrayList<DrawnRow?>()
+
+  /** Uses the first of [families] that this phone has and whose letters are all equally wide. */
+  fun setFamilies(families: List<String>) {
+    // A name the phone does not know gives its proportional default.
+    val found = families.map { Typeface.create(it, Typeface.NORMAL) }.firstOrNull(::isMonospaced)
+    typefaces = styles(found ?: Typeface.MONOSPACE)
+    setTextSize(text.textSize)
+  }
+
+  private fun styles(typeface: Typeface) =
+    arrayOf(Typeface.NORMAL, Typeface.BOLD, Typeface.ITALIC, Typeface.BOLD_ITALIC).map { Typeface.create(typeface, it) }
+
+  private fun isMonospaced(typeface: Typeface) =
+    Paint().run {
+      this.typeface = typeface
+      textSize = 100f
+      measureText("i") == measureText("W")
+    }
 
   fun setTextSize(pixels: Float) {
     text.textSize = pixels
@@ -51,8 +92,11 @@ internal class ScreenRenderer {
     rows.clear()
   }
 
-  /** Draws [screen], and [pending] at the cursor: what the keyboard is still composing. */
-  fun draw(canvas: Canvas, height: Int, screen: Screen?, pending: String, cursorShown: Boolean) {
+  /**
+   * Draws [screen] from [left] and [top] on, and [pending] at the cursor: what the keyboard is still
+   * composing.
+   */
+  fun draw(canvas: Canvas, left: Float, top: Float, screen: Screen?, marks: Marks, pending: String, cursorShown: Boolean) {
     canvas.drawColor(theme.background)
     // Typing before the first frame is shown too, at the top left.
     if (screen == null) {
@@ -60,17 +104,31 @@ internal class ScreenRenderer {
       return
     }
     canvas.save()
-    canvas.translate(0f, -hiddenHeight(screen, height).toFloat())
+    canvas.translate(-left, -top)
     for ((row, line) in screen.lines.withIndex()) drawBackgrounds(canvas, line, row)
+    for ((row, line) in screen.lines.withIndex()) drawMatches(canvas, line, row, marks)
+    marks.selection?.let { drawSelection(canvas, screen, it) }
     for ((row, line) in screen.lines.withIndex()) drawText(canvas, line, row)
     if (cursorShown && screen.cursor.visible) drawCursor(canvas, screen.cursor)
     if (pending.isNotEmpty()) drawPending(canvas, pending, screen.cursor)
     canvas.restore()
   }
 
-  /** How much of the top is out of view when the keyboard leaves less room than the screen needs: as much as shows the cursor. */
-  private fun hiddenHeight(screen: Screen, height: Int): Int =
-    max(0, (screen.cursor.row + 1) * cellHeight - height)
+  private fun drawMatches(canvas: Canvas, line: Line, row: Int, marks: Marks) {
+    if (marks.matches.isEmpty()) return
+    for (match in marks.matches[line.searchText].orEmpty()) {
+      val current = marks.current == Cell(row, match.first)
+      fillCells(canvas, match.first, row, match.last - match.first + 1, if (current) theme.currentMatch else theme.match)
+    }
+  }
+
+  private fun drawSelection(canvas: Canvas, screen: Screen, range: CellRange) {
+    for (row in range.start.row..minOf(range.end.row, screen.lines.lastIndex)) {
+      val from = if (row == range.start.row) range.start.column else 0
+      val to = if (row == range.end.row) minOf(range.end.column, screen.cols - 1) else screen.cols - 1
+      if (to >= from) fillCells(canvas, from, row, to - from + 1, theme.selection)
+    }
+  }
 
   private fun drawBackgrounds(canvas: Canvas, line: Line, row: Int) {
     for (run in line.runs) {
@@ -132,15 +190,19 @@ internal class ScreenRenderer {
       return
     }
     text.textScaleX = 1f
+    val letters = text.typeface
+    // Programs use the private range for symbols that no font of the phone has.
+    if (symbols != null && first in '\uE000'..'\uF8FF') text.typeface = symbols
     val width = text.measureText(span.text)
     val room = (span.cells * cellWidth).toFloat()
     // Lines and blocks have to touch those in the next cell.
-    if (width > room || (width > 0 && first in '\u2500'..'\u259F')) {
+    if (width > room || (width > 0 && (first in '\u2500'..'\u259F' || first in '\uE0B0'..'\uE0BF'))) {
       text.textScaleX = room / width
       canvas.drawText(span.text, left, baseline, text)
     } else {
       canvas.drawText(span.text, left + (room - width) / 2, baseline, text)
     }
+    text.typeface = letters
   }
 
   private fun drawUnderline(canvas: Canvas, run: Run) {

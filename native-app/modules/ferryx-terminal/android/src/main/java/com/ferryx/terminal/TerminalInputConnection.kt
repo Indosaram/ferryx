@@ -1,9 +1,13 @@
 package com.ferryx.terminal
 
+import android.os.Build
+import android.os.Bundle
 import android.text.Editable
 import android.text.Selection
 import android.view.KeyEvent
 import android.view.inputmethod.BaseInputConnection
+import android.view.inputmethod.InputContentInfo
+import androidx.annotation.RequiresApi
 
 /** Lets the on-screen keyboard edit the terminal's hidden text field. */
 internal class TerminalInputConnection(private val view: TerminalView) : BaseInputConnection(view, true) {
@@ -16,6 +20,14 @@ internal class TerminalInputConnection(private val view: TerminalView) : BaseInp
   private var lost = false
 
   override fun getEditable() = view.field
+
+  /** A picture from the keyboard, or from its clipboard. */
+  @RequiresApi(Build.VERSION_CODES.N_MR1)
+  override fun commitContent(content: InputContentInfo, flags: Int, options: Bundle?): Boolean {
+    if (flags and INPUT_CONTENT_GRANT_READ_URI_PERMISSION != 0) content.requestPermission()
+    view.pasteImage(content.contentUri) { content.releasePermission() }
+    return true
+  }
 
   // Every change arrives between these two calls, also a single one: BaseInputConnection makes them itself.
   override fun beginBatchEdit(): Boolean {

@@ -14,6 +14,7 @@ Pod::Spec.new do |s|
 
   s.source_files = '*.swift'
   s.exclude_files = 'Package.swift'
+  s.resource_bundles = { 'FerryxTerminalFonts' => ['Fonts/*'] }
   s.pod_target_xcconfig = {
     'DEFINES_MODULE' => 'YES'
   }

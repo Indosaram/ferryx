@@ -13,6 +13,7 @@ android {
     versionName '1.0.0'
   }
   sourceSets {
+    main.assets.srcDirs += '../ios/Fonts'
     test.resources.srcDirs += '../fixtures'
   }
   testOptions {
@@ -21,6 +22,9 @@ android {
 }
 
 dependencies {
+  // React Native brings both already; they add nothing to the app.
+  implementation 'androidx.core:core:1.16.0'
+  implementation 'androidx.customview:customview:1.1.0'
   testImplementation 'junit:junit:4.13.2'
   testImplementation 'org.robolectric:robolectric:4.16.1'
   testImplementation 'io.mockk:mockk:1.14.6'

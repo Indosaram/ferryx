@@ -4,13 +4,16 @@ import android.animation.ValueAnimator
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Canvas
+import android.graphics.Paint
 import android.graphics.Rect
+import android.net.Uri
 import android.os.Build
 import android.text.Editable
 import android.text.InputType
 import android.text.Selection
 import android.text.SpannableStringBuilder
-import android.view.GestureDetector
+import android.view.HapticFeedbackConstants
+import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -18,19 +21,40 @@ import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
+import androidx.core.view.ViewCompat
 import expo.modules.kotlin.AppContext
 import expo.modules.kotlin.viewevent.EventDispatcher
 import expo.modules.kotlin.views.ExpoView
 import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.pow
+import kotlin.math.roundToInt
 
 private const val MAX_COLS = 512
 private const val MAX_ROWS = 256
 private const val BLINK_MS = 530L
+
+/** The sizes that pinching gives. */
+internal const val MIN_FONT_SIZE = 12f
+internal const val MAX_FONT_SIZE = 36f
+
+/** In density-independent pixels. */
+private const val HANDLE_RADIUS = 7f
+private const val HANDLE_REACH = 24f
+
+/** What is left of a fling's speed after a millisecond, and the speed (per millisecond) at which it ends. */
+private const val FLING_DECAY = 0.998f
+private const val FLING_END = 0.02f
 
 /** Sent text the keyboard may look back at; typing without an Enter must not grow the field forever. */
 private const val MAX_CONTEXT = 1000
@@ -40,11 +64,23 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
   private val onInput by EventDispatcher()
   private val onPaste by EventDispatcher()
   private val onGeometryChange by EventDispatcher()
+  private val onTap by EventDispatcher()
+  private val onScroll by EventDispatcher()
+  private val onSwipe by EventDispatcher()
+  private val onFontSize by EventDispatcher()
+  private val onModes by EventDispatcher()
+  private val onPasteImage by EventDispatcher()
 
   // What the view takes from the system and reports to JavaScript; tests put their own in place.
   internal var emitInput: (Map<String, Any>) -> Unit = { onInput(it) }
   internal var emitPaste: (Map<String, Any>) -> Unit = { onPaste(it) }
   internal var emitGeometry: (Map<String, Any>) -> Unit = { onGeometryChange(it) }
+  internal var emitTap: (Map<String, Any>) -> Unit = { onTap(it) }
+  internal var emitScroll: (Map<String, Any>) -> Unit = { onScroll(it) }
+  internal var emitSwipe: (Map<String, Any>) -> Unit = { onSwipe(it) }
+  internal var emitFontSize: (Map<String, Any?>) -> Unit = { onFontSize(it) }
+  internal var emitModes: (Map<String, Any>) -> Unit = { onModes(it) }
+  internal var emitPasteImage: (Map<String, Any>) -> Unit = { onPasteImage(it) }
   internal var keyboardLanguage: () -> String? = {
     keyboard.currentInputMethodSubtype?.let { it.languageTag.ifEmpty { it.locale } }
   }
@@ -54,7 +90,9 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
   }
   internal var unicodeOf: (KeyEvent, Int) -> Int = { event, meta -> event.getUnicodeChar(meta) }
 
-  private val renderer = ScreenRenderer()
+  private val renderer = ScreenRenderer(symbolFont(context))
+  private val viewport = Viewport()
+  private val accessibility = ScreenAccessibility(this)
   internal var screen: Screen? = null
     private set
 
@@ -83,18 +121,13 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
     scheduleBlink()
   }
 
-  private val gestures = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
-    override fun onDown(event: MotionEvent) = true
-    override fun onSingleTapUp(event: MotionEvent): Boolean {
-      showKeyboard()
-      return true
-    }
-  })
+  private val background = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
   init {
     setWillNotDraw(false)
     isFocusable = true
     isFocusableInTouchMode = true
+    ViewCompat.setAccessibilityDelegate(this, accessibility)
   }
 
   // Screen
@@ -106,10 +139,48 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
 
   /** In density-independent pixels, like every size in React Native. */
   fun setFontSize(size: Float) {
-    renderer.setTextSize(size * resources.displayMetrics.density)
+    fontSize = size
+    if (pinchedFrom != null) return
+    applyFontSize(size)
+  }
+
+  private var fontSize = 13f
+
+  /** The size when two fingers started to change it. */
+  private var pinchedFrom: Float? = null
+
+  private fun applyFontSize(size: Float) {
+    renderer.setTextSize(size * density)
+    lettersChanged()
+  }
+
+  fun setFontFamilies(families: List<String>) {
+    renderer.setFamilies(families)
+    lettersChanged()
+  }
+
+  private fun lettersChanged() {
+    viewport.fit(screen, width, renderer.cellWidth)
     reportGeometry()
+    menu.move()
     invalidate()
   }
+
+  private val density get() = resources.displayMetrics.density
+
+  /** What a search found, from the host or from [find], and the row in view that the person is at. */
+  internal fun setMatches(matches: List<Match>, current: Cell?) {
+    this.matches = matches
+    currentMatch = current
+    marks = Marks(selection, matches, current)
+    invalidate()
+  }
+
+  private var matches = emptyList<Match>()
+  private var currentMatch: Cell? = null
+  private var marks = Marks()
+
+  internal var menuLabels: Map<String, String> = emptyMap()
 
   /**
    * Applies a `grid` or `gridDiff` frame. Returns when it was drawn, on the clock of [now], or null
@@ -119,15 +190,31 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
     val asked = generation
     val frame = withContext(decoding) { decodeFrame(text) }
     if (asked != generation) return null
-    screen = Screen.after(screen, frame)
+    show(Screen.after(screen, frame))
     restartBlink()
     invalidate()
     return awaitDrawing()
   }
 
+  private fun show(next: Screen) {
+    val previous = screen
+    // A selection stands for its text. Output that changes it must not be copied in its place.
+    val selected = selection
+    if (selected != null && previous?.textIn(selected) != next.textIn(selected)) select(null)
+    screen = next
+    if (previous?.cols != next.cols) viewport.fit(next, width, renderer.cellWidth)
+    if (previous?.bracketedPaste != next.bracketedPaste || previous?.search != next.search) {
+      emitModes(mapOf("bracketedPaste" to next.bracketedPaste, "search" to next.search))
+    }
+    accessibility.invalidateRoot()
+  }
+
   /** Forgets the screen, for a terminal that now shows another session. */
   fun reset() {
     generation++
+    stopFling()
+    select(null)
+    viewport.follow()
     screen = null
     clearField()
     // Also a keyboard that composed nothing remembers the other session's text until it starts over.
@@ -162,13 +249,16 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
 
   override fun onSizeChanged(width: Int, height: Int, oldWidth: Int, oldHeight: Int) {
     super.onSizeChanged(width, height, oldWidth, oldHeight)
+    viewport.fit(screen, width, renderer.cellWidth)
+    menu.move()
     reportGeometry()
   }
 
   private var geometry: Pair<Int, Int>? = null
 
   private fun reportGeometry() {
-    if (width == 0 || height == 0) return
+    // The program would draw everything anew for each size between the fingers.
+    if (width == 0 || height == 0 || pinchedFrom != null) return
     val fits = (width / renderer.cellWidth).coerceIn(1, MAX_COLS) to (height / renderer.cellHeight).coerceIn(1, MAX_ROWS)
     if (fits == geometry) return
     geometry = fits
@@ -180,9 +270,12 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
     // React Native lets views draw outside their bounds, and the renderer fills all it is given.
     canvas.save()
     canvas.clipRect(0, 0, width, height)
-    renderer.draw(canvas, height, screen, sink.pending, cursorShown)
+    renderer.draw(canvas, viewport.left, top, screen, marks, sink.pending, cursorShown)
+    for (handle in Handle.entries) drawHandle(canvas, handle)
     canvas.restore()
   }
+
+  private val top get() = screen?.let { viewport.top(it, height, renderer.cellHeight) } ?: 0f
 
   private fun restartBlink() {
     removeCallbacks(blink)
@@ -195,6 +288,288 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
     val animated = Build.VERSION.SDK_INT < Build.VERSION_CODES.O || ValueAnimator.areAnimatorsEnabled()
     if (visible && cursor.visible && cursor.blinking && animated) postDelayed(blink, BLINK_MS)
   }
+
+  // Selection
+
+  private var selection: CellRange? = null
+  private val menu = SelectionMenu(this)
+  private val handlePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+  private fun select(range: CellRange?) {
+    if (range == selection) return
+    selection = range
+    marks = Marks(range, matches, currentMatch)
+    if (range == null) menu.hide() else menu.move()
+    invalidate()
+  }
+
+  /** The cell at a point of the view, the nearest one for a point outside the screen; null without a screen. */
+  internal fun cellAt(x: Float, y: Float): Cell? {
+    val screen = screen ?: return null
+    return Cell(
+      ((y + top) / renderer.cellHeight).toInt().coerceIn(0, screen.lines.lastIndex),
+      ((x + viewport.left) / renderer.cellWidth).toInt().coerceIn(0, screen.cols - 1)
+    )
+  }
+
+  internal fun boundsOf(row: Int): Rect {
+    val y = (row * renderer.cellHeight - top).roundToInt()
+    return Rect(0, y, width, y + renderer.cellHeight).apply { if (!intersect(0, 0, width, height)) setEmpty() }
+  }
+
+  /** Where the round part of a handle is: below the edge of the selection that it moves. */
+  private fun handleAt(handle: Handle): Pair<Float, Float>? {
+    val range = selection ?: return null
+    val (row, column) = if (handle == Handle.START) range.start else Cell(range.end.row, minOf(range.end.column, screen!!.cols - 1) + 1)
+    return column * renderer.cellWidth - viewport.left to (row + 1) * renderer.cellHeight - top + HANDLE_RADIUS * density
+  }
+
+  private fun drawHandle(canvas: Canvas, handle: Handle) {
+    val (x, y) = handleAt(handle) ?: return
+    handlePaint.color = renderer.theme.selection or 0xFF000000.toInt()
+    val radius = HANDLE_RADIUS * density
+    canvas.drawRect(x - density, y - radius - renderer.cellHeight, x + density, y, handlePaint)
+    canvas.drawCircle(x, y, radius, handlePaint)
+  }
+
+  private fun handleNear(x: Float, y: Float): Handle? = Handle.entries
+    .mapNotNull { handle -> handleAt(handle)?.let { handle to hypot(it.first - x, it.second - y) } }
+    .filter { it.second <= HANDLE_REACH * density }
+    .minByOrNull { it.second }?.first
+
+  private fun showSelectionMenu() {
+    menu.show(
+      listOf(
+        MenuAction(context.getText(android.R.string.copy)) { copySelection() },
+        MenuAction(context.getText(android.R.string.paste)) { pasteClipboard() },
+        MenuAction(context.getText(android.R.string.selectAll)) {
+          screen?.let { select(it.all()) }
+          post { showSelectionMenu() }
+        }
+      ),
+      anchor = {
+        val range = selection
+        if (range == null) Rect() else boundsOf(range.start.row).apply { union(boundsOf(range.end.row)) }
+      },
+      closed = { select(null) }
+    )
+  }
+
+  /** What a mouse's second button shows. */
+  private fun showPointerMenu(x: Float, y: Float) {
+    val copy = MenuAction(context.getText(android.R.string.copy)) { copySelection() }
+    menu.show(
+      listOfNotNull(
+        copy.takeIf { selection != null },
+        menuLabels["copyScreen"]?.let { MenuAction(it) { copyScreen() } },
+        MenuAction(context.getText(android.R.string.paste)) { pasteClipboard() },
+        menuLabels["resetFontSize"]?.let { MenuAction(it) { emitFontSize(mapOf("size" to null, "done" to true)) } }
+      ),
+      anchor = { Rect(x.toInt(), y.toInt(), x.toInt() + 1, y.toInt() + 1) },
+      closed = {}
+    )
+  }
+
+  private fun copySelection() {
+    val range = selection ?: return
+    screen?.textIn(range)?.takeIf { it.isNotEmpty() }?.let { copy(context, it) }
+    select(null)
+  }
+
+  /** False if there is nothing on the screen. */
+  fun copyScreen(): Boolean {
+    val text = screen?.let { it.textIn(it.all()) }.orEmpty()
+    if (text.isNotEmpty()) copy(context, text)
+    return text.isNotEmpty()
+  }
+
+  internal fun find(query: String): List<Match> = screen?.find(query).orEmpty()
+
+  // Touch
+
+  private val meter = ScrollMeter()
+  private val sendScroll = Runnable { flushScroll() }
+  private val hold = Runnable { tracker.held() }
+  private var fling: Runnable? = null
+
+  private fun flushScroll() {
+    removeCallbacks(sendScroll)
+    val time = clock()
+    meter.take(time).takeIf { it != 0 }?.let { emitScroll(mapOf("rows" to it)) }
+    meter.waitFor(time)?.let { postDelayed(sendScroll, maxOf(1, it)) }
+  }
+
+  private fun clock() = System.nanoTime() / 1_000_000
+
+  /** Moves what is hidden into view first, then asks the host for other rows. [distance] in pixels. */
+  private fun scroll(distance: Float) {
+    val screen = screen ?: return
+    val rest = viewport.dragDown(distance, screen, height, renderer.cellHeight)
+    if (rest != distance) invalidate()
+    if (rest == 0f) return
+    meter.add(rest / renderer.cellHeight)
+    flushScroll()
+  }
+
+  private fun stopFling() {
+    fling?.let(::removeCallbacks)
+    fling = null
+    removeCallbacks(sendScroll)
+    meter.clear()
+  }
+
+  private val animated get() = Build.VERSION.SDK_INT < Build.VERSION_CODES.O || ValueAnimator.areAnimatorsEnabled()
+
+  private val tracker = TouchTracker(object : TouchActions {
+    /** The end of the selection that stays while the other one moves. */
+    private var anchor: CellRange? = null
+
+    private fun cell(x: Float, y: Float) = cellAt(x * density, y * density)
+
+    override fun tapped(x: Float, y: Float) {
+      if (selection != null) select(null) else tapAt(x * density, y * density)
+    }
+
+    override fun dragStarted() = select(null)
+
+    override fun scrolled(distance: Float) = scroll(distance * density)
+
+    override fun flung(velocity: Float) {
+      if (!animated) return
+      var speed = velocity
+      var before = clock()
+      fling = object : Runnable {
+        override fun run() {
+          val time = clock()
+          val took = (time - before).toFloat()
+          before = time
+          speed *= FLING_DECAY.pow(took)
+          scroll(speed * took * density)
+          if (abs(speed) > FLING_END) postOnAnimation(this) else fling = null
+        }
+      }.also(::postOnAnimation)
+    }
+
+    override fun panned(distance: Float) {
+      viewport.dragSideways(distance * density, screen ?: return, width, renderer.cellWidth)
+      invalidate()
+    }
+
+    override fun swiped(forward: Boolean) = emitSwipe(mapOf("direction" to if (forward) "next" else "previous"))
+
+    override fun scaled(factor: Float) {
+      val from = pinchedFrom ?: fontSize.also { pinchedFrom = it }
+      val size = (from * factor).roundToInt().toFloat().coerceIn(MIN_FONT_SIZE, MAX_FONT_SIZE)
+      if (size == fontSize) return
+      fontSize = size
+      applyFontSize(size)
+      emitFontSize(mapOf("size" to size, "done" to false))
+    }
+
+    override fun scaleEnded() {
+      val changed = pinchedFrom != null
+      pinchedFrom = null
+      if (!changed) return
+      reportGeometry()
+      emitFontSize(mapOf("size" to fontSize, "done" to true))
+    }
+
+    override fun wordHeld(x: Float, y: Float) {
+      performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+      val cell = cell(x, y)
+      // A blank has nothing to copy, yet this is where people look for Paste.
+      val word = cell?.let { screen?.wordAt(it) ?: CellRange(it, it) }
+      anchor = word
+      select(word)
+    }
+
+    override fun selectionStarted(x: Float, y: Float) {
+      anchor = cell(x, y)?.let { CellRange(it, it) }
+      select(anchor)
+    }
+
+    override fun selectionMoved(x: Float, y: Float) {
+      val anchor = anchor ?: return
+      val cell = cell(x, y) ?: return
+      select(CellRange(minOf(anchor.start, cell), maxOf(anchor.end, cell)))
+    }
+
+    override fun handleMoved(handle: Handle, x: Float, y: Float) {
+      val range = selection ?: return
+      // The finger is on the handle, which hangs below the row it stands for.
+      val cell = cell(x, y - HANDLE_RADIUS - renderer.cellHeight / density / 2) ?: return
+      select(
+        if (handle == Handle.START) CellRange(minOf(cell, range.end), range.end)
+        else CellRange(range.start, maxOf(range.start, cell))
+      )
+    }
+
+    override fun selectionEnded() {
+      if (selection != null) showSelectionMenu()
+    }
+  })
+
+  internal fun tapRow(row: Int) = tapAt(width / 2f, boundsOf(row).exactCenterY())
+
+  /** JavaScript decides what a tap means: it knows links, and shows the keyboard otherwise. */
+  private fun tapAt(x: Float, y: Float) {
+    val cell = cellAt(x, y)
+    val line = cell?.let { LogicalLine(screen!!, it.row) }
+    emitTap(mapOf("text" to line?.text.orEmpty(), "offset" to (cell?.let { line?.offsetOf(it) } ?: -1)))
+  }
+
+  private fun MotionEvent.touches(except: Int = -1) =
+    (0 until pointerCount).filter { it != except }.map { Touch(getPointerId(it), getX(it) / density, getY(it) / density) }
+
+  override fun onTouchEvent(event: MotionEvent): Boolean {
+    val time = event.eventTime
+    when (event.actionMasked) {
+      MotionEvent.ACTION_DOWN -> {
+        stopFling()
+        val tool = event.getToolType(0)
+        if (tool == MotionEvent.TOOL_TYPE_MOUSE && event.buttonState and MotionEvent.BUTTON_SECONDARY != 0) {
+          showPointerMenu(event.x, event.y)
+          return true
+        }
+        tracker.began(
+          event.touches()[0], time,
+          precise = tool == MotionEvent.TOOL_TYPE_MOUSE || tool == MotionEvent.TOOL_TYPE_STYLUS,
+          handle = handleNear(event.x, event.y),
+          pans = screen?.let { viewport.pansSideways(it, width, renderer.cellWidth) } == true
+        )
+        postDelayed(hold, LONG_PRESS_MS)
+      }
+      MotionEvent.ACTION_POINTER_DOWN -> tracker.joined(event.touches())
+      MotionEvent.ACTION_MOVE -> tracker.moved(event.touches(), time)
+      MotionEvent.ACTION_POINTER_UP, MotionEvent.ACTION_UP ->
+        tracker.ended(Touch(event.getPointerId(event.actionIndex), event.getX(event.actionIndex) / density, event.getY(event.actionIndex) / density), time)
+      MotionEvent.ACTION_CANCEL -> tracker.cancelled()
+    }
+    if (!tracker.canHold) removeCallbacks(hold)
+    // What is a drag to the terminal is not one to what lies around it.
+    if (event.actionMasked == MotionEvent.ACTION_MOVE && tracker.drags) parent?.requestDisallowInterceptTouchEvent(true)
+    return true
+  }
+
+  override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+    if (event.actionMasked != MotionEvent.ACTION_SCROLL || !event.isFromSource(InputDevice.SOURCE_CLASS_POINTER)) return super.onGenericMotionEvent(event)
+    // One notch is three rows, as on a desktop.
+    scroll(event.getAxisValue(MotionEvent.AXIS_VSCROLL) * 3 * renderer.cellHeight)
+    return true
+  }
+
+  override fun dispatchHoverEvent(event: MotionEvent) = accessibility.dispatchHoverEvent(event) || super.dispatchHoverEvent(event)
+
+  override fun onDetachedFromWindow() {
+    super.onDetachedFromWindow()
+    stopFling()
+    removeCallbacks(hold)
+    tracker.cancelled()
+    select(null)
+  }
+
+  /** The view is gone for good. */
+  fun dispose() = background.cancel()
 
   // Input
 
@@ -285,7 +660,11 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
   )
 
   private fun send(text: String) {
-    if (text.isNotEmpty()) emitInput(mapOf("data" to text, "timeStamp" to now()))
+    if (text.isEmpty()) return
+    // Whoever types wants to see where.
+    viewport.follow()
+    select(null)
+    emitInput(mapOf("data" to text, "timeStamp" to now()))
   }
 
   override fun onCheckIsTextEditor() = true
@@ -302,7 +681,34 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
     info.initialSelStart = Selection.getSelectionStart(field)
     info.initialSelEnd = Selection.getSelectionEnd(field)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) info.setInitialSurroundingText(field)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1) info.contentMimeTypes = IMAGE_TYPES
     return TerminalInputConnection(this)
+  }
+
+  /** Pastes what the clipboard holds. False if that is neither a text nor a picture. */
+  fun pasteClipboard(): Boolean {
+    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    val item = clipboard.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0) ?: return false
+    val uri = item.uri
+    if (uri != null && context.contentResolver.getType(uri) in IMAGE_TYPES) {
+      pasteImage(uri)
+      return true
+    }
+    val text = item.coerceToText(context)
+    if (text.isNullOrEmpty()) return false
+    paste(text.toString())
+    return true
+  }
+
+  /** [done] runs once the picture has been copied or could not be. */
+  internal fun pasteImage(uri: Uri, done: () -> Unit = {}) {
+    // What was typed before goes first, as with any paste.
+    endComposition()
+    background.launch {
+      val kept = withContext(Dispatchers.IO) { PastedImages.keep(context, uri) }
+      done()
+      emitPasteImage(if (kept == null) emptyMap() else mapOf("token" to kept.token, "mimeType" to kept.mimeType, "size" to kept.size.toDouble()))
+    }
   }
 
   // On-screen keyboards send some keys this way too, not only hardware ones.
@@ -351,11 +757,13 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
     }
     // Ctrl+V pastes and Ctrl+Shift+C is left for copying, as in the web client.
     if (char == 'v') {
-      val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-      clipboard.primaryClip?.getItemAt(0)?.coerceToText(context)?.let { paste(it.toString()) }
+      pasteClipboard()
       return true
     }
-    if (char == 'c' && event.isShiftPressed) return false
+    if (char == 'c' && event.isShiftPressed) {
+      copySelection()
+      return true
+    }
     press(controlCharacter(char) ?: return false)
     return true
   }
@@ -421,8 +829,6 @@ class TerminalView(context: Context, appContext: AppContext) : ExpoView(context,
     return start >= 0 && sink.pending.isNotEmpty() && !isKorean(field.substring(start, end)) &&
       converts(keyboardLanguage(), deviceLanguages())
   }
-
-  override fun onTouchEvent(event: MotionEvent) = gestures.onTouchEvent(event)
 
   /** Milliseconds on the clock of input and drawing times. */
   private fun now() = System.nanoTime() / 1e6

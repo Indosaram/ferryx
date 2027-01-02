@@ -1,8 +1,22 @@
-import { requireNativeView } from "expo";
+import { requireNativeModule, requireNativeView } from "expo";
 import type { Ref } from "react";
 import type { ColorValue, NativeSyntheticEvent, ViewProps } from "react-native";
 
-export type TerminalTheme = { foreground: ColorValue; background: ColorValue; cursor: ColorValue };
+export type TerminalTheme = { foreground: ColorValue; background: ColorValue; cursor: ColorValue } & {
+  selection: ColorValue;
+  /** Everything a search found, and the one the person is at. */
+  match: ColorValue;
+  currentMatch: ColorValue;
+};
+
+/** Cells startCol to endCol, both included, of a row that reads `text`. */
+export type TerminalMatch = { row: number; text: string; startCol: number; endCol: number };
+
+/** What the program and the host behind the screen can do. */
+export type TerminalModes = { bracketedPaste: boolean; search: boolean };
+
+/** A picture the person pasted; empty if it could not be read. Read it with readImage, then discardImage it. */
+export type PastedImage = { token?: string; mimeType?: string; size?: number };
 
 /** Characters to send to the terminal exactly as they are, encoded as UTF-8. */
 export type TerminalInput = {
@@ -34,6 +48,12 @@ export type TerminalRef = {
   focus: () => Promise<void>;
   /** Hides the keyboard. */
   blur: () => Promise<void>;
+  /** Copies what is on the screen. False if that is nothing. */
+  copyScreen: () => Promise<boolean>;
+  /** Pastes through onPaste or onPasteImage. False if the clipboard has neither text nor a picture. */
+  pasteClipboard: () => Promise<boolean>;
+  /** Where the screen reads `query`, whatever the case. */
+  find: (query: string) => Promise<TerminalMatch[]>;
 };
 
 export type TerminalViewProps = ViewProps & {
@@ -53,7 +73,29 @@ export type TerminalViewProps = ViewProps & {
    * `send`. What was typed before it has been reported through onInput already.
    */
   onPaste?: (event: NativeSyntheticEvent<{ text: string }>) => void;
+  onPasteImage?: (event: NativeSyntheticEvent<PastedImage>) => void;
+  /** Not while two fingers change the font size, and once when they are done. */
   onGeometryChange?: (event: NativeSyntheticEvent<TerminalGeometry>) => void;
+  /** Font families in order of preference; the system's monospaced font if the phone has none of them. */
+  fontFamilies?: string[];
+  /** Keeps the screen on while the terminal is in view. */
+  keepAwake?: boolean;
+  /** Names of the entries in the view's own menus that the system does not name. */
+  menuLabels: { copy: string; paste: string; selectAll: string; copyScreen: string; resetFontSize: string };
+  /** Marks what a search found. `row` and `startCol` name the match the person is at, if it is in view. */
+  found?: { matches: TerminalMatch[]; row?: number; startCol?: number };
+  /**
+   * A tap that ended no selection. `text` is the whole line of the program, also where the terminal
+   * broke it, and `offset` the place in it, -1 right of the text.
+   */
+  onTap?: (event: NativeSyntheticEvent<{ text: string; offset: number }>) => void;
+  /** Asks for other rows of the output: negative for earlier ones. */
+  onScroll?: (event: NativeSyntheticEvent<{ rows: number }>) => void;
+  /** A swipe across the terminal to the next or previous one. Never while the screen is wider than the view. */
+  onSwipe?: (event: NativeSyntheticEvent<{ direction: "next" | "previous" }>) => void;
+  /** Two fingers chose a size (`done` once they are off), or a menu asked for the original one (null). */
+  onFontSize?: (event: NativeSyntheticEvent<{ size: number | null; done: boolean }>) => void;
+  onModes?: (event: NativeSyntheticEvent<TerminalModes>) => void;
 };
 
 /**
@@ -61,3 +103,15 @@ export type TerminalViewProps = ViewProps & {
  * Everything that has to happen per key or per frame does so in native code.
  */
 export const TerminalView = requireNativeView<TerminalViewProps>("FerryxTerminal");
+
+type TerminalModule = {
+  copy: (text: string) => Promise<void>;
+  /** At most `length` bytes from `offset` on, in base64. */
+  readImage: (token: string, offset: number, length: number) => Promise<string>;
+  discardImage: (token: string) => Promise<void>;
+};
+
+export const Terminal = requireNativeModule<TerminalModule>("FerryxTerminal");
+
+/** Around a multiline field whose Enter sends: reports Shift+Enter of a hardware keyboard, which React Native does not tell apart. */
+export const LineKeys = requireNativeView<ViewProps & { onLineBreak: () => void }>("FerryxTerminal", "LineKeys");

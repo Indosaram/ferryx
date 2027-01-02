@@ -4,13 +4,14 @@ import { createNativeStackNavigator } from "@react-navigation/native-stack";
 import { usePhoneData, useSignedIn } from "../features/account/AccountProvider";
 import { type AccountParams, useAccountScreens, useSignInScreens } from "../features/account/screens";
 import { type MachineParams, useMachineScreens } from "../features/machines/screens";
+import { type TerminalParams, useTerminalScreens } from "../features/terminal/screens";
 import { internalBuild } from "../internalBuild";
 import { BuildInfoScreen } from "../screens/BuildInfoScreen";
 import { strings } from "../strings";
 import { Row, RowGroup, useStackOptions } from "../ui";
 import { type GalleryParams, useGalleryScreens } from "../ui/gallery/screens";
 
-export type RootStackParamList = GalleryParams & AccountParams & MachineParams;
+export type RootStackParamList = GalleryParams & AccountParams & MachineParams & TerminalParams;
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
 
@@ -20,6 +21,7 @@ export function RootStack({ notices }: { notices: readonly string[] }) {
   const signIn = useSignInScreens(notices, <WithoutAccount />);
   const machines = useMachineScreens({ notices });
   const account = useAccountScreens();
+  const terminal = useTerminalScreens();
   const internal = useInternalScreens();
   return (
     <Stack.Navigator screenOptions={useStackOptions()}>
@@ -28,6 +30,7 @@ export function RootStack({ notices }: { notices: readonly string[] }) {
         {signedIn ? null : signIn}
         {machines}
         {signedIn ? account : null}
+        {terminal}
         {internal}
       </Stack.Group>
     </Stack.Navigator>

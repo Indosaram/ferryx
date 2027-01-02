@@ -1,11 +1,20 @@
 import ExpoModulesCore
 import UIKit
+import UniformTypeIdentifiers
 
 private let maxCols = 512
 private let maxRows = 256
 private let blinkSeconds = 0.53
 /// Sent text the keyboard may look back at; typing without an Enter must not grow the field forever.
 private let maxContext = 1000
+/// The sizes that pinching gives.
+private let fontSizes: ClosedRange<CGFloat> = 12...36
+private let handleRadius: CGFloat = 7
+private let handleReach: CGFloat = 24
+/// What is left of a fling's speed after a millisecond, and the speed (per millisecond) at which it ends.
+private let flingDecay: CGFloat = 0.998
+private let flingEnd: CGFloat = 0.02
+private let selectionMenu = "selection"
 private let enter = "\r"
 private let backspace = "\u{7F}"
 
@@ -27,11 +36,20 @@ private final class Range: UITextRange {
 public final class TerminalView: ExpoView, UITextInput {
   let onInput = EventDispatcher()
   let onPaste = EventDispatcher()
+  let onPasteImage = EventDispatcher()
   let onGeometryChange = EventDispatcher()
+  let onTap = EventDispatcher()
+  let onScroll = EventDispatcher()
+  let onSwipe = EventDispatcher()
+  let onFontSize = EventDispatcher()
+  let onModes = EventDispatcher()
 
   private let renderer = ScreenRenderer()
   private(set) var screen: Screen?
+  private var viewport = Viewport()
   private var fontSize: CGFloat = 13
+  /// The size when two fingers started to change it.
+  private var pinchedFrom: CGFloat?
 
   /// Serial, so frames are applied in the order they came.
   private let decoding = DispatchQueue(label: "com.ferryx.terminal.frames", qos: .userInteractive)
@@ -52,6 +70,15 @@ public final class TerminalView: ExpoView, UITextInput {
   lazy var keyboardLanguage: () -> String? = { [unowned self] in textInputMode?.primaryLanguage }
   var deviceLanguages: () -> [String] = { Locale.preferredLanguages }
   var clipboard: () -> String? = { UIPasteboard.general.string }
+  /// A copied picture. Text that was copied with a picture of itself is text.
+  var clipboardImage: () -> (Data, String)? = {
+    let board = UIPasteboard.general
+    guard board.hasImages, !board.hasStrings || board.hasURLs else { return nil }
+    for type in [UTType.png, .jpeg, .gif, .webP] {
+      if let data = board.data(forPasteboardType: type.identifier), let mime = type.preferredMIMEType { return (data, mime) }
+    }
+    return board.image?.pngData().map { ($0, "image/png") }
+  }
 
   /// Option with a letter or digit is Meta. Off, it types what the keyboard layout has there.
   var optionAsMeta = false
@@ -84,7 +111,15 @@ public final class TerminalView: ExpoView, UITextInput {
     contentMode = .redraw
     isOpaque = true
     renderer.setTextSize(fontSize, scale: UIScreen.main.scale)
-    addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tapped)))
+    isMultipleTouchEnabled = true
+    addInteraction(menu)
+    let wheel = UIPanGestureRecognizer(target: self, action: #selector(wheelTurned(_:)))
+    wheel.allowedScrollTypesMask = .all
+    wheel.allowedTouchTypes = []
+    addGestureRecognizer(wheel)
+    let secondary = UITapGestureRecognizer(target: self, action: #selector(secondaryClicked(_:)))
+    secondary.buttonMaskRequired = .secondary
+    addGestureRecognizer(secondary)
     NotificationCenter.default.addObserver(self, selector: #selector(inputModeChanged), name: UITextInputMode.currentInputModeDidChangeNotification, object: nil)
     NotificationCenter.default.addObserver(self, selector: #selector(enteredBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
     // A held key must not go on repeating into a view that no longer hears it being let go.
@@ -95,7 +130,10 @@ public final class TerminalView: ExpoView, UITextInput {
     NotificationCenter.default.addObserver(self, selector: #selector(enteringForeground), name: UIApplication.willEnterForegroundNotification, object: nil)
   }
 
-  deinit { stopRepeat?() }
+  deinit {
+    stopRepeat?()
+    fling?.invalidate()
+  }
 
   // MARK: Screen
 
@@ -105,11 +143,38 @@ public final class TerminalView: ExpoView, UITextInput {
   }
 
   func setFontSize(_ size: Double) {
-    fontSize = CGFloat(size)
-    renderer.setTextSize(fontSize, scale: UIScreen.main.scale)
+    if pinchedFrom != nil { return }
+    applyFontSize(CGFloat(size))
+  }
+
+  private func applyFontSize(_ size: CGFloat) {
+    fontSize = size
+    renderer.setTextSize(size, scale: UIScreen.main.scale)
+    lettersChanged()
+  }
+
+  func setFontFamilies(_ families: [String]) {
+    renderer.setFamilies(families, size: fontSize, scale: UIScreen.main.scale)
+    lettersChanged()
+  }
+
+  private func lettersChanged() {
+    viewport.fit(screen, width: bounds.width, cellWidth: renderer.cellWidth)
     reportGeometry()
     setNeedsDisplay()
   }
+
+  /// What a search found, from the host or from `find`, and the row in view that the person is at.
+  func setMatches(_ matches: [Match], current: Cell?) {
+    marks.set(matches: matches, current: current)
+    setNeedsDisplay()
+  }
+
+  private var marks = Marks()
+  var menuLabels: [String: String] = [:]
+
+  /// How much of the screen is out of view above.
+  private var hidden: CGFloat { screen.map { viewport.top($0, height: bounds.height, cellHeight: renderer.cellHeight) } ?? 0 }
 
   /// Applies a `grid` or `gridDiff` frame. Resolves with the time it was drawn, on the clock of `now`,
   /// or with nil if the terminal is out of sight.
@@ -132,14 +197,19 @@ public final class TerminalView: ExpoView, UITextInput {
 
   private func show(_ frame: GridFrame, _ promise: Promise) {
     let previous = screen
+    let before = hidden
     let next = Screen(after: previous, frame)
+    // A selection stands for its text. Output that changes it must not be copied in its place.
+    if let range = marks.selection, previous?.text(in: range) != next.text(in: range) { select(nil) }
     screen = next
-    let partial = frame.isDiff && previous.map {
-      $0.rows == next.rows && $0.cols == next.cols && renderer.hiddenHeight($0, height: bounds.height) == renderer.hiddenHeight(next, height: bounds.height)
-    } == true
+    if previous?.cols != next.cols { viewport.fit(next, width: bounds.width, cellWidth: renderer.cellWidth) }
+    if previous?.bracketedPaste != next.bracketedPaste || previous?.search != next.search {
+      onModes(["bracketedPaste": next.bracketedPaste, "search": next.search])
+    }
+    let hidden = hidden
+    let partial = frame.isDiff && previous.map { $0.rows == next.rows && $0.cols == next.cols } == true && before == hidden
     if partial {
       renderer.invalidate(rows: frame.lines.map(\.row))
-      let hidden = renderer.hiddenHeight(next, height: bounds.height)
       for row in frame.lines.map(\.row) + [previous!.cursor.row, next.cursor.row] { setNeedsDisplay(rect(ofRow: row, hidden: hidden)) }
     } else {
       renderer.invalidateAll()
@@ -198,6 +268,9 @@ public final class TerminalView: ExpoView, UITextInput {
   /// Forgets the screen, for a terminal that now shows another session.
   func reset() {
     generation += 1
+    stopFling()
+    select(nil)
+    viewport.follow()
     screen = nil
     stopRepeating()
     renderer.invalidateAll()
@@ -207,7 +280,10 @@ public final class TerminalView: ExpoView, UITextInput {
 
   public override func draw(_ rect: CGRect) {
     guard let context = UIGraphicsGetCurrentContext() else { return }
-    renderer.draw(context, bounds: bounds, dirty: rect, screen: screen, pending: sink.pending, cursorShown: cursorShown)
+    renderer.draw(
+      context, dirty: rect, origin: CGPoint(x: viewport.left, y: hidden), screen: screen, marks: marks, pending: sink.pending, cursorShown: cursorShown
+    )
+    for handle in Handle.allCases { draw(handle, context) }
     guard !undrawn.isEmpty else { return }
     let drawn = undrawn
     undrawn = []
@@ -223,7 +299,12 @@ public final class TerminalView: ExpoView, UITextInput {
     if window == nil {
       abandon(upTo: frames)
       stopRepeating()
+      stopFling()
+      hold?.invalidate()
+      tracker.cancelled()
+      select(nil)
     }
+    updateAwake()
     restartBlink()
   }
 
@@ -232,13 +313,15 @@ public final class TerminalView: ExpoView, UITextInput {
     super.layoutSubviews()
     if bounds.size == laidOut { return }
     laidOut = bounds.size
+    viewport.fit(screen, width: bounds.width, cellWidth: renderer.cellWidth)
     reportGeometry()
     setNeedsDisplay()
   }
 
   private var geometry: (Int, Int)?
   private func reportGeometry() {
-    if bounds.width == 0 || bounds.height == 0 { return }
+    // The program would draw everything anew for each size between the fingers.
+    if bounds.width == 0 || bounds.height == 0 || pinchedFrom != nil { return }
     let cols = min(max(Int(bounds.width / renderer.cellWidth), 1), maxCols)
     let rows = min(max(Int(bounds.height / renderer.cellHeight), 1), maxRows)
     if let geometry, geometry == (cols, rows) { return }
@@ -254,17 +337,231 @@ public final class TerminalView: ExpoView, UITextInput {
     blink = Timer.scheduledTimer(withTimeInterval: blinkSeconds, repeats: true) { [weak self] _ in
       guard let self, let screen = self.screen else { return }
       self.cursorShown.toggle()
-      self.setNeedsDisplay(self.rect(ofRow: screen.cursor.row, hidden: self.renderer.hiddenHeight(screen, height: self.bounds.height)))
+      self.setNeedsDisplay(self.rect(ofRow: screen.cursor.row, hidden: self.hidden))
     }
+  }
+
+  // MARK: Selection
+
+  private lazy var menu = UIEditMenuInteraction(delegate: self)
+
+  private func select(_ range: CellRange?) {
+    if range == marks.selection { return }
+    marks.selection = range
+    if range == nil { menu.dismissMenu() }
+    setNeedsDisplay()
+  }
+
+  /// The cell at a point of the view, the nearest one for a point outside the screen; nil without a screen.
+  private func cell(x: CGFloat, y: CGFloat) -> Cell? {
+    guard let screen else { return nil }
+    return Cell(
+      row: min(max(Int((y + hidden) / renderer.cellHeight), 0), screen.lines.count - 1),
+      column: min(max(Int((x + viewport.left) / renderer.cellWidth), 0), screen.cols - 1)
+    )
+  }
+
+  fileprivate func bounds(ofRow row: Int) -> CGRect {
+    CGRect(x: 0, y: CGFloat(row) * renderer.cellHeight - hidden, width: bounds.width, height: renderer.cellHeight).intersection(bounds)
+  }
+
+  /// Where the round part of a handle is: below the edge of the selection that it moves.
+  private func center(of handle: Handle) -> CGPoint? {
+    guard let screen, let range = marks.selection else { return nil }
+    let row = handle == .start ? range.start.row : range.end.row
+    let column = handle == .start ? range.start.column : min(range.end.column, screen.cols - 1) + 1
+    return CGPoint(x: CGFloat(column) * renderer.cellWidth - viewport.left, y: CGFloat(row + 1) * renderer.cellHeight - hidden + handleRadius)
+  }
+
+  private func draw(_ handle: Handle, _ context: CGContext) {
+    guard let center = center(of: handle) else { return }
+    context.setFillColor(renderer.theme.selection.copy(alpha: 1)!)
+    let top = center.y - handleRadius - renderer.cellHeight
+    context.fill(CGRect(x: center.x - 1, y: top, width: 2, height: center.y - top))
+    context.fillEllipse(in: CGRect(x: center.x - handleRadius, y: center.y - handleRadius, width: handleRadius * 2, height: handleRadius * 2))
+  }
+
+  private func handle(near point: CGPoint) -> Handle? {
+    Handle.allCases
+      .compactMap { handle in center(of: handle).map { (handle, hypot($0.x - point.x, $0.y - point.y)) } }
+      .filter { $0.1 <= handleReach }
+      .min { $0.1 < $1.1 }?.0
+  }
+
+  @objc private func secondaryClicked(_ recognizer: UITapGestureRecognizer) {
+    menu.presentEditMenu(with: UIEditMenuConfiguration(identifier: nil, sourcePoint: recognizer.location(in: self)))
+  }
+
+  public override func copy(_ sender: Any?) {
+    guard let screen, let range = marks.selection else { return }
+    let text = screen.text(in: range)
+    if !text.isEmpty { UIPasteboard.general.string = text }
+    select(nil)
+  }
+
+  public override func selectAll(_ sender: Any?) {
+    guard let screen else { return }
+    select(screen.all)
+    // The menu that was asked is still closing.
+    DispatchQueue.main.async { [weak self] in self?.showSelectionMenu() }
+  }
+
+  /// False if there is nothing on the screen.
+  func copyScreen() -> Bool {
+    guard let screen else { return false }
+    let text = screen.text(in: screen.all)
+    if !text.isEmpty { UIPasteboard.general.string = text }
+    return !text.isEmpty
+  }
+
+  func find(_ query: String) -> [Match] { screen?.find(query) ?? [] }
+
+  // MARK: Touch
+
+  private lazy var tracker = TouchTracker(self)
+  /// The fingers on the view, in the order they came.
+  private var fingers: [UITouch] = []
+  private var hold: Timer?
+  private var meter = ScrollMeter()
+  private var sendScroll: Timer?
+  private var fling: CADisplayLink?
+  private var flingVelocity: CGFloat = 0
+  /// The end of the selection that stays while the other one moves.
+  private var anchor: CellRange?
+
+  private func touches() -> [Touch] {
+    fingers.map { finger in
+      let point = finger.location(in: self)
+      return Touch(id: finger.hash, x: point.x, y: point.y)
+    }
+  }
+
+  public override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+    // The menu of a second button has its own recognizer.
+    if event?.buttonMask.contains(.secondary) == true { return }
+    let first = fingers.isEmpty
+    fingers += touches.sorted { $0.timestamp < $1.timestamp }
+    guard let touch = fingers.first else { return }
+    stopFling()
+    if first {
+      let point = touch.location(in: self)
+      tracker.began(
+        Touch(id: touch.hash, x: point.x, y: point.y),
+        time: touch.timestamp * 1000,
+        precise: touch.type == .indirectPointer || touch.type == .pencil,
+        handle: handle(near: point),
+        pans: screen.map { viewport.pansSideways($0, width: bounds.width, cellWidth: renderer.cellWidth) } ?? false
+      )
+      let hold = Timer(timeInterval: longPressSeconds, repeats: false) { [weak self] _ in self?.tracker.held() }
+      RunLoop.main.add(hold, forMode: .common)
+      self.hold = hold
+    }
+    if fingers.count > 1 { tracker.joined(self.touches()) }
+    if !tracker.canHold { hold?.invalidate() }
+  }
+
+  public override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+    guard let touch = touches.first(where: fingers.contains) else { return }
+    tracker.moved(self.touches(), time: touch.timestamp * 1000)
+    if !tracker.canHold { hold?.invalidate() }
+  }
+
+  public override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+    guard let touch = touches.first(where: fingers.contains) else { return }
+    hold?.invalidate()
+    let point = touch.location(in: self)
+    tracker.ended(Touch(id: touch.hash, x: point.x, y: point.y), time: touch.timestamp * 1000)
+    fingers.removeAll(where: touches.contains)
+  }
+
+  public override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+    hold?.invalidate()
+    fingers.removeAll(where: touches.contains)
+    tracker.cancelled()
+  }
+
+  @objc private func wheelTurned(_ recognizer: UIPanGestureRecognizer) {
+    scroll(recognizer.translation(in: self).y)
+    recognizer.setTranslation(.zero, in: self)
+  }
+
+  /// Moves what is hidden into view first, then asks the host for other rows.
+  private func scroll(_ distance: CGFloat) {
+    guard let screen else { return }
+    let rest = viewport.dragDown(distance, screen, height: bounds.height, cellHeight: renderer.cellHeight)
+    if rest != distance { setNeedsDisplay() }
+    if rest == 0 { return }
+    meter.add(rest / renderer.cellHeight)
+    flushScroll()
+  }
+
+  private func flushScroll() {
+    sendScroll?.invalidate()
+    sendScroll = nil
+    let rows = meter.take(now())
+    if rows != 0 { onScroll(["rows": rows]) }
+    guard let wait = meter.waitFor(now()) else { return }
+    let timer = Timer(timeInterval: max(wait, 1) / 1000, repeats: false) { [weak self] _ in self?.flushScroll() }
+    RunLoop.main.add(timer, forMode: .common)
+    sendScroll = timer
+  }
+
+  private func stopFling() {
+    fling?.invalidate()
+    fling = nil
+    sendScroll?.invalidate()
+    sendScroll = nil
+    meter.clear()
+  }
+
+  fileprivate func flingStep(_ link: CADisplayLink) {
+    let took = CGFloat((link.targetTimestamp - link.timestamp) * 1000)
+    flingVelocity *= pow(flingDecay, took)
+    scroll(flingVelocity * took)
+    if abs(flingVelocity) <= flingEnd {
+      fling?.invalidate()
+      fling = nil
+    }
+  }
+
+  private func showSelectionMenu() {
+    guard marks.selection != nil else { return }
+    let middle = CGPoint(x: bounds.midX, y: bounds.midY)
+    menu.presentEditMenu(with: UIEditMenuConfiguration(identifier: selectionMenu, sourcePoint: center(of: .start) ?? middle))
+  }
+
+  // MARK: Staying awake
+
+  var keepAwake = false { didSet { updateAwake() } }
+  /// Another terminal may take this one's place before this one is gone.
+  private static var awake = 0
+  private var countsAsAwake = false
+
+  private func updateAwake() {
+    let counts = keepAwake && window != nil
+    if counts == countsAsAwake { return }
+    countsAsAwake = counts
+    TerminalView.awake += counts ? 1 : -1
+    UIApplication.shared.isIdleTimerDisabled = TerminalView.awake > 0
+  }
+
+  // MARK: Reading aloud
+
+  private var rowElements: [RowElement] = []
+
+  /// The rows that say something, each an element of its own that keeps its place while output comes.
+  public override var accessibilityElements: [Any]? {
+    get {
+      let lines = screen?.lines ?? []
+      while rowElements.count < lines.count { rowElements.append(RowElement(self, row: rowElements.count)) }
+      return zip(rowElements, lines).filter { $1.cells > 0 && !$1.text.allSatisfy(\.isWhitespace) }.map(\.0)
+    }
+    set {}
   }
 
   // MARK: Input
 
   public override var canBecomeFirstResponder: Bool { true }
-
-  @objc private func tapped() {
-    _ = becomeFirstResponder()
-  }
 
   /// Marked text a keyboard has not yet turned into Japanese or Chinese. A Korean syllable is what the
   /// user typed, and Latin text that was sent as it was typed is the program's already.
@@ -293,7 +590,11 @@ public final class TerminalView: ExpoView, UITextInput {
   }
 
   private func send(_ text: String) {
-    if !text.isEmpty { onInput(["data": text, "timeStamp": now()]) }
+    if text.isEmpty { return }
+    // Whoever types wants to see where.
+    viewport.follow()
+    select(nil)
+    onInput(["data": text, "timeStamp": now()])
   }
 
   /// Milliseconds on the clock of input and drawing times.
@@ -334,7 +635,6 @@ public final class TerminalView: ExpoView, UITextInput {
 
   private func redrawCursorRow() {
     guard let screen else { return setNeedsDisplay() }
-    let hidden = renderer.hiddenHeight(screen, height: bounds.height)
     setNeedsDisplay(CGRect(x: 0, y: CGFloat(screen.cursor.row) * renderer.cellHeight - hidden - renderer.cellHeight, width: bounds.width, height: renderer.cellHeight * 3))
   }
 
@@ -379,8 +679,22 @@ public final class TerminalView: ExpoView, UITextInput {
   }
 
   public override func paste(_ sender: Any?) {
-    guard let text = clipboard() else { return }
+    pasteClipboard()
+  }
+
+  /// Pastes what the clipboard holds. False if that is neither a text nor a picture.
+  @discardableResult
+  func pasteClipboard() -> Bool {
+    if let (data, mimeType) = clipboardImage() {
+      // What was typed before goes first, as with any paste.
+      endComposition()
+      let kept = try? PastedImages.keep(data, mimeType: mimeType)
+      onPasteImage(kept.map { ["token": $0.token, "mimeType": $0.mimeType, "size": $0.size] } ?? [:])
+      return true
+    }
+    guard let text = clipboard(), !text.isEmpty else { return false }
     paste(text: text)
+    return true
   }
 
   /// Text that came in one piece, such as from the clipboard. What of it may be sent is not decided here.
@@ -390,7 +704,12 @@ public final class TerminalView: ExpoView, UITextInput {
   }
 
   public override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
-    action == #selector(paste(_:)) && UIPasteboard.general.hasStrings
+    switch action {
+    case #selector(paste(_:)): UIPasteboard.general.hasStrings || UIPasteboard.general.hasImages
+    case #selector(copy(_:)): marks.selection != nil
+    case #selector(selectAll(_:)): screen != nil
+    default: false
+    }
   }
 
   public func deleteBackward() {
@@ -482,8 +801,7 @@ public final class TerminalView: ExpoView, UITextInput {
   /// Where the keyboard puts its own popups: at the terminal's cursor.
   private var cursorRect: CGRect {
     guard let screen else { return CGRect(x: 0, y: 0, width: 1, height: renderer.cellHeight) }
-    let hidden = renderer.hiddenHeight(screen, height: bounds.height)
-    return CGRect(x: CGFloat(screen.cursor.column) * renderer.cellWidth, y: CGFloat(screen.cursor.row) * renderer.cellHeight - hidden, width: 1, height: renderer.cellHeight)
+    return CGRect(x: CGFloat(screen.cursor.column) * renderer.cellWidth - viewport.left, y: CGFloat(screen.cursor.row) * renderer.cellHeight - hidden, width: 1, height: renderer.cellHeight)
   }
 
   public func firstRect(for range: UITextRange) -> CGRect { cursorRect }
@@ -656,5 +974,136 @@ public final class TerminalView: ExpoView, UITextInput {
 
   private func isPrintable(_ text: String) -> Bool {
     text.unicodeScalars.count == 1 && text.unicodeScalars.allSatisfy { (0x20...0x7E).contains($0.value) }
+  }
+}
+
+extension TerminalView: TouchActions {
+  func tapped(x: CGFloat, y: CGFloat) {
+    if marks.selection != nil { return select(nil) }
+    // JavaScript decides what a tap means: it knows links, and shows the keyboard otherwise.
+    guard let screen, let cell = cell(x: x, y: y) else { return onTap(["text": "", "offset": -1]) }
+    let line = LogicalLine(screen, row: cell.row)
+    onTap(["text": line.text, "offset": line.offset(of: cell) ?? -1])
+  }
+
+  func dragStarted() { select(nil) }
+
+  func scrolled(_ distance: CGFloat) { scroll(distance) }
+
+  func flung(_ velocity: CGFloat) {
+    if UIAccessibility.isReduceMotionEnabled { return }
+    flingVelocity = velocity
+    let link = CADisplayLink(target: FlingTarget(self), selector: #selector(FlingTarget.step(_:)))
+    link.add(to: .main, forMode: .common)
+    fling = link
+  }
+
+  func panned(_ distance: CGFloat) {
+    guard let screen else { return }
+    viewport.dragSideways(distance, screen, width: bounds.width, cellWidth: renderer.cellWidth)
+    setNeedsDisplay()
+  }
+
+  func swiped(forward: Bool) { onSwipe(["direction": forward ? "next" : "previous"]) }
+
+  func scaled(_ factor: CGFloat) {
+    let from = pinchedFrom ?? fontSize
+    pinchedFrom = from
+    let size = min(max((from * factor).rounded(), fontSizes.lowerBound), fontSizes.upperBound)
+    if size == fontSize { return }
+    applyFontSize(size)
+    onFontSize(["size": Double(size), "done": false])
+  }
+
+  func scaleEnded() {
+    if pinchedFrom == nil { return }
+    pinchedFrom = nil
+    reportGeometry()
+    onFontSize(["size": Double(fontSize), "done": true])
+  }
+
+  func wordHeld(x: CGFloat, y: CGFloat) {
+    guard let screen, let cell = cell(x: x, y: y) else { return }
+    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    // A blank has nothing to copy, yet this is where people look for Paste.
+    let word = screen.word(at: cell) ?? CellRange(start: cell, end: cell)
+    anchor = word
+    select(word)
+  }
+
+  func selectionStarted(x: CGFloat, y: CGFloat) {
+    anchor = cell(x: x, y: y).map { CellRange(start: $0, end: $0) }
+    select(anchor)
+  }
+
+  func selectionMoved(x: CGFloat, y: CGFloat) {
+    guard let anchor, let cell = cell(x: x, y: y) else { return }
+    select(CellRange(start: min(anchor.start, cell), end: max(anchor.end, cell)))
+  }
+
+  func handleMoved(_ handle: Handle, x: CGFloat, y: CGFloat) {
+    // The finger is on the handle, which hangs below the row it stands for.
+    guard let range = marks.selection, let cell = cell(x: x, y: y - handleRadius - renderer.cellHeight / 2) else { return }
+    select(handle == .start ? CellRange(start: min(cell, range.end), end: range.end) : CellRange(start: range.start, end: max(range.start, cell)))
+  }
+
+  func selectionEnded() { showSelectionMenu() }
+}
+
+extension TerminalView: UIEditMenuInteractionDelegate {
+  public func editMenuInteraction(_ interaction: UIEditMenuInteraction, menuFor configuration: UIEditMenuConfiguration, suggestedActions: [UIMenuElement]) -> UIMenu? {
+    let selects = configuration.identifier as? String == selectionMenu
+    func action(_ name: String, _ run: @escaping (TerminalView) -> Void) -> UIAction? {
+      menuLabels[name].map { title in UIAction(title: title) { [weak self] _ in if let self { run(self) } } }
+    }
+    return UIMenu(children: [
+      marks.selection == nil ? nil : action("copy") { $0.copy(nil) },
+      selects ? nil : action("copyScreen") { _ = $0.copyScreen() },
+      action("paste") { $0.pasteClipboard() },
+      selects ? action("selectAll") { $0.selectAll(nil) } : action("resetFontSize") { $0.onFontSize(["size": NSNull(), "done": true]) }
+    ].compactMap { $0 })
+  }
+
+  public func editMenuInteraction(_ interaction: UIEditMenuInteraction, targetRectFor configuration: UIEditMenuConfiguration) -> CGRect {
+    guard configuration.identifier as? String == selectionMenu, let range = marks.selection else {
+      return CGRect(origin: configuration.sourcePoint, size: .zero)
+    }
+    return bounds(ofRow: range.start.row).union(bounds(ofRow: range.end.row))
+  }
+}
+
+/// A display link holds on to its target; the view must be able to go.
+private final class FlingTarget {
+  private weak var view: TerminalView?
+  init(_ view: TerminalView) { self.view = view }
+
+  @objc func step(_ link: CADisplayLink) {
+    if let view { view.flingStep(link) } else { link.invalidate() }
+  }
+}
+
+/// A row for a screen reader. Activating it is a tap on it, which the system makes by itself.
+private final class RowElement: UIAccessibilityElement {
+  private weak var view: TerminalView?
+  private let row: Int
+
+  init(_ view: TerminalView, row: Int) {
+    self.view = view
+    self.row = row
+    super.init(accessibilityContainer: view)
+    accessibilityTraits = .staticText
+  }
+
+  override var accessibilityLabel: String? {
+    get {
+      guard let lines = view?.screen?.lines, row < lines.count else { return nil }
+      return lines[row].text
+    }
+    set {}
+  }
+
+  override var accessibilityFrameInContainerSpace: CGRect {
+    get { view?.bounds(ofRow: row) ?? .zero }
+    set {}
   }
 }

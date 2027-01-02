@@ -32,7 +32,19 @@ internal data class Run(
 
 internal const val THEME_COLOR = 0
 
-internal class Line(val runs: List<Run>)
+/** One row. [wrapped] says that its text goes on in the row below. */
+internal class Line(val runs: List<Run>, val wrapped: Boolean = false) {
+  val spans by lazy(LazyThreadSafetyMode.NONE) { runs.flatMap { it.spans } }
+  val text by lazy(LazyThreadSafetyMode.NONE) { spans.joinToString("") { it.text } }
+
+  /** The text that a search of the host compares rows by. */
+  val searchText by lazy(LazyThreadSafetyMode.NONE) {
+    val end = text.trimEnd()
+    if (end.codePointCount(0, end.length) <= MAX_SEARCH_CHARS) end else end.substring(0, end.offsetByCodePoints(0, MAX_SEARCH_CHARS))
+  }
+}
+
+private const val MAX_SEARCH_CHARS = 160
 
 /** A `grid` frame, which replaces the screen, or a `gridDiff` frame, which replaces the rows it names. */
 internal class GridFrame(
@@ -40,11 +52,23 @@ internal class GridFrame(
   val cols: Int,
   val rows: Int,
   val cursor: Cursor,
-  val lines: List<Pair<Int, Line>>
+  val lines: List<Pair<Int, Line>>,
+  /** Null where the frame says nothing about it. */
+  val bracketedPaste: Boolean? = null,
+  val search: Boolean? = null
 )
 
 /** What the terminal shows. A row an update leaves alone keeps its [Line], so it need not be drawn again. */
-internal class Screen(val cols: Int, val rows: Int, val cursor: Cursor, val lines: List<Line>) {
+internal class Screen(
+  val cols: Int,
+  val rows: Int,
+  val cursor: Cursor,
+  val lines: List<Line>,
+  /** The program wants to know where a paste starts and ends. */
+  val bracketedPaste: Boolean = false,
+  /** The host can search its history. */
+  val search: Boolean = false
+) {
   companion object {
     private val BLANK = Line(emptyList())
 
@@ -53,7 +77,13 @@ internal class Screen(val cols: Int, val rows: Int, val cursor: Cursor, val line
         previous?.lines?.getOrNull(row)?.takeIf { frame.isDiff } ?: BLANK
       }
       for ((row, line) in frame.lines) if (row < frame.rows) lines[row] = line
-      return Screen(frame.cols, frame.rows, frame.cursor, lines)
+      // A diff names a flag only when it changed; a full frame without it clears it.
+      val before = previous?.takeIf { frame.isDiff }
+      return Screen(
+        frame.cols, frame.rows, frame.cursor, lines,
+        frame.bracketedPaste ?: before?.bracketedPaste ?: false,
+        frame.search ?: before?.search ?: false
+      )
     }
   }
 }
@@ -74,8 +104,10 @@ internal fun decodeFrame(text: String): GridFrame =
       rows = frame.natural("rows"),
       cursor = decodeCursor(frame.getJSONObject("cursor")),
       lines = frame.getJSONArray("lines").objects { line ->
-        line.natural("index") to Line(decodeRuns(line.getJSONArray("runs")))
-      }
+        line.natural("index") to Line(decodeRuns(line.getJSONArray("runs")), line.opt("wrapped") == true)
+      },
+      bracketedPaste = frame.opt("bracketedPaste") as? Boolean,
+      search = frame.opt("search") as? Boolean
     ).also { if (it.cols == 0 || it.rows == 0) throw JSONException("A grid without cells") }
   } catch (error: JSONException) {
     throw InvalidFrameException(error)

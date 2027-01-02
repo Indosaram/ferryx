@@ -16,7 +16,8 @@ let package = Package(
       dependencies: ["ExpoModulesCore"],
       path: ".",
       exclude: ["Tests", "Stubs", "FerryxTerminal.podspec", "FerryxTerminalModule.swift"],
-      sources: ["CellLayout.swift", "GridFrame.swift", "HangulComposer.swift", "InputSink.swift", "ScreenRenderer.swift", "TerminalView.swift"]
+      sources: ["CellLayout.swift", "GridFrame.swift", "HangulComposer.swift", "InputSink.swift", "LineKeys.swift", "PastedImages.swift", "ScreenRenderer.swift", "ScreenText.swift", "TerminalView.swift", "TouchTracker.swift", "Viewport.swift"],
+      resources: [.copy("Fonts")]
     ),
     .testTarget(name: "FerryxTerminalTests", dependencies: ["FerryxTerminal", "ExpoModulesCore"], path: "Tests")
   ]
