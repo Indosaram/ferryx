@@ -43,8 +43,8 @@ FERRYX_BUILD_RAM_FLOOR_GB=16 scripts/build-remote.sh --os linux --ref <branch> a
 - **Content.** A word printed in each session shows on every client that lists it, for a desktop also
   in the pixels of the X screen. `outages` and `handover` compare numbered lines instead: none
   missing without a notice, none twice.
-- **Prompt.** After each content comparison, the whole last prompt line of every terminal on desktop
-  B, once B has taken it back, is the one desktop A shows.
+- **Prompt.** After each content comparison, a phone takes each terminal and desktop B takes it
+  back; the whole last prompt line on B is then the one desktop A shows.
 - **Return.** Desktop A no longer calls machine B offline 25 s after its link is back.
 - **Isolation.** No connection leaves the host, and no process or directory of the run remains.
 

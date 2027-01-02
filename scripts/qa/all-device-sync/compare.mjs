@@ -69,9 +69,15 @@ export function desktopDifferences(expected, shown) {
   return differences;
 }
 
-/** The last line of a terminal that holds anything: its prompt, while nothing runs. */
+/**
+ * The prompt a terminal ends with while nothing runs, whole: every row it wraps over, back to a blank
+ * row or to the word the content comparison printed.
+ */
 export function lastPromptLine(text) {
-  return text.split('\n').map((line) => line.trimEnd()).findLast((line) => line !== '') ?? '';
+  const rows = text.split('\n').map((row) => row.trimEnd());
+  const last = rows.findLastIndex((row) => row !== '');
+  const above = rows.slice(0, last + 1).findLastIndex((row) => row === '' || /^shown-\d+-everywhere$/.test(row));
+  return rows.slice(above + 1, last + 1).join('');
 }
 
 /**

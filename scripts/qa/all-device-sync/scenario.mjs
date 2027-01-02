@@ -425,13 +425,14 @@ export async function scenario({ cluster, plan, options, report }) {
     await compareLastPromptLines(step, key);
   };
   /**
-   * The whole last prompt line of each terminal of a worktree: desktop B, which takes the terminal
-   * back from whoever had it, shows what desktop A does.
+   * The whole last prompt line of each terminal of a worktree: a phone takes the terminal, which
+   * wraps a long prompt, and desktop B, which takes it back, shows what desktop A does.
    */
   const compareLastPromptLines = async (step, key) => {
     const [owner, paired] = ['a', 'b'].map((role) => clients.find((client) => client instanceof Desktop
       && client.machine.role === role && client.shows === key && !client.offline && judged(client)));
     if (!owner || !paired) return;
+    const phone = clients.find((client) => client instanceof Phone && client.shows === key && !client.offline);
     for (const tab of (await document(key)).tabs) {
       for (const { leafId, backendSessionId } of leavesOf(tab.paneTree).filter((leaf) => leaf.backendSessionId)) {
         const row = { step, session: backendSessionId };
@@ -441,6 +442,11 @@ export async function scenario({ cluster, plan, options, report }) {
         try {
           await owner.selectTab(tab.id);
           await paired.selectTab(tab.id);
+          if (phone) {
+            await phone.openSession(backendSessionId);
+            await phone.until('the prompt on the phone', async () => !(await phone.takeOver()) && (await phone.screenText()).includes('#'), CONTENT_LIMIT_MS);
+            await paired.until('the terminal taken back from the phone', () => paired.takeOver(leafId), CONTENT_LIMIT_MS);
+          }
           // The shell draws its prompt again once the take-over changed the size, and nothing announces it.
           await paired.until('prompt lines at rest', async () => {
             await paired.takeOver(leafId);

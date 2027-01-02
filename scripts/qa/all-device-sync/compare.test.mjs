@@ -56,8 +56,9 @@ describe('comparison with the owner document', () => {
     expect(desktopDifferences(expected, marked)).toEqual(['pin of t1: document false, shown true']);
     expect(desktopDifferences(pinned, desktop)).toEqual([]);
   });
-  test('the last prompt line is taken whole, past the blank rows below it', () => {
-    expect(lastPromptLine('$ ls\nfile\nroot@host:~/a# root@host:~/a#   \n\n')).toBe('root@host:~/a# root@host:~/a#');
+  test('the last prompt is taken whole, over the rows it wraps to', () => {
+    expect(lastPromptLine('shown-1-everywhere\n\nroot@host:~/aroot@\nhost:~/a#   \n\n')).toBe('root@host:~/aroot@host:~/a#');
+    expect(lastPromptLine('shown-12-everywhere\n~/thi\nrd#')).toBe('~/third#');
     expect(lastPromptLine('\n  \n')).toBe('');
   });
   test('a tab or session that is gone is lost unless the run closed it', () => {

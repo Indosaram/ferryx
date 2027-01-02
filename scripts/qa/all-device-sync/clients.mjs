@@ -444,7 +444,8 @@ export class Desktop extends Session {
     this.tappedAt = Date.now();
     await this.click(`[data-action-id="tab-pin:${id}"]`);
     await this.until(`tab ${id} pinned`, async () => {
-      if (await this.count('[aria-label="Command palette"]')) return this.press('escape').then(() => false);
+      // The button of the tab bar has the palette's name too; only the palette holds a field.
+      if (await this.count('[aria-label="Command palette"] input')) return this.press('escape').then(() => false);
       return (await this.tabs()).some((tab) => tab.id === id && tab.pinned);
     });
   }
