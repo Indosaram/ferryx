@@ -7,5 +7,6 @@ const scanner = () => requireNativeModule<{ prepare(): Promise<void>; scan(): Pr
 /** Play services may have to download the scanner first, which takes up to half a minute. Rejects where that fails. */
 export const prepareScanner = (): Promise<void> => scanner().prepare();
 
-/** The text of the code, or null when the person closed the scanner. Rejects where there is none. */
+/** The text of the code, or null when the person closed the scanner. Rejects where there is none, with the code
+ * SCANNER_DOWNLOADING while Play services still fetch it. */
 export const scanCode = (): Promise<string | null> => scanner().scan();

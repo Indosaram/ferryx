@@ -9,6 +9,7 @@ import com.google.android.gms.common.moduleinstall.ModuleInstall
 import com.google.android.gms.common.moduleinstall.ModuleInstallRequest
 import com.google.android.gms.common.moduleinstall.ModuleInstallStatusUpdate
 import com.google.android.gms.common.moduleinstall.ModuleInstallStatusUpdate.InstallState
+import com.google.mlkit.common.MlKitException
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanner
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
@@ -30,7 +31,14 @@ class FerryxScannerModule : Module() {
       scanner(appContext.currentActivity ?: throw Exceptions.MissingActivity()).startScan()
         .addOnSuccessListener { code -> promise.resolve(code.rawValue) }
         .addOnCanceledListener { promise.resolve(null) }
-        .addOnFailureListener { error -> refuse(promise, "it did not open", error) }
+        .addOnFailureListener { error ->
+          // Play services can call the module installed a little before the scanner agrees.
+          if ((error as? MlKitException)?.errorCode == MlKitException.UNAVAILABLE) {
+            promise.reject(CodedException("SCANNER_DOWNLOADING", "Play services are still downloading it", error))
+          } else {
+            refuse(promise, "it did not open", error)
+          }
+        }
     }.runOnQueue(Queues.MAIN)
   }
 

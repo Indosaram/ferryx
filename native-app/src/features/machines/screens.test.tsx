@@ -1,4 +1,4 @@
-import { act, fireEvent, screen } from "@testing-library/react-native";
+import { act, fireEvent, screen, waitFor } from "@testing-library/react-native";
 import * as Camera from "expo-camera";
 import { Alert, Platform } from "react-native";
 
@@ -179,6 +179,83 @@ test.each<[string, (phone: Awaited<ReturnType<typeof openPhone>>) => unknown]>([
   await phone.settled();
   expect(scanCode).not.toHaveBeenCalled();
   expect(screen.getByTestId("open-scanner", { includeHiddenElements: true })).not.toBeBusy();
+});
+
+test("the scanner opens by itself when Play services finish downloading it", async () => {
+  const phone = await openPhone({ stored: SIGNED_IN });
+  await phone.header(say.add);
+  jest.replaceProperty(Platform, "OS", "android");
+  const scan = jest.mocked(scanCode);
+  scan.mockClear();
+  scan.mockRejectedValueOnce(Object.assign(new Error("still downloading"), { code: "SCANNER_DOWNLOADING" })).mockResolvedValueOnce(null);
+  await press("open-scanner");
+  await waitFor(() => expect(scan).toHaveBeenCalledTimes(2), { timeout: 4_000 });
+  await phone.settled();
+  expect(screen.queryByText(say.scanner.unavailable)).toBeNull();
+});
+
+test("a second tap does not start preparing the scanner twice", async () => {
+  const phone = await openPhone({ stored: SIGNED_IN });
+  await phone.header(say.add);
+  jest.replaceProperty(Platform, "OS", "android");
+  const prepare = jest.mocked(prepareScanner);
+  const scan = jest.mocked(scanCode);
+  prepare.mockClear();
+  scan.mockClear();
+  let ready = () => {};
+  prepare.mockReturnValueOnce(new Promise((resolve) => { ready = resolve; }));
+  scan.mockResolvedValueOnce(null);
+  const button = screen.getByTestId("open-scanner");
+  await act(async () => {
+    fireEvent.press(button);
+    fireEvent.press(button);
+  });
+  await press("open-scanner");
+  expect(prepare).toHaveBeenCalledTimes(1);
+  ready();
+  await phone.settled();
+  expect(scan).toHaveBeenCalledTimes(1);
+});
+
+test("leaving the screen cancels a scanner that is still preparing", async () => {
+  const phone = await openPhone({ stored: SIGNED_IN });
+  await phone.header(say.add);
+  jest.replaceProperty(Platform, "OS", "android");
+  const prepare = jest.mocked(prepareScanner);
+  const scan = jest.mocked(scanCode);
+  scan.mockClear();
+  let ready = () => {};
+  prepare.mockReturnValueOnce(new Promise((resolve) => { ready = resolve; }));
+  await press("open-scanner");
+  screen.unmount();
+  ready();
+  await phone.settled();
+  expect(scan).not.toHaveBeenCalled();
+});
+
+test("a scanner that fails after leaving the screen or app does not report an error", async () => {
+  const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+  const phone = await openPhone({ stored: SIGNED_IN });
+  await phone.header(say.add);
+  jest.replaceProperty(Platform, "OS", "android");
+  const prepare = jest.mocked(prepareScanner);
+  let fail: (error: Error) => void = () => {};
+  prepare.mockReturnValueOnce(new Promise((_resolve, reject) => { fail = reject; }));
+  await press("open-scanner");
+  await act(async () => phone.app.show(false));
+  fail(new Error("Play services did not install it in time"));
+  await phone.settled();
+  expect(warn).not.toHaveBeenCalled();
+  expect(screen.queryByText(say.scanner.unavailable)).toBeNull();
+  expect(screen.getByTestId("open-scanner")).not.toBeBusy();
+  await act(async () => phone.app.show(true));
+  prepare.mockReturnValueOnce(new Promise((_resolve, reject) => { fail = reject; }));
+  await press("open-scanner");
+  screen.unmount();
+  fail(new Error("Play services did not install it in time"));
+  await phone.settled();
+  expect(warn).not.toHaveBeenCalled();
+  warn.mockRestore();
 });
 
 test("without the camera the code can still be typed", async () => {
