@@ -126,6 +126,35 @@ const DOC_PAGES = [
 
 const REQUIRED_PAGES = ["/index.html", "/404.html", ...DOC_PAGES];
 
+function builtComparePages(pages: Record<string, string>): string[] {
+  return Object.keys(pages)
+    .filter((route) => /^\/compare\/[^/]+\/index\.html$/.test(route))
+    .sort();
+}
+
+function assertCompareDescriptionsUniqueAndPresent(pages: Record<string, string>): void {
+  const compareRoutes = builtComparePages(pages);
+  if (compareRoutes.length === 0) {
+    throw new Error("no built /compare/*/index.html pages found");
+  }
+  const routes = [
+    ...(pages["/compare/index.html"] ? ["/compare/index.html"] : []),
+    ...compareRoutes,
+  ];
+  const seen = new Map<string, string>();
+  for (const route of routes) {
+    const description = (metaContent(pages[route]!, { name: "description" }) ?? "").trim();
+    if (!description) {
+      throw new Error(`${route} has a missing description`);
+    }
+    const existing = seen.get(description);
+    if (existing) {
+      throw new Error(`${route} has a duplicate description matching ${existing}`);
+    }
+    seen.set(description, route);
+  }
+}
+
 function distFileFor(href: string): string | null {
   let pathname = href;
   if (/^https?:\/\//.test(href)) {
@@ -329,8 +358,9 @@ describe("SEO — head metadata and icons", () => {
 
   test("every content page ships a unique SERP-sized description", () => {
     const pages = builtPages();
+    const routes = [...new Set([...DOC_PAGES, ...builtComparePages(pages)])].sort();
     const seen = new Map<string, string>();
-    for (const route of DOC_PAGES) {
+    for (const route of routes) {
       const description = metaContent(pages[route]!, { name: "description" }) ?? "";
       expect(description.length, `${route} description is too short to be useful`).toBeGreaterThan(70);
       expect(description.length, `${route} description will be truncated in results`).toBeLessThanOrEqual(160);
@@ -338,6 +368,26 @@ describe("SEO — head metadata and icons", () => {
       expect(seen.get(description), `${route} reuses the description from ${seen.get(description)}`).toBeUndefined();
       seen.set(description, route);
     }
+  });
+
+  test("every compare page ships a non-empty unique description and missing/duplicate descriptions fail", () => {
+    const pages = builtPages();
+    const compareRoutes = builtComparePages(pages);
+    expect(compareRoutes.length, "no /compare/*/index.html pages discovered").toBeGreaterThan(0);
+    expect(() => assertCompareDescriptionsUniqueAndPresent(pages)).not.toThrow();
+
+    const missingFixture: Record<string, string> = {
+      "/compare/alpha/index.html": "<html><head></head></html>",
+    };
+    expect(() => assertCompareDescriptionsUniqueAndPresent(missingFixture)).toThrow(/missing description/i);
+
+    const dupHtml =
+      '<html><head><meta name="description" content="Duplicate compare summary for two tools."></head></html>';
+    const duplicateFixture: Record<string, string> = {
+      "/compare/alpha/index.html": dupHtml,
+      "/compare/beta/index.html": dupHtml,
+    };
+    expect(() => assertCompareDescriptionsUniqueAndPresent(duplicateFixture)).toThrow(/duplicate description/i);
   });
 
   test("every page links an apple-touch-icon that exists at 180x180", () => {
