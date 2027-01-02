@@ -1,5 +1,6 @@
 package com.ferryx.scanner
 
+import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -8,6 +9,7 @@ import com.google.android.gms.common.moduleinstall.ModuleInstall
 import com.google.android.gms.common.moduleinstall.ModuleInstallRequest
 import com.google.android.gms.common.moduleinstall.ModuleInstallStatusUpdate
 import com.google.android.gms.common.moduleinstall.ModuleInstallStatusUpdate.InstallState
+import com.google.mlkit.common.MlKitException
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.codescanner.GmsBarcodeScanner
 import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
@@ -23,19 +25,33 @@ class FerryxScannerModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("FerryxScanner")
 
+    AsyncFunction("prepare") { promise: Promise -> prepare(promise) }.runOnQueue(Queues.MAIN)
+
     AsyncFunction("scan") { promise: Promise ->
-      val activity = appContext.currentActivity ?: throw Exceptions.MissingActivity()
-      val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
-      whenInstalled(GmsBarcodeScanning.getClient(activity, options), promise)
+      scanner(appContext.currentActivity ?: throw Exceptions.MissingActivity()).startScan()
+        .addOnSuccessListener { code -> promise.resolve(code.rawValue ?: "") }
+        .addOnCanceledListener { promise.resolve(null) }
+        .addOnFailureListener { error ->
+          // Play services can call the module installed a little before the scanner agrees.
+          if ((error as? MlKitException)?.errorCode == MlKitException.UNAVAILABLE) {
+            promise.reject(CodedException("SCANNER_DOWNLOADING", "Play services are still downloading it", error))
+          } else {
+            refuse(promise, "it did not open", error)
+          }
+        }
     }.runOnQueue(Queues.MAIN)
   }
+
+  private fun scanner(context: Context): GmsBarcodeScanner =
+    GmsBarcodeScanning.getClient(context, GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build())
 
   /**
    * Play services download the scanner once. The store asks for it with the app, but it may still be on its way,
    * and a scanner that is not there refuses to open instead of waiting. Everything here runs on the main thread.
    */
-  private fun whenInstalled(scanner: GmsBarcodeScanner, promise: Promise) {
-    val modules = ModuleInstall.getClient(appContext.reactContext ?: throw Exceptions.ReactContextLost())
+  private fun prepare(promise: Promise) {
+    val context = appContext.reactContext ?: throw Exceptions.ReactContextLost()
+    val modules = ModuleInstall.getClient(context)
     val clock = Handler(Looper.getMainLooper())
     var waiting = true
     lateinit var installed: InstallStatusListener
@@ -52,22 +68,15 @@ class FerryxScannerModule : Module() {
 
     installed = InstallStatusListener { update: ModuleInstallStatusUpdate ->
       when (update.installState) {
-        InstallState.STATE_COMPLETED -> settle { open(scanner, promise) }
+        InstallState.STATE_COMPLETED -> settle { promise.resolve(null) }
         InstallState.STATE_FAILED, InstallState.STATE_CANCELED ->
           giveUp("Play services did not install it: state ${update.installState}, error ${update.errorCode}")
       }
     }
     clock.postDelayed({ giveUp("Play services did not install it in time") }, INSTALL_LIMIT_MS)
-    modules.installModules(ModuleInstallRequest.newBuilder().addApi(scanner).setListener(installed).build())
-      .addOnSuccessListener { answer -> if (answer.areModulesAlreadyInstalled()) settle { open(scanner, promise) } }
+    modules.installModules(ModuleInstallRequest.newBuilder().addApi(scanner(context)).setListener(installed).build())
+      .addOnSuccessListener { answer -> if (answer.areModulesAlreadyInstalled()) settle { promise.resolve(null) } }
       .addOnFailureListener { error -> giveUp("Play services cannot install it", error) }
-  }
-
-  private fun open(scanner: GmsBarcodeScanner, promise: Promise) {
-    scanner.startScan()
-      .addOnSuccessListener { code -> promise.resolve(code.rawValue) }
-      .addOnCanceledListener { promise.resolve(null) }
-      .addOnFailureListener { error -> refuse(promise, "it did not open", error) }
   }
 
   private fun refuse(promise: Promise, why: String, error: Throwable?) {

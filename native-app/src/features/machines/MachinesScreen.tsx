@@ -72,8 +72,8 @@ export function MachinesScreen({ navigation, notices }: Props) {
             <ErrorNote key={notice} message={notice} />
           ))}
           {keyMissing ? <ErrorNote message={strings.migration.keyMissing} /> : null}
-          {failed ? <ErrorNote message={say.failed} action={{ label: say.retry, onPress: () => void roster.refresh() }} /> : null}
-          {offline ? (
+          {failed ? <ErrorNote message={phoneOnline ? say.failed : say.phoneOffline} action={{ label: say.retry, onPress: () => void roster.refresh() }} /> : null}
+          {offline && (phoneOnline || !failed) ? (
             <Text testID="all-offline" variant="secondary" color="textSecondary" style={styles.note}>
               {phoneOnline ? say.allOffline : say.phoneOffline}
             </Text>

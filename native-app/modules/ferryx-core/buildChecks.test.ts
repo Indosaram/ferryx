@@ -2,7 +2,8 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } f
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
-const { checkWebrtcPatch, checkPermissions, apkPermissions, aabPermissions, webrtcRoot } = require("./buildChecks.js") as {
+const { checkRegistrars, checkWebrtcPatch, checkPermissions, apkPermissions, aabPermissions, webrtcRoot } = require("./buildChecks.js") as {
+  checkRegistrars(mapping: string): void;
   checkWebrtcPatch(root: string): void;
   checkPermissions(names: string[]): void;
   apkPermissions(dump: string): string[];
@@ -28,6 +29,14 @@ test("the installed react-native-webrtc passes, and a copy missing one patched l
     expect(() => checkWebrtcPatch(copy)).toThrow("not patched");
     rmSync(copy, { recursive: true });
   }
+});
+
+test("what Google's libraries create by name keeps its constructor", () => {
+  const registrar = "com.google.mlkit.common.internal.CommonComponentRegistrar";
+  const mapping = (...members: string[]) => ["# compiler: R8", `${registrar} -> ${registrar}:`, ...members, "com.example.Other -> a.b:", "    1:1:void <init>():5:5 -> <init>"].join("\n");
+  expect(() => checkRegistrars(mapping("    1:2:void <init>():9:9 -> <init>", "    1:3:java.util.List getComponents():10:12 -> getComponents"))).not.toThrow();
+  expect(() => checkRegistrars(mapping("    1:3:java.util.List getComponents():10:12 -> getComponents"))).toThrow(`${registrar} lost its constructor`);
+  expect(() => checkRegistrars("com.example.Other -> a.b:")).toThrow("no registrar");
 });
 
 test("an APK needs the network permissions and must not ask for the rest", () => {

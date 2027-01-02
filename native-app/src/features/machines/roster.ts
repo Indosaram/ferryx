@@ -48,6 +48,7 @@ export function createRoster({ engine, data, service, refused, clock }: RosterPo
   let reading: AbortController | null = null;
   let stopSlow = () => {};
   let stopJoining = () => {};
+  let disposed = false;
   let state: RosterState = { read: session ? "loading" : "done", failed: false, refreshing: false, machines: [], plan: null, joining: null };
 
   const set = (change: Partial<RosterState>) => {
@@ -127,14 +128,17 @@ export function createRoster({ engine, data, service, refused, clock }: RosterPo
 
   /** The plan stops every computer of the account at once, so their connections end. */
   function limited(fault: Fault): void {
-    if (state.plan) return;
+    if (state.plan) {
+      if (state.refreshing) set({ refreshing: false });
+      return;
+    }
     const plan = fault.plan ?? { suspended: false };
     update({ plan, read: "done", refreshing: false });
     const asked = session;
     if (!asked) return;
     service.entitlement(asked).then(
       ({ status, ...now }) => {
-        if (state.plan === plan && sameSession(asked, session)) set({ plan: { ...now, ...plan, suspended: plan.suspended || status === "stopped" } });
+        if (!disposed && state.plan === plan && sameSession(asked, session)) set({ plan: { ...now, ...plan, suspended: plan.suspended || status === "stopped" } });
       },
       () => {
         // The notice says less then.
@@ -152,7 +156,7 @@ export function createRoster({ engine, data, service, refused, clock }: RosterPo
       const rows = await service.computers(asked, mine.signal);
       if (reading !== mine) return;
       computers = rows;
-      update({ read: "done", failed: false, refreshing: false, ...(state.joining && rows.some(({ name, machineId, online }) => online && (name ?? machineId) === state.joining) ? { joining: null } : {}) });
+      update({ read: "done", failed: false, refreshing: false, plan: null, ...(state.joining && rows.some(({ name, machineId, online }) => online && (name ?? machineId) === state.joining) ? { joining: null } : {}) });
     } catch (error) {
       if (reading !== mine) return;
       const fault = faultOf(error);
@@ -173,7 +177,7 @@ export function createRoster({ engine, data, service, refused, clock }: RosterPo
     stopSlow();
     stopJoining();
     computers = [];
-    update({ read: session ? "loading" : "done", failed: false, plan: null, joining: null });
+    update({ read: session ? "loading" : "done", failed: false, refreshing: false, plan: null, joining: null });
     if (session) stopSlow = clock.after(SLOW_MS, () => state.read === "loading" && set({ read: "slow" }));
     void read();
   }
@@ -204,11 +208,18 @@ export function createRoster({ engine, data, service, refused, clock }: RosterPo
 
     /** The person asked: everything is read again, and a computer that failed is tried again. */
     async refresh(): Promise<void> {
-      set({ refreshing: true, ...(state.read === "slow" ? { read: "loading" } : {}) });
+      if (disposed) return;
+      const slow = state.read === "slow";
+      set({ refreshing: true, ...(slow ? { read: "loading" } : {}) });
+      if (slow) {
+        stopSlow();
+        stopSlow = clock.after(SLOW_MS, () => state.read === "loading" && set({ read: "slow" }));
+      }
       if (state.plan && session) {
-        const status = await service.entitlement(session).then((now) => now.status, () => null);
+        const asked = session;
+        const status = await service.entitlement(asked).then((now) => now.status, () => null);
+        if (disposed || !sameSession(asked, session)) return;
         if (status === "stopped") return set({ refreshing: false });
-        set({ plan: null });
       }
       for (const { hold, remeasure } of live.values()) {
         const { phase } = hold.link.state();
@@ -250,6 +261,7 @@ export function createRoster({ engine, data, service, refused, clock }: RosterPo
     },
 
     dispose(): void {
+      disposed = true;
       for (const stop of stops) stop();
       stopSlow();
       stopJoining();

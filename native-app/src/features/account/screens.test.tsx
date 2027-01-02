@@ -154,6 +154,22 @@ describe("deleting the account", () => {
     expect(screen.getByText(words)).toBeTruthy();
     expect(phone.data.session()).not.toBeNull();
   });
+
+  test("cannot be dismissed while deletion is in flight", async () => {
+    let fail = (_error: unknown) => {};
+    const phone = await open({
+      deleteAccount: jest.fn(() => new Promise<void>((_resolve, reject) => { fail = reject; })),
+    });
+    await fireEvent.changeText(screen.getByTestId("confirm-email"), "me@example.com");
+    await press("confirm-delete");
+    await act(async () => phone.navigation.goBack());
+    expect(phone.navigation.getCurrentRoute()?.name).toBe("DeleteAccount");
+    fail(refused("SUBSCRIPTION_ACTIVE", 409));
+    await phone.settled();
+    expect(screen.getByText(say.remove.errors.subscription)).toBeTruthy();
+    await act(async () => phone.navigation.goBack());
+    expect(phone.navigation.getCurrentRoute()?.name).toBe("Account");
+  });
 });
 
 test("after the deletion a failure on this phone is called that, and only that part is tried again", async () => {

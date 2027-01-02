@@ -13,6 +13,7 @@ export function createMessages(clock: Clock) {
   let current: Notice | null = null;
   let cancel = () => {};
   let count = 0;
+  let over = false;
 
   function show(notice: Notice | null): void {
     cancel();
@@ -27,6 +28,7 @@ export function createMessages(clock: Clock) {
       return () => void listeners.delete(listener);
     },
     say(message: string, action?: NonNullable<Notice["action"]>): void {
+      if (over) return;
       count += 1;
       show({
         id: `message-${count}`,
@@ -38,6 +40,9 @@ export function createMessages(clock: Clock) {
       });
       cancel = clock.after(action ? WITH_ACTION_MS : SHOWN_MS, () => show(null));
     },
-    dispose: () => cancel(),
+    dispose() {
+      over = true;
+      cancel();
+    },
   };
 }

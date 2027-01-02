@@ -1,5 +1,5 @@
 import type { NativeStackScreenProps } from "@react-navigation/native-stack";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { StyleSheet, View } from "react-native";
 
 import { strings } from "../../strings";
@@ -20,11 +20,27 @@ export function DeleteWorktreeSheet({ navigation, route: { params } }: Props) {
   // The row can leave the list while the sheet is open; what the person decides about stays.
   const [place] = useState(() => placeOf(sections.find(({ key }) => key === params.machine), params.worktree));
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => () => { mounted.current = false; }, []);
+  const onBusy = useCallback((next: boolean) => {
+    busyRef.current = next;
+    setBusy(next);
+  }, []);
+  const onDone = useCallback(() => {
+    if (mounted.current) navigation.goBack();
+  }, [navigation]);
   useEffect(() => navigation.setOptions({ gestureEnabled: !busy }), [navigation, busy]);
+  useEffect(
+    () => navigation.addListener("beforeRemove", (event) => {
+      if (busyRef.current) event.preventDefault();
+    }),
+    [navigation],
+  );
   const say = strings.worktrees.remove;
   return (
-    <Sheet title={say.title} onClose={() => busy || navigation.goBack()}>
-      {place?.node.worktreeSlug ? <Deletion place={place} slug={place.node.worktreeSlug} busy={busy} onBusy={setBusy} onDone={navigation.goBack} /> : <EmptyState title={say.refused.WORKTREE_NOT_FOUND} />}
+    <Sheet title={say.title} onClose={() => busyRef.current || navigation.goBack()}>
+      {place?.node.worktreeSlug ? <Deletion place={place} slug={place.node.worktreeSlug} busy={busy} onBusy={onBusy} onDone={onDone} /> : <EmptyState title={say.refused.WORKTREE_NOT_FOUND} />}
     </Sheet>
   );
 }
@@ -43,6 +59,8 @@ function Deletion({ place, slug, busy, onBusy, onDone }: DeletionProps) {
   const [confirming, setConfirming] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const say = strings.worktrees.remove;
+  /** Known at once, where `busy` is known after the next drawing. */
+  const running = useRef(false);
 
   const read = useCallback(async () => {
     setPreview("reading");
@@ -56,13 +74,20 @@ function Deletion({ place, slug, busy, onBusy, onDone }: DeletionProps) {
   const blocker = blockerOf(target, preview, retires);
 
   async function remove(known: Preview | null): Promise<void> {
+    if (running.current) return;
     if (!confirming && asksTwice(target, known, choice)) return setConfirming(true);
     const computer = fleet.computer(section.key);
     if (!computer) return setError(say.unreachable(section.name));
+    running.current = true;
     onBusy(true);
     setError(null);
-    const result = await deleteWorktree(computer, section.name, target, known, choice);
-    onBusy(false);
+    let result: Awaited<ReturnType<typeof deleteWorktree>>;
+    try {
+      result = await deleteWorktree(computer, section.name, target, known, choice);
+    } finally {
+      running.current = false;
+      onBusy(false);
+    }
     if (result.kind === "confirm") return setConfirming(true);
     if (result.kind === "refused") {
       haptic("error");
@@ -72,7 +97,10 @@ function Deletion({ place, slug, busy, onBusy, onDone }: DeletionProps) {
     }
     haptic("success");
     const { receipt } = result;
-    const restore = async () => messages.say((await restoreWorktree(computer, workspaceId, receipt ?? "")) ? say.restored(label) : say.restoreFailed(label));
+    const restore = async () => {
+      const current = fleet.computer(section.key);
+      messages.say(current && (await restoreWorktree(current, workspaceId, receipt ?? "")) ? say.restored(label) : say.restoreFailed(label));
+    };
     messages.say(result.note ?? say.deleted(label), receipt === null ? undefined : { label: say.restore, onPress: () => void restore() });
     onDone();
   }

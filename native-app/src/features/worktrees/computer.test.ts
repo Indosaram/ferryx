@@ -155,3 +155,46 @@ test("an event about a session that is not listed yet counts once it is", async 
   studio.subscribed("registration");
   expect(computer.state().sessions?.entries[0]?.activityState).toBe("waiting");
 });
+
+test("refresh reads sessions once", async () => {
+  const studio = worktreeComputer({ projects: [project("app", ["login"])], sessions: [session("s1", "app", "login")] });
+  const { computer } = await connect(studio);
+  studio.subscribed();
+  await settle();
+  expect(studio.count("/api/v1/sessions")).toBe(0);
+  await computer.refresh();
+  expect(studio.count("/api/v1/sessions")).toBe(1);
+});
+
+test("late sessions, agents, and capabilities from an ended connection do not overwrite a newer one", async () => {
+  const first = worktreeComputer({ projects: [project("app", ["login"])], sessions: [session("s1", "app", "login", { agentType: "claude" })] });
+  const second = worktreeComputer({
+    projects: [project("app", ["login"])],
+    sessions: [session("s2", "app", "login", { agentType: "claude" })],
+    routes: { "GET /api/v1/capabilities": () => answer({ capabilities: ["newCap"] }) },
+  });
+  const lateCapabilities = deferred<ResponseLike>();
+  const lateSessions = deferred<ResponseLike>();
+  const lateState = deferred<ResponseLike>();
+  first.has.routes["GET /api/v1/capabilities"] = () => lateCapabilities.promise;
+  first.has.routes["GET /api/v1/sessions"] = () => lateSessions.promise;
+  first.has.routes["GET /api/v1/workspace/state"] = () => lateState.promise;
+  const connections = [first.connection, second.connection];
+  const { computer, pass } = await connect(first, async () => connections.shift() ?? Promise.reject(new Error("no more")));
+  await pass(FIRST_READ_MS);
+  first.drop();
+  await settle();
+  await pass(60_000);
+  second.subscribed();
+  await settle();
+  expect(computer.state().capabilities).toEqual(["newCap"]);
+  expect(computer.state().sessions?.entries.map(({ sessionId }) => sessionId)).toEqual(["s2"]);
+  expect(computer.state().sessions?.entries[0]?.activityState).not.toBe("waiting");
+  lateCapabilities.resolve(answer({ capabilities: ["oldCap"] }));
+  lateState.resolve(answer({ sessionAttention: [{ backendSessionId: "s2", workspaceId: "app", state: "waiting" }] }));
+  lateSessions.resolve(answer({ completeness: "partial", sessions: [session("s1", "app", "login", { agentType: "claude" })] }));
+  await settle();
+  expect(computer.state().capabilities).toEqual(["newCap"]);
+  expect(computer.state().sessions?.entries.map(({ sessionId }) => sessionId)).toEqual(["s2"]);
+  expect(computer.state().sessions?.entries[0]?.activityState).not.toBe("waiting");
+});

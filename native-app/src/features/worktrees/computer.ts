@@ -42,6 +42,7 @@ export function createComputer(machineId: string, link: Link, ports: SocketPorts
   let again = false;
   let failures = 0;
   let cancelTimer = () => {};
+  let cancelFirst = () => {};
   let over = false;
 
   const set = (change: Partial<ComputerState>) => {
@@ -93,18 +94,21 @@ export function createComputer(machineId: string, link: Link, ports: SocketPorts
     });
   const readSessions = () =>
     quietly("The sessions", async () => {
+      const asked = connection;
       const parsed = parseSessionsPayload(machineId, await requests.call("/api/v1/sessions"), clock.now());
-      if (parsed.ok && !over) sessions.listed(parsed.inventory);
+      if (parsed.ok && !over && asked === connection) sessions.listed(parsed.inventory);
     });
   const readAgents = () =>
     quietly("The agents", async () => {
+      const asked = connection;
       const heard = heardInState(await requests.call("/api/v1/workspace/state"), clock.now());
-      if (!over) sessions.observe(heard);
+      if (!over && asked === connection) sessions.observe(heard);
     });
   const readCapabilities = () =>
     quietly("The abilities", async () => {
+      const asked = connection;
       const { capabilities } = await requests.call("/api/v1/capabilities");
-      if (Array.isArray(capabilities)) set({ capabilities: capabilities.filter((name): name is string => typeof name === "string") });
+      if (!over && asked === connection && Array.isArray(capabilities)) set({ capabilities: capabilities.filter((name): name is string => typeof name === "string") });
     });
 
   function onEvent(frame: string): void {
@@ -133,11 +137,12 @@ export function createComputer(machineId: string, link: Link, ports: SocketPorts
     if (next === connection && state.connected === (next !== null)) return;
     connection = next;
     cancelTimer();
+    cancelFirst();
     failures = 0;
     set({ connected: next !== null });
     if (!next) return;
     void readCapabilities();
-    cancelTimer = clock.after(FIRST_READ_MS, () => {
+    cancelFirst = clock.after(FIRST_READ_MS, () => {
       void read();
       void readSessions();
       void readAgents();
@@ -174,10 +179,9 @@ export function createComputer(machineId: string, link: Link, ports: SocketPorts
     /** Reads everything again; resolves when the list was read. */
     async refresh(): Promise<void> {
       if (!connection) return;
-      void readSessions();
       void readAgents();
       if (state.capabilities.length === 0) void readCapabilities();
-      await read();
+      await Promise.all([read(), readSessions()]);
     },
     seen: sessions.seen,
     /** A session that this phone just started, as the computer answered it. */
@@ -189,6 +193,7 @@ export function createComputer(machineId: string, link: Link, ports: SocketPorts
     dispose() {
       over = true;
       cancelTimer();
+      cancelFirst();
       stop();
       events.close();
     },

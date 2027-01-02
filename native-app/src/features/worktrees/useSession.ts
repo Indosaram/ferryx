@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 
 import { useEngine } from "../../connection/ConnectionProvider";
+import { useRosterState } from "../machines/MachinesProvider";
 import { SLOW_MS } from "./fleet";
 import { type Found, findSession } from "./places";
 import { createReadMarks } from "./readMarks";
@@ -18,22 +19,24 @@ export type OpenSession =
 export function useSession(target: SessionTarget): OpenSession {
   const { clock } = useWorktrees();
   const { sections } = useFleetState();
+  const { read } = useRosterState();
   const section = sections.find(({ key }) => key === target.machine);
   const found = findSession(section, target);
   // While its computer is read again or drops out, what was seen last stays on the screen.
   const last = useRef<Found | null>(null);
+  const ended = section ? section.state === "ok" && section.sessions?.completeness === "complete" : read === "done";
   if (found) last.current = found;
-  else if (last.current && last.current.session.sessionId !== target.sessionId) last.current = null;
-  const ended = !section || (section.state === "ok" && section.sessions?.completeness === "complete");
+  else if (ended || last.current?.place.section.key !== target.machine || last.current?.session.sessionId !== target.sessionId) last.current = null;
   const [slow, setSlow] = useState(false);
   const waiting = !found && !ended;
   useEffect(() => {
     setSlow(false);
     return waiting ? clock.after(SLOW_MS, () => setSlow(true)) : undefined;
-  }, [clock, waiting, target.sessionId]);
+  }, [clock, waiting, target.machine, target.sessionId]);
   if (found) return { kind: "open", ...found };
   if (ended) return { kind: "gone" };
-  return last.current ? { kind: "open", ...last.current } : { kind: "opening", slow };
+  const seen = last.current;
+  return seen && section ? { kind: "open", session: seen.session, place: { ...seen.place, section } } : { kind: "opening", slow };
 }
 
 /** While the person looks at a session its result counts as read, here and on the computer. */

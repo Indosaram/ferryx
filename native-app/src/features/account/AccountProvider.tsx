@@ -94,8 +94,18 @@ export function AccountProvider({ data, children, service: given, clock = phoneC
   }, [given, clock, data, app]);
   useEffect(() => {
     account.signIn.resume();
-    return account.signIn.dispose;
-  }, [account]);
+    let signedIn = data.session() !== null;
+    const stop = data.subscribe(() => {
+      const active = data.session() !== null;
+      const becameSignedIn = active && !signedIn;
+      signedIn = active;
+      if (becameSignedIn) account.signIn.cancel();
+    });
+    return () => {
+      stop();
+      account.signIn.dispose();
+    };
+  }, [account, data]);
   return <AccountContext.Provider value={account}>{children}</AccountContext.Provider>;
 }
 

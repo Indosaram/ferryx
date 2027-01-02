@@ -1,5 +1,5 @@
 import type { NativeStackScreenProps } from "@react-navigation/native-stack";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { StyleSheet, View } from "react-native";
 
 import { strings } from "../../strings";
@@ -24,23 +24,35 @@ export function DeleteAccountSheet({ navigation }: NativeStackScreenProps<Accoun
   const [typed, setTyped] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
+  const busyRef = useRef(false);
   const say = strings.account.remove;
+  useEffect(() => navigation.setOptions({ gestureEnabled: !busy }), [navigation, busy]);
+  useEffect(
+    () =>
+      navigation.addListener("beforeRemove", (event) => {
+        if (busyRef.current) event.preventDefault();
+      }),
+    [navigation],
+  );
   const confirm = async () => {
-    if (!typed.trim() || busy) return;
+    if (!typed.trim() || busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setError(undefined);
     try {
       // The account goes away with every screen of it, this one too.
       await remove(typed.trim());
+      busyRef.current = false;
       haptic("success");
     } catch (failure) {
+      busyRef.current = false;
       haptic("error");
       setError(deleteError(failure));
       setBusy(false);
     }
   };
   return (
-    <Sheet title={say.title} onClose={navigation.goBack}>
+    <Sheet title={say.title} onClose={() => busyRef.current || navigation.goBack()}>
       <View style={styles.body}>
         <Text color="textSecondary" style={styles.text}>
           {say.detail}
@@ -60,7 +72,7 @@ export function DeleteAccountSheet({ navigation }: NativeStackScreenProps<Accoun
         />
         <View style={styles.actions}>
           <Button testID="confirm-delete" wide kind="destructive" label={say.confirm} busy={busy} disabled={!typed.trim()} onPress={() => void confirm()} />
-          <Button testID="cancel-delete" wide label={strings.account.cancel} disabled={busy} onPress={navigation.goBack} />
+          <Button testID="cancel-delete" wide label={strings.account.cancel} disabled={busy} onPress={() => busyRef.current || navigation.goBack()} />
         </View>
       </View>
     </Sheet>
