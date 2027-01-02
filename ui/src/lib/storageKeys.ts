@@ -45,6 +45,16 @@ export const BROWSER_STORE_MIGRATION_KEY = "ferryx.browser.store.migrated:v1";
 export const BROWSER_SPLIT_RATIO_STORAGE_KEY = "ferryx.browser.splitRatio";
 /** Session id -> agent type map for Browser Worktree Chat sessions, persisted across restarts. */
 export const BROWSER_CHAT_SESSION_AGENTS_STORAGE_KEY = "ferryx.browserChat.sessionAgentTypes";
+/** Browser Adblock state fallback when outside Tauri or before the native backend initializes. */
+export const BROWSER_ADBLOCK_FALLBACK_STORAGE_KEY = "ferryx.browser.adblock.fallback:v1";
+/** Browser ephemeral sub-profiles fallback when outside Tauri. */
+export const BROWSER_SUB_PROFILES_FALLBACK_STORAGE_KEY = "ferryx.browser.subProfiles.fallback:v1";
+/** Browser context awareness fallback state and indexed entries when outside Tauri. */
+export const BROWSER_CONTEXT_AWARENESS_FALLBACK_STORAGE_KEY = "ferryx.browser.contextAwareness.fallback:v1";
+/** Browser routines local fallback persisted when the Hub cron daemon is parked or outside Tauri. */
+export const BROWSER_ROUTINES_FALLBACK_STORAGE_KEY = "ferryx.browser.routines.fallback:v1";
+/** Per-channel browser task routing opt-in map (`{ [channelId]: boolean }`); never holds tokens. */
+export const BROWSER_CHANNELS_ROUTING_STORAGE_KEY = "ferryx.browser.channels.routing:v1";
 export const GENERAL_SETTINGS_STORAGE_KEY = "ferryx.settings.general";
 /** MCP settings UI preferences (selected client snippet tab: "claude" | "codex" | "cursor"). */
 export const MCP_UI_SETTINGS_STORAGE_KEY = "ferryx.settings.mcp";

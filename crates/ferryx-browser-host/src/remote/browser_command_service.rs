@@ -357,10 +357,11 @@ fn legacy_command_for_cli_request(
         R::Back { browser_id } => Ok((browser_id.clone(), "back".into(), None)),
         R::Forward { browser_id } => Ok((browser_id.clone(), "forward".into(), None)),
         R::Reload { browser_id } => Ok((browser_id.clone(), "reload".into(), None)),
-        R::Snapshot { browser_id } => Ok((browser_id.clone(), "snapshot".into(), None)),
+        R::Snapshot { browser_id, .. } => Ok((browser_id.clone(), "snapshot".into(), None)),
         R::SnapshotText {
             browser_id,
             max_chars,
+            ..
         } => Ok((
             browser_id.clone(),
             "snapshot".into(),

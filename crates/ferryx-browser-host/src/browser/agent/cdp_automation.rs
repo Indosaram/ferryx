@@ -794,6 +794,73 @@ pub async fn point_for_ref(
     }
 }
 
+/// The bounding rect of `reference` in the page's coordinates (translating through any
+/// out-of-process ancestor frame offsets), checking frame grants and element fingerprint.
+pub async fn rect_for_ref(
+    tab: &str,
+    reference: &str,
+    expect: Option<&str>,
+) -> Result<observe::ObservedRect, BrowserError> {
+    match observe::split_frame_ref(reference) {
+        (Some(key), inner) => {
+            let route = frame_for_act(tab, key, GrantScope::Read)?;
+            let raw = eval_in_frame(
+                tab,
+                &route,
+                &observe::rect_script(inner, expect, true),
+            )
+            .await?;
+            let mut rect = observe::parse_rect(&raw)?;
+            let (dx, dy) = frame_offset(tab, &route).await?;
+            rect.x += dx;
+            rect.y += dy;
+            rect.page_x += dx;
+            rect.page_y += dy;
+            Ok(rect)
+        }
+        (None, _) => {
+            let raw = super::cef_backend::eval_isolated(
+                tab,
+                &observe::rect_script(reference, expect, true),
+            )
+            .await?;
+            observe::parse_rect(&raw)
+        }
+    }
+}
+
+/// Fills or types a RAM-only secret into an element inside a cross-origin frame's isolated world.
+pub async fn secret_fill_in_frame(
+    tab: &str,
+    key: &str,
+    inner: &str,
+    expect: &str,
+    mode: crate::browser_cli::SecretFillMode,
+    secret_value: &str,
+) -> Result<(), BrowserError> {
+    let route = frame_for_act(tab, key, GrantScope::Interact)?;
+    // Enforce `eval_blocks_vault` against the target iframe's own origin before any secret
+    // reaches its isolated world (even if the top frame had no eval grant).
+    if super::runtime::check_eval_blocks_secret(&grant_url(&route.origin, &route.url)).is_err() {
+        return Err(BrowserError::Authority(
+            super::protocol::AuthorityError::CredentialBlocked,
+        ));
+    }
+    let script = match mode {
+        crate::browser_cli::SecretFillMode::Fill => {
+            observe::secret_fill_script(inner, expect, secret_value)
+        }
+        crate::browser_cli::SecretFillMode::Type => {
+            observe::secret_type_script(inner, expect, secret_value)
+        }
+    };
+    recheck_act(tab)?;
+    let raw = eval_in_frame(tab, &route, script.as_str())
+        .await
+        .map_err(|err| super::secrets::scrub_browser_error(err, secret_value))?;
+    observe::parse_act(&raw).map_err(|err| super::secrets::scrub_browser_error(err, secret_value))
+}
+
 /// An element action on a ref of a frame the host entered: trusted clicks at the translated
 /// point, trusted text into the element once it holds the focus, the page-side action for the
 /// rest. Mouse and key input go to the tab's own session, which routes them to the frame.
@@ -1542,6 +1609,102 @@ pub async fn viewport_reset(tab: &str) -> Result<(), BrowserError> {
         }
     }
     Ok(())
+}
+
+/// Emulates CSS media type and media features (`prefers-color-scheme`, `prefers-reduced-motion`)
+/// on `tab` via CDP `Emulation.setEmulatedMedia`. `reset: true` clears all overrides.
+pub async fn emulate_media(
+    tab: &str,
+    media: Option<&str>,
+    color_scheme: Option<&str>,
+    reduced_motion: Option<&str>,
+    reset: bool,
+) -> Result<(), BrowserError> {
+    let params = cdp::emulate_media_params(media, color_scheme, reduced_motion, reset)?;
+    recheck_act(tab)?;
+    call_in(tab, None, "Emulation.setEmulatedMedia", params).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod secret_fill_frame_tests {
+    use super::super::fake_cdp::{FakeCdp, Reply};
+    use super::super::runtime::{with_state_for_test, ADMITTED_CONTROLLER};
+    use super::super::{ApprovalResolution, ControllerId};
+    use super::*;
+    use std::time::Instant;
+
+    #[tokio::test]
+    async fn secret_fill_in_frame_blocks_when_iframe_origin_has_eval_grant() {
+        const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
+        const IFRAME_ORIGIN: &str = "https://iframe-eval.test";
+
+        let cdp = FakeCdp::start("secret-fill-frame-eval-block", |_, _| Reply::Ok(json!({})));
+        {
+            let mut tabs = TABS.lock();
+            let state = tabs.entry(cdp.tab.clone()).or_default();
+            state.keys.insert("F2".into(), 1);
+            state.routes.insert(
+                "F2".into(),
+                FrameRoute {
+                    frame_id: "F2".into(),
+                    session: Some("S1".into()),
+                    owner_session: None,
+                    url: "https://iframe-eval.test/login".into(),
+                    origin: IFRAME_ORIGIN.into(),
+                },
+            );
+        }
+
+        let controller = with_state_for_test(|state| {
+            let now = Instant::now();
+            let id = ControllerId::generate();
+            let pairing = state.request_pairing(id, "iframe-eval-qa", SECRET, now).unwrap();
+            state
+                .resolve(pairing, ApprovalResolution::ApproveOnce, now)
+                .unwrap();
+            let grant = state
+                .request_origin_grant(
+                    id,
+                    IFRAME_ORIGIN,
+                    &[GrantScope::Interact, GrantScope::Eval],
+                    now,
+                )
+                .unwrap();
+            state
+                .resolve(grant, ApprovalResolution::ApproveOnce, now)
+                .unwrap();
+            id
+        });
+
+        let result = ADMITTED_CONTROLLER
+            .scope(
+                controller,
+                secret_fill_in_frame(
+                    &cdp.tab,
+                    "f1",
+                    "d.1",
+                    "input\ntextbox\n",
+                    crate::browser_cli::SecretFillMode::Fill,
+                    "super-secret-value",
+                ),
+            )
+            .await;
+
+        assert!(
+            matches!(
+                result,
+                Err(BrowserError::Authority(
+                    super::protocol::AuthorityError::CredentialBlocked
+                ))
+            ),
+            "expected CredentialBlocked when iframe origin holds eval grant, got {result:?}"
+        );
+        assert!(
+            cdp.methods().is_empty(),
+            "secret must never be dispatched to CDP when blocked by eval_blocks_vault"
+        );
+    }
 }
 
 #[cfg(test)]

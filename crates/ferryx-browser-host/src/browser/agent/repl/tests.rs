@@ -64,7 +64,11 @@ async fn scripted_session_refuses_tab_commands_until_a_lease_and_then_acts_on_th
                 url: "https://b1.example.test/next".into(),
             },
             R::Snapshot {
-                browser_id: "b1".into()
+                browser_id: "b1".into(),
+                diff: false,
+                selector: None,
+                reference: None,
+                show_hidden: false,
             },
             act(BrowserAutomationAction::Click {
                 reference: "d1.1".into()

@@ -64,7 +64,17 @@ fn script(mut op: Value) -> String {
     if let Value::Object(fields) = &mut op {
         fields.insert("key".into(), Value::from(store_key()));
         for name in [
-            "isolated", "max", "ref", "expect", "action", "check", "mode", "maxChars",
+            "isolated",
+            "max",
+            "ref",
+            "expect",
+            "action",
+            "check",
+            "mode",
+            "maxChars",
+            "selector",
+            "showHidden",
+            "fullPage",
         ] {
             fields.entry(name).or_insert(Value::Null);
         }
@@ -72,13 +82,31 @@ fn script(mut op: Value) -> String {
     format!("({OBSERVE_SOURCE})({op})")
 }
 
+/// Optional scoping and visibility flags for element and text-mode observes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ObserveOptions {
+    pub selector: Option<String>,
+    pub reference: Option<String>,
+    pub expect: Option<String>,
+    pub show_hidden: bool,
+}
+
 /// The observe script. `isolated` is true where it runs in an isolated world (Chromium engine
 /// tabs), so it can use its own globals instead of building a clean realm.
 pub fn observe_script(isolated: bool) -> String {
+    observe_script_with_options(isolated, &ObserveOptions::default())
+}
+
+/// The observe script with optional CSS selector / ref subtree scoping and `show_hidden`.
+pub fn observe_script_with_options(isolated: bool, options: &ObserveOptions) -> String {
     script(json!({
         "op": "observe",
         "isolated": isolated,
         "max": MAX_OBSERVED_ELEMENTS,
+        "selector": options.selector,
+        "ref": options.reference,
+        "expect": options.expect,
+        "showHidden": options.show_hidden,
     }))
 }
 
@@ -89,13 +117,104 @@ pub const MAX_TEXT_CHARS: u32 = 200_000;
 /// The text-mode observe: the page in reading order (headings, landmarks, `[ref] role "name"`
 /// lines and visible text), at most `max_chars` characters. Form values are never read.
 pub fn observe_text_script(isolated: bool, max_chars: Option<u32>) -> String {
+    observe_text_script_with_options(isolated, max_chars, &ObserveOptions::default())
+}
+
+/// The text-mode observe with optional CSS selector / ref subtree scoping and `show_hidden`.
+pub fn observe_text_script_with_options(
+    isolated: bool,
+    max_chars: Option<u32>,
+    options: &ObserveOptions,
+) -> String {
     script(json!({
         "op": "observe",
         "mode": "text",
         "isolated": isolated,
         "max": MAX_OBSERVED_ELEMENTS,
         "maxChars": max_chars.unwrap_or(DEFAULT_TEXT_CHARS).clamp(1, MAX_TEXT_CHARS),
+        "selector": options.selector,
+        "ref": options.reference,
+        "expect": options.expect,
+        "showHidden": options.show_hidden,
     }))
+}
+
+/// Resolves an observed element's bounding rect (in both viewport and document coordinates)
+/// along with the live document URL for origin verification.
+pub fn rect_script(reference: &str, expect: Option<&str>, isolated: bool) -> String {
+    script(json!({
+        "op": "rect",
+        "isolated": isolated,
+        "ref": reference,
+        "expect": expect,
+    }))
+}
+
+/// Draws crisp non-interactive ref badge overlays (`e1`, `e2`, ...) on the page's observed
+/// interactive elements inside a dedicated overlay container.
+pub fn annotate_script(isolated: bool, full_page: bool) -> String {
+    script(json!({
+        "op": "annotate",
+        "isolated": isolated,
+        "max": MAX_OBSERVED_ELEMENTS,
+        "fullPage": full_page,
+    }))
+}
+
+/// Always removes the ref badge overlay container created by [`annotate_script`].
+pub fn clear_annotations_script(isolated: bool) -> String {
+    script(json!({
+        "op": "clearAnnotations",
+        "isolated": isolated,
+    }))
+}
+
+/// Runs the bounded layout check (5,000 elements / 10 results per list) inside the page.
+pub fn check_layout_script(isolated: bool) -> String {
+    script(json!({
+        "op": "checkLayout",
+        "isolated": isolated,
+    }))
+}
+
+/// Isolated-world-only secret fill script. Returns a zeroized string so the script carrying
+/// the resolved secret does not linger in heap memory after evaluation.
+pub fn secret_fill_script(
+    reference: &str,
+    expect: &str,
+    secret_value: &str,
+) -> zeroize::Zeroizing<String> {
+    zeroize::Zeroizing::new(script(json!({
+        "op": "act",
+        "isolated": true,
+        "ref": reference,
+        "expect": expect,
+        "action": { "type": "secretFill", "value": secret_value },
+    })))
+}
+
+/// Isolated-world-only secret type script for an addressed element.
+pub fn secret_type_script(
+    reference: &str,
+    expect: &str,
+    secret_value: &str,
+) -> zeroize::Zeroizing<String> {
+    zeroize::Zeroizing::new(script(json!({
+        "op": "act",
+        "isolated": true,
+        "ref": reference,
+        "expect": expect,
+        "action": { "type": "secretType", "text": secret_value },
+    })))
+}
+
+/// Isolated-world-only secret type script for the currently focused element.
+pub fn secret_type_focused_script(secret_value: &str) -> zeroize::Zeroizing<String> {
+    zeroize::Zeroizing::new(script(json!({
+        "op": "secretTypeFocused",
+        "isolated": true,
+        "action": { "text": secret_value },
+    })))
 }
 
 /// The page-side form of an action, or `None` for actions that need no element (keypress,
@@ -496,6 +615,87 @@ pub fn parse_point(raw: &str) -> Result<Option<(f64, f64)>, BrowserError> {
     Ok(point.and_then(|point| Some((point.get("x")?.as_f64()?, point.get("y")?.as_f64()?))))
 }
 
+/// Resolved bounding box and live document URL for an element ref.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ObservedRect {
+    pub url: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub page_x: f64,
+    pub page_y: f64,
+}
+
+/// Reads an element bounding rect result (`op: "rect"`).
+pub fn parse_rect(raw: &str) -> Result<ObservedRect, BrowserError> {
+    let value = checked(value_of(raw)?)?;
+    let url = value
+        .get("url")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let rect = value
+        .get("rect")
+        .ok_or_else(|| BrowserError::AutomationFailed("element rect returned no box".into()))?;
+    let num = |k: &str| {
+        rect.get(k)
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| {
+                BrowserError::AutomationFailed(format!("element rect missing finite `{k}`"))
+            })
+    };
+    let width = num("width")?;
+    let height = num("height")?;
+    if !(width > 0.0 && height > 0.0) {
+        return Err(BrowserError::AutomationFailed(
+            "the addressed element has no visible bounding box".into(),
+        ));
+    }
+    Ok(ObservedRect {
+        url,
+        x: num("x")?,
+        y: num("y")?,
+        width,
+        height,
+        page_x: num("pageX")?,
+        page_y: num("pageY")?,
+    })
+}
+
+/// Reads the overlay badge count returned by [`annotate_script`].
+pub fn parse_annotate(raw: &str) -> Result<u32, BrowserError> {
+    let value = checked(value_of(raw)?)?;
+    Ok(value
+        .get("count")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0))
+}
+
+/// Reads a bounded layout check report (`op: "checkLayout"`).
+pub fn parse_layout_check(raw: &str) -> Result<super::protocol::LayoutCheckReport, BrowserError> {
+    parse_layout_check_with_url(raw).map(|(_, report)| report)
+}
+
+/// Reads a bounded layout check report along with the live document URL (`location.href`)
+/// reported by the page script so the host can re-verify read grants before returning it.
+pub fn parse_layout_check_with_url(
+    raw: &str,
+) -> Result<(Option<String>, super::protocol::LayoutCheckReport), BrowserError> {
+    let value = checked(value_of(raw)?)?;
+    let url = value
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let report = serde_json::from_value(value)
+        .map_err(|error| BrowserError::AutomationFailed(format!("invalid layout check: {error}")))?;
+    Ok((url, report))
+}
+
 /// Reads a postcondition check: whether the page matched it.
 pub fn parse_check(raw: &str) -> Result<bool, BrowserError> {
     let value = checked(value_of(raw)?)?;
@@ -835,5 +1035,55 @@ mod tests {
             false
         )
         .is_err());
+    }
+
+    #[test]
+    fn scoped_observe_rect_annotate_layout_and_secret_scripts_parse_cleanly() {
+        let scoped = observe_script_with_options(
+            true,
+            &ObserveOptions {
+                selector: Some("#main".into()),
+                reference: None,
+                expect: None,
+                show_hidden: true,
+            },
+        );
+        assert!(scoped.contains(r##""selector":"#main""##));
+        assert!(scoped.contains(r#""showHidden":true"#));
+
+        let rect = rect_script("d1.2", Some("button\nbutton\nSave"), true);
+        assert!(rect.contains(r#""op":"rect""#));
+        let parsed_rect = parse_rect(
+            r#"{"ok":true,"url":"https://a.test/","rect":{"x":10,"y":20,"width":100,"height":40,"pageX":10,"pageY":220}}"#,
+        )
+        .expect("rect parses");
+        assert_eq!(parsed_rect.page_y, 220.0);
+        assert_eq!(parsed_rect.width, 100.0);
+
+        assert!(annotate_script(true, true).contains(r#""op":"annotate""#));
+        assert!(clear_annotations_script(true).contains(r#""op":"clearAnnotations""#));
+        assert_eq!(parse_annotate(r#"{"ok":true,"count":7}"#), Ok(7));
+
+        assert!(check_layout_script(true).contains(r#""op":"checkLayout""#));
+        let report = parse_layout_check(
+            r#"{"ok":true,"overflowX":true,"overflowingContainers":[{"selector":"div.card","scrollWidth":500,"clientWidth":320,"overflowPx":180}],"emptySvgs":[{"selector":"svg.icon","width":0,"height":0}],"truncated":false}"#,
+        )
+        .expect("layout report parses");
+        assert!(report.overflow_x);
+        assert_eq!(report.overflowing_containers.len(), 1);
+        assert_eq!(report.empty_svgs.len(), 1);
+
+        let (live_url, report_with_url) = parse_layout_check_with_url(
+            r#"{"ok":true,"url":"https://a.test/page","overflowX":false,"overflowingContainers":[],"emptySvgs":[],"truncated":false}"#,
+        )
+        .expect("layout report with url parses");
+        assert_eq!(live_url.as_deref(), Some("https://a.test/page"));
+        assert!(!report_with_url.overflow_x);
+        assert!(OBSERVE_SOURCE.contains("'__ferryx_agent_overlay'"));
+        assert!(!OBSERVE_SOURCE.contains("op.key + '__overlay'"));
+
+        let sf = secret_fill_script("d1.1", "input\ntextbox\n", "hunter2");
+        assert!(sf.contains(r#""type":"secretFill""#));
+        assert!(sf.contains(r#""isolated":true"#));
     }
 }

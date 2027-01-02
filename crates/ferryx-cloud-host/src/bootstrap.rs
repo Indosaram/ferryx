@@ -22,6 +22,13 @@
 
 use std::collections::BTreeMap;
 
+pub use crate::browser_preset::{
+    CloudBrowserPreset, ENV_CLOUD_BROWSER_CEF_FLAGS, ENV_CLOUD_BROWSER_HEADLESS,
+    ENV_CLOUD_BROWSER_HEARTBEAT_SECS, ENV_CLOUD_BROWSER_IDLE_POLICY,
+    ENV_CLOUD_BROWSER_KEEP_ALIVE_SECS, ENV_CLOUD_BROWSER_PROFILE, ENV_CLOUD_BROWSER_PROFILE_DIR,
+    ENV_CLOUD_BROWSER_VIEWPORT,
+};
+
 /// The embedded bootstrap script. It is the single source of truth: the pins
 /// below are handed to it through [`env_for`], never substituted into its text.
 pub const SCRIPT: &str = include_str!("../../../src-tauri/resources/cloud-host/bootstrap.sh");
@@ -223,6 +230,22 @@ pub fn env_for(role: Role, pins: Pins) -> BTreeMap<String, String> {
     env
 }
 
+/// Extends [`env_for`] with validated `FX_CLOUD_BROWSER_*` environment variables when a
+/// 24/7 cloud browser preset (`--profile browser`) is configured.
+pub fn env_for_with_browser_preset(
+    role: Role,
+    pins: Pins,
+    browser_preset: Option<&CloudBrowserPreset>,
+    home: Option<&str>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut env = env_for(role, pins);
+    if let Some(preset) = browser_preset {
+        let browser_env = preset.bootstrap_env(home)?;
+        env.extend(browser_env);
+    }
+    Ok(env)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,5 +377,30 @@ mod tests {
         assert!(script.contains("host ensure"));
         assert!(script.contains("FX_ENGINE"));
         assert!(script.contains("npm install"));
+    }
+
+    #[test]
+    fn browser_preset_env_extends_base_bootstrap_env() {
+        let base = env_for(Role::Ssh, Pins::PINNED);
+        let without = env_for_with_browser_preset(Role::Ssh, Pins::PINNED, None, None).unwrap();
+        assert_eq!(without, base);
+
+        let preset = CloudBrowserPreset::for_host("cloud-browser-1").unwrap();
+        let with = env_for_with_browser_preset(
+            Role::Ssh,
+            Pins::PINNED,
+            Some(&preset),
+            Some("/home/ubuntu"),
+        )
+        .unwrap();
+        assert_eq!(with[ENV_ENGINE], "omo");
+        assert_eq!(with[ENV_ROLE], "ssh");
+        assert_eq!(with[ENV_CLOUD_BROWSER_PROFILE], "cloud-browser-1");
+        assert_eq!(
+            with[ENV_CLOUD_BROWSER_PROFILE_DIR],
+            "/home/ubuntu/.ferryx-cloud/browser-profiles/cloud-browser-1"
+        );
+        assert_eq!(with[ENV_CLOUD_BROWSER_HEADLESS], "1");
+        assert_eq!(with[ENV_CLOUD_BROWSER_IDLE_POLICY], "always-on");
     }
 }

@@ -93,7 +93,7 @@ impl Transport for AppTransport {
                 unreachable!("a pending future never resolves")
             }
             R::Navigate { .. } => BrowserCliResponse::Navigated,
-            R::Snapshot { browser_id } => BrowserCliResponse::Snapshot {
+            R::Snapshot { browser_id, .. } => BrowserCliResponse::Snapshot {
                 snapshot: snapshot(browser_id),
             },
             R::Act { .. } => BrowserCliResponse::Acted {

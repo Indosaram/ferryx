@@ -4,6 +4,7 @@ import type { BrowserStateChangedPayload } from "../../../lib/browserTauri";
 
 const host = vi.hoisted(() => ({
   invoke: vi.fn(),
+  isTauri: vi.fn(() => false),
   emit: vi.fn(async () => {}),
   stateChanged: null as ((event: BrowserStateChangedPayload) => void) | null,
 }));
@@ -12,7 +13,9 @@ const shellCaptured = vi.hoisted(() => ({
   sidebarProps: null as Record<string, unknown> | null,
 }));
 vi.mock("@tauri-apps/api/core", async (original) => ({
-  ...(await original<typeof import("@tauri-apps/api/core")>()), invoke: host.invoke,
+  ...(await original<typeof import("@tauri-apps/api/core")>()),
+  invoke: host.invoke,
+  isTauri: host.isTauri,
 }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn(async () => () => {}), emit: host.emit }));
 vi.mock("../../../lib/browserTauri", async (original) => ({
@@ -51,6 +54,7 @@ import {
   MAHO_AGENT_PANEL_WIDTH,
   MahoBrowserMiniPane,
   createMahoBrowserTab,
+  openMahoSubProfileTab,
   openMiniBrowserTab,
   useMahoBrowserShell,
 } from "./MahoBrowserShell";
@@ -118,6 +122,8 @@ beforeEach(() => {
   host.emit.mockClear();
   host.invoke.mockReset();
   host.invoke.mockResolvedValue(null);
+  host.isTauri.mockReset();
+  host.isTauri.mockReturnValue(false);
   host.stateChanged = null;
 });
 
@@ -1124,5 +1130,46 @@ describe("Maho browser shell parity wiring", () => {
     expect(closedChildren[0].props["aria-hidden"]).toBe(true);
     expect((closedChildren[0].props.children as ReactElement<{ visible?: boolean }>).props.visible).toBe(false);
     expect(closedChildren[1].props.rightOffset).toBe(0);
+  });
+
+  it("opens sub-profile tabs via cmd_browser_open_sub_profile_tab in Tauri and preserves parent profileId in store", async () => {
+    const store = seed(1);
+    host.isTauri.mockReturnValue(true);
+    host.invoke.mockImplementation(async (command, args) => {
+      if (command !== "cmd_browser_open_sub_profile_tab") return null;
+      const { browserId, profileId, url } = args as {
+        browserId: string;
+        profileId: string;
+        url: string;
+      };
+      return { browserId, profileId, url, title: "Staging", sessionSequence: 1 };
+    });
+
+    const tabId = await openMahoSubProfileTab(
+      {
+        id: "subprofile:default:staging-admin",
+        profileId: "default",
+        name: "Staging admin",
+        note: null,
+        createdAtMs: 1,
+        expiresAtMs: 2,
+        ttlRemainingMs: 1,
+        activeTabCount: 0,
+      },
+      "https://staging.example.com/",
+      store,
+    );
+
+    expect(tabId).not.toBeNull();
+    expect(host.invoke).toHaveBeenCalledWith(
+      "cmd_browser_open_sub_profile_tab",
+      expect.objectContaining({
+        profileId: "default",
+        subProfileName: "subprofile:default:staging-admin",
+        url: "https://staging.example.com/",
+        visible: false,
+      }),
+    );
+    expect(store.getState().tabs[tabId!]?.profileId).toBe("default");
   });
 });

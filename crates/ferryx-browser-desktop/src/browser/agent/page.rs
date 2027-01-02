@@ -271,26 +271,77 @@ pub async fn eval<R: tauri::Runtime>(
     crate::hooks::eval_webview(webview, script).await
 }
 
-/// A text-mode observe. The refs it names are recorded exactly like an element observe's, so
-/// `act` accepts them at the returned generation; text and names are redacted the same way.
-pub async fn browser_text_snapshot<R: tauri::Runtime>(
+fn has_agent_controller() -> bool {
+    super::runtime::ADMITTED_CONTROLLER.try_with(|_| ()).is_ok()
+        || super::runtime::ACT_FENCE.try_with(|_| ()).is_ok()
+}
+
+fn parse_live_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "null" || trimmed == "undefined" {
+        return None;
+    }
+    let decoded =
+        serde_json::from_str::<String>(trimmed).unwrap_or_else(|_| trimmed.to_string());
+    let url = decoded.trim();
+    if url.is_empty() || url == "null" || url == "undefined" {
+        None
+    } else {
+        Some(url.to_string())
+    }
+}
+
+async fn query_live_url<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &BrowserManager,
+    browser_id: &str,
+    fallback: &str,
+) -> String {
+    match eval_agent(app, manager, browser_id, "location.href".into()).await {
+        Ok(raw) => parse_live_url(&raw).unwrap_or_else(|| fallback.to_string()),
+        Err(_) => fallback.to_string(),
+    }
+}
+
+/// An element-mode observe with optional subtree scoping (`selector`/`reference`),
+/// `show_hidden`, and compact `diff` against the controller's previous snapshot of the tab.
+#[allow(clippy::too_many_arguments)]
+pub async fn browser_elements_snapshot_with_options<R: tauri::Runtime>(
     app: &AppHandle<R>,
     manager: &Arc<BrowserManager>,
     browser_id: String,
-    max_chars: Option<u32>,
+    diff: bool,
+    selector: Option<String>,
+    reference: Option<String>,
+    show_hidden: bool,
 ) -> Result<BrowserCliResponse, IpcError> {
     use super::{observe, redact};
     let state = manager.get_state(&browser_id)?;
     let isolated = agent_world_isolated(&browser_id);
-    let script = observe::observe_text_script(isolated, max_chars);
+    let expect = reference
+        .as_deref()
+        .map(|r| manager.observed_ref(&browser_id, state.generation, r))
+        .transpose()?;
+    let scoped = selector.is_some() || reference.is_some();
+    let opts = observe::ObserveOptions {
+        selector,
+        reference,
+        expect,
+        show_hidden,
+    };
+    let script = observe::observe_script_with_options(isolated, &opts);
     let raw = eval_agent(app, manager, &browser_id, script).await?;
     let mut observation = observe::parse_observation(&raw)?;
-    complete_frames(
-        &browser_id,
-        &mut observation,
-        Some(max_chars.unwrap_or(observe::DEFAULT_TEXT_CHARS)),
-    )
-    .await;
+    super::runtime::recheck_read_grant(&observation.url)?;
+    let frames = if scoped {
+        observation
+            .frames
+            .drain(..)
+            .map(observe::PageFrame::into_frame)
+            .collect()
+    } else {
+        complete_frames(&browser_id, &mut observation, None).await
+    };
     manager.record_observed_refs(
         &browser_id,
         state.generation,
@@ -300,12 +351,167 @@ pub async fn browser_text_snapshot<R: tauri::Runtime>(
             .map(|element| (element.reference.clone(), element.fingerprint()))
             .collect(),
     )?;
+    let url = redact::redact_url(&observation.url);
+    let title = redact::redact_text(&observation.title).into_owned();
+    let elements: Vec<_> = observation
+        .elements
+        .into_iter()
+        .map(|element| {
+            let mut element = element.into_element();
+            element.name = redact::redact_text(&element.name).into_owned();
+            element
+        })
+        .collect();
+    if diff {
+        let delta = super::runtime::record_snapshot_and_diff(
+            &browser_id,
+            state.generation,
+            &url,
+            &title,
+            &elements,
+            None,
+        );
+        return Ok(BrowserCliResponse::SnapshotDiff {
+            browser_id,
+            generation: state.generation,
+            url,
+            title,
+            truncated: observation.truncated,
+            diff: delta,
+        });
+    }
+    super::runtime::record_snapshot_baseline(
+        &browser_id,
+        state.generation,
+        &url,
+        &title,
+        &elements,
+        None,
+    );
+    Ok(BrowserCliResponse::Snapshot {
+        snapshot: crate::browser::model::BrowserAutomationSnapshot {
+            browser_id,
+            generation: state.generation,
+            url,
+            title,
+            elements,
+            truncated: observation.truncated,
+            frames: frames
+                .into_iter()
+                .map(|mut frame| {
+                    frame.title = redact::redact_text(&frame.title).into_owned();
+                    frame.src = redact::redact_url(&frame.src);
+                    frame
+                })
+                .collect(),
+            isolated,
+        },
+    })
+}
+
+/// A text-mode observe. The refs it names are recorded exactly like an element observe's, so
+/// `act` accepts them at the returned generation; text and names are redacted the same way.
+pub async fn browser_text_snapshot<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &Arc<BrowserManager>,
+    browser_id: String,
+    max_chars: Option<u32>,
+) -> Result<BrowserCliResponse, IpcError> {
+    browser_text_snapshot_with_options(app, manager, browser_id, max_chars, false, None, None, false)
+        .await
+}
+
+/// A text-mode observe with optional subtree scoping, `show_hidden`, and `diff`.
+#[allow(clippy::too_many_arguments)]
+pub async fn browser_text_snapshot_with_options<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &Arc<BrowserManager>,
+    browser_id: String,
+    max_chars: Option<u32>,
+    diff: bool,
+    selector: Option<String>,
+    reference: Option<String>,
+    show_hidden: bool,
+) -> Result<BrowserCliResponse, IpcError> {
+    use super::{observe, redact};
+    let state = manager.get_state(&browser_id)?;
+    let isolated = agent_world_isolated(&browser_id);
+    let expect = reference
+        .as_deref()
+        .map(|r| manager.observed_ref(&browser_id, state.generation, r))
+        .transpose()?;
+    let scoped = selector.is_some() || reference.is_some();
+    let opts = observe::ObserveOptions {
+        selector,
+        reference,
+        expect,
+        show_hidden,
+    };
+    let script = observe::observe_text_script_with_options(isolated, max_chars, &opts);
+    let raw = eval_agent(app, manager, &browser_id, script).await?;
+    let mut observation = observe::parse_observation(&raw)?;
+    super::runtime::recheck_read_grant(&observation.url)?;
+    if !scoped {
+        complete_frames(
+            &browser_id,
+            &mut observation,
+            Some(max_chars.unwrap_or(observe::DEFAULT_TEXT_CHARS)),
+        )
+        .await;
+    }
+    manager.record_observed_refs(
+        &browser_id,
+        state.generation,
+        observation
+            .elements
+            .iter()
+            .map(|element| (element.reference.clone(), element.fingerprint()))
+            .collect(),
+    )?;
+    let url = redact::redact_url(&observation.url);
+    let title = redact::redact_text(&observation.title).into_owned();
+    let text = redact::redact_text(&observation.text).into_owned();
+    let elements: Vec<_> = observation
+        .elements
+        .into_iter()
+        .map(|element| {
+            let mut element = element.into_element();
+            element.name = redact::redact_text(&element.name).into_owned();
+            element
+        })
+        .collect();
+    if diff {
+        let delta = super::runtime::record_snapshot_and_diff(
+            &browser_id,
+            state.generation,
+            &url,
+            &title,
+            &elements,
+            Some(&text),
+        );
+        return Ok(BrowserCliResponse::SnapshotDiff {
+            browser_id,
+            generation: state.generation,
+            url,
+            title,
+            truncated: observation.truncated,
+            diff: delta,
+        });
+    }
+    super::runtime::record_snapshot_baseline(
+        &browser_id,
+        state.generation,
+        &url,
+        &title,
+        &elements,
+        Some(&text),
+    );
     Ok(BrowserCliResponse::SnapshotText {
         browser_id,
         generation: state.generation,
-        url: redact::redact_url(&observation.url),
-        title: redact::redact_text(&observation.title).into_owned(),
-        text: redact::redact_text(&observation.text).into_owned(),
+        url,
+        title,
+        text,
         truncated: observation.truncated,
     })
 }
@@ -359,6 +565,7 @@ pub async fn read_page<R: tauri::Runtime>(
     use super::{observe, redact};
     let raw = eval_agent(app, manager, browser_id, script).await?;
     let parsed = observe::parse_read_result(&raw)?;
+    super::runtime::recheck_read_grant(&parsed.url)?;
     Ok(observe::ReadResult {
         url: redact::redact_url(&parsed.url),
         title: redact::redact_text(&parsed.title).into_owned(),
@@ -751,6 +958,342 @@ pub async fn viewport_reset(browser_id: &str) -> Result<(), BrowserError> {
     }
     let _ = browser_id;
     Err(system_webview_refusal())
+}
+
+/// Captures a PNG screenshot to `out_path` with optional `full_page`, element `reference` clip,
+/// and temporary `annotated` ref badge overlays.
+pub async fn screenshot_with_options<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &Arc<BrowserManager>,
+    browser_id: &str,
+    out_path: &str,
+    full_page: bool,
+    reference: Option<String>,
+    annotated: bool,
+) -> Result<String, IpcError> {
+    let state = manager.get_state(browser_id)?;
+    super::runtime::recheck_read_grant(&state.url)?;
+    if has_agent_controller() {
+        let live = query_live_url(app, manager, browser_id, &state.url).await;
+        super::runtime::recheck_read_grant(&live)?;
+    }
+    if !full_page && reference.is_none() && !annotated {
+        let saved =
+            crate::ipc_browser::screenshot_browser_session(app, manager, browser_id, out_path)
+                .await?;
+        if has_agent_controller() {
+            let post_url = manager
+                .get_state(browser_id)
+                .map(|s| s.url)
+                .unwrap_or_else(|_| state.url.clone());
+            let live = query_live_url(app, manager, browser_id, &post_url).await;
+            if let Err(err) = super::runtime::recheck_read_grant(&live) {
+                let _ = std::fs::remove_file(&saved);
+                return Err(err);
+            }
+        }
+        return Ok(saved);
+    }
+    let target = crate::browser::screenshot::resolve_screenshot_path(out_path)?;
+    if let Some(root) = super::authority::agent_screenshot_root() {
+        let checked = target.clone();
+        ferryx_foundation::blocking::run_blocking(move || {
+            ferryx_browser_host::ipc_browser_pure::confine_agent_screenshot(&root, &checked)
+        })
+        .await?;
+    }
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if is_engine_tab(browser_id) {
+        let expect = reference
+            .as_deref()
+            .map(|r| manager.observed_ref(browser_id, state.generation, r))
+            .transpose()?;
+        let snapshot = super::cef_backend::capture_with_options(
+            browser_id,
+            super::cef_backend::CaptureOptions {
+                full_page,
+                reference,
+                expect,
+                expected_origin: Some(state.url.clone()),
+                annotated,
+            },
+        )
+        .await?;
+        if has_agent_controller() {
+            let post_url = manager
+                .get_state(browser_id)
+                .map(|s| s.url)
+                .unwrap_or_else(|_| state.url.clone());
+            let live = query_live_url(app, manager, browser_id, &post_url).await;
+            super::runtime::recheck_read_grant(&live)?;
+        }
+        let write_target = target.clone();
+        ferryx_foundation::blocking::run_blocking(move || {
+            super::runtime::write_atomic_output_file(&write_target, &snapshot.bytes)
+        })
+        .await?;
+        return Ok(target.to_string_lossy().to_string());
+    }
+    let _ = (state, target);
+    Err(system_webview_refusal().into())
+}
+
+/// Prints a Chromium engine tab to a PDF file (atomically written to `<data>/agent-pdfs/...`
+/// when `out_path` is `None`, or to an approved `out_path`).
+pub async fn print_to_pdf_file(
+    manager: &BrowserManager,
+    browser_id: &str,
+    out_path: Option<&str>,
+    format: Option<&str>,
+    landscape: bool,
+    print_background: bool,
+) -> Result<(String, u64), IpcError> {
+    let state = manager.get_state(browser_id)?;
+    super::runtime::recheck_read_grant(&state.url)?;
+    let out_owned = out_path.map(str::to_string);
+    let target = ferryx_foundation::blocking::run_blocking(move || {
+        super::runtime::resolve_pdf_target_path(out_owned.as_deref())
+    })
+    .await?;
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if is_engine_tab(browser_id) {
+        if has_agent_controller() {
+            let live = super::cef_backend::eval_isolated(browser_id, "location.href")
+                .await
+                .ok()
+                .and_then(|raw| parse_live_url(&raw))
+                .unwrap_or_else(|| state.url.clone());
+            super::runtime::recheck_read_grant(&live)?;
+        }
+        let bytes =
+            super::cef_backend::print_to_pdf(browser_id, format, landscape, print_background)
+                .await?;
+        if has_agent_controller() {
+            let post_url = manager
+                .get_state(browser_id)
+                .map(|s| s.url)
+                .unwrap_or_else(|_| state.url.clone());
+            let live = super::cef_backend::eval_isolated(browser_id, "location.href")
+                .await
+                .ok()
+                .and_then(|raw| parse_live_url(&raw))
+                .unwrap_or(post_url);
+            super::runtime::recheck_read_grant(&live)?;
+        }
+        let len = bytes.len() as u64;
+        let write_target = target.clone();
+        ferryx_foundation::blocking::run_blocking(move || {
+            super::runtime::write_atomic_output_file(&write_target, &bytes)
+        })
+        .await?;
+        return Ok((target.to_string_lossy().to_string(), len));
+    }
+    let _ = (target, format, landscape, print_background);
+    Err(system_webview_refusal().into())
+}
+
+/// Emulates CSS media type and media features on a Chromium engine tab.
+pub async fn emulate_media(
+    browser_id: &str,
+    media: Option<&str>,
+    color_scheme: Option<&str>,
+    reduced_motion: Option<&str>,
+    reset: bool,
+) -> Result<(), BrowserError> {
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if is_engine_tab(browser_id) {
+        return super::cdp_automation::emulate_media(
+            browser_id,
+            media,
+            color_scheme,
+            reduced_motion,
+            reset,
+        )
+        .await;
+    }
+    let _ = (browser_id, media, color_scheme, reduced_motion, reset);
+    Err(system_webview_refusal())
+}
+
+/// Runs the bounded layout check (`checkLayout`) inside `browser_id` and redacts selectors.
+pub async fn check_layout<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &BrowserManager,
+    browser_id: &str,
+) -> Result<super::protocol::LayoutCheckReport, IpcError> {
+    let state = manager.get_state(browser_id)?;
+    let isolated = agent_world_isolated(browser_id);
+    let raw = eval_agent(
+        app,
+        manager,
+        browser_id,
+        super::observe::check_layout_script(isolated),
+    )
+    .await?;
+    let (live_url, mut report) = super::observe::parse_layout_check_with_url(&raw)?;
+    super::runtime::recheck_read_grant(live_url.as_deref().unwrap_or(&state.url))?;
+    for c in &mut report.overflowing_containers {
+        c.selector = super::redact::redact_text(&c.selector).into_owned();
+    }
+    for s in &mut report.empty_svgs {
+        s.selector = super::redact::redact_text(&s.selector).into_owned();
+    }
+    Ok(report)
+}
+
+/// Fills or types a RAM-only controller secret strictly inside an isolated world, enforcing
+/// `eval_blocks_vault` and scrubbing any error so the secret never leaks.
+#[allow(clippy::too_many_arguments)]
+pub async fn secret_fill<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &BrowserManager,
+    browser_id: &str,
+    generation: u64,
+    reference: Option<String>,
+    secret_name: &str,
+    mode: ferryx_browser_host::browser_cli::SecretFillMode,
+    postcondition: Option<crate::browser::model::BrowserWaitCondition>,
+) -> Result<crate::browser::model::BrowserActOutcome, IpcError> {
+    use ferryx_foundation::ipc_error::IpcErrorCode;
+
+    super::service::recheck_act(browser_id)?;
+    let state = manager.get_state(browser_id)?;
+    if state.profile_id.is_private() {
+        return Err(IpcError::new(
+            IpcErrorCode::Custom("BROWSER_CREDENTIAL_BLOCKED".into()),
+            "secret fill is disabled on private tabs",
+        ));
+    }
+    super::runtime::check_eval_blocks_secret(&state.url)?;
+    let isolated = agent_world_isolated(browser_id);
+    let postcondition = postcondition
+        .as_ref()
+        .map(|condition| super::observe::postcondition_script(condition, isolated))
+        .transpose()?;
+    let expect = match reference.as_deref() {
+        Some(r) => Some(manager.observed_ref(browser_id, generation, r)?),
+        None => {
+            manager.assert_automation_generation(browser_id, generation)?;
+            None
+        }
+    };
+    let controller = super::runtime::secret_controller_key()?;
+    let secret = ferryx_browser_host::browser::agent::secrets::SECRET_STORE
+        .resolve(&controller, secret_name)
+        .ok_or_else(|| {
+            IpcError::new(
+                IpcErrorCode::Custom("BROWSER_SECRET_NOT_FOUND".into()),
+                format!("secret `{secret_name}` not found or expired"),
+            )
+        })?;
+    let already = match &postcondition {
+        Some((script, _)) => {
+            let raw = eval_agent(app, manager, browser_id, script.clone()).await?;
+            super::observe::parse_check(&raw)?
+        }
+        None => false,
+    };
+
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    let dispatch: Result<(), IpcError> = if is_engine_tab(browser_id) {
+        super::cef_backend::secret_fill(
+            browser_id,
+            reference.as_deref(),
+            expect.as_deref(),
+            mode,
+            secret.as_str(),
+        )
+        .await
+        .map_err(Into::into)
+    } else if state.trusted_bridge != crate::browser::TrustedBridgeKind::Isolated {
+        Err(IpcError::new(
+            IpcErrorCode::UnsupportedCapability,
+            "this tab has no isolated script world, so a secret cannot be filled safely",
+        ))
+    } else if reference.is_some() {
+        // On system webview tabs, `observe` refs live in the page world while secrets may only
+        // run inside the isolated bridge world; ref-addressed secret fill requires a Chromium tab.
+        Err(system_webview_refusal().into())
+    } else if mode != ferryx_browser_host::browser_cli::SecretFillMode::Type {
+        Err(IpcError::new(
+            IpcErrorCode::InvalidArgument,
+            "secret fill requires an observed element ref",
+        ))
+    } else {
+        let script = super::observe::secret_type_focused_script(secret.as_str());
+        let webview = app
+            .get_webview(&state.webview_label)
+            .ok_or_else(|| BrowserError::WebviewNotFound(state.webview_label.clone()))?;
+        super::service::recheck_act(browser_id)?;
+        let raw = crate::browser::bridge::eval_in_world(webview, script.to_string())
+            .await
+            .map_err(|err| {
+                IpcError::new(
+                    IpcErrorCode::BrowserAutomationFailed,
+                    ferryx_browser_host::browser::agent::secrets::scrub_secret(
+                        &err.to_string(),
+                        secret.as_str(),
+                    ),
+                )
+            })?;
+        super::observe::parse_act(&raw).map_err(|err| {
+            IpcError::new(
+                IpcErrorCode::BrowserAutomationFailed,
+                ferryx_browser_host::browser::agent::secrets::scrub_secret(
+                    &err.to_string(),
+                    secret.as_str(),
+                ),
+            )
+        })
+    };
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    let dispatch: Result<(), IpcError> = {
+        let _ = (reference, expect, mode, secret);
+        Err(IpcError::new(
+            IpcErrorCode::UnsupportedCapability,
+            "secret fill requires a desktop isolated script world",
+        ))
+    };
+    dispatch?;
+
+    let applied = match postcondition {
+        Some(_) if already => None,
+        Some((script, timeout_ms)) => {
+            let deadline = ferryx_browser_host::ipc_browser_pure::wait_deadline(
+                tokio::time::Instant::now(),
+                timeout_ms.map(std::time::Duration::from_millis),
+            );
+            let interval = std::time::Duration::from_millis(250);
+            let mut matched = false;
+            loop {
+                match eval_agent(app, manager, browser_id, script.clone()).await {
+                    Ok(raw) => match super::observe::parse_check(&raw) {
+                        Ok(true) => {
+                            matched = true;
+                            break;
+                        }
+                        Ok(false) => {}
+                        Err(error) => return Err(error.into()),
+                    },
+                    Err(BrowserError::NotFound(id)) => return Err(BrowserError::NotFound(id).into()),
+                    Err(_) => {
+                        manager.get_state(browser_id)?;
+                    }
+                }
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                tokio::time::sleep(interval.min(remaining)).await;
+            }
+            Some(matched)
+        }
+        None => None,
+    };
+    Ok(crate::browser::model::BrowserActOutcome {
+        dispatched: true,
+        applied,
+    })
 }
 
 #[cfg(test)]
@@ -1188,5 +1731,144 @@ mod tests {
         ] {
             assert_system_webview_refusal(result);
         }
+    }
+
+    #[tokio::test]
+    async fn secret_fill_refuses_private_tab_and_returns_typed_secret_not_found() {
+        let app = mock_app();
+        let manager = Arc::new(BrowserManager::new());
+
+        let priv_state = manager
+            .register_session(CreateBrowserRequest {
+                browser_id: Some("page-secret-priv".into()),
+                workspace_id: None,
+                worktree_path: None,
+                url: "https://fixture.test/login".into(),
+                profile: Some(crate::browser::BrowserProfileId::Private),
+                zoom_factor: None,
+                bounds: None,
+                visible: Some(true),
+            })
+            .expect("register private session");
+        let priv_err = secret_fill(
+            app.handle(),
+            &manager,
+            &priv_state.browser_id,
+            priv_state.generation,
+            None,
+            "api_key",
+            ferryx_browser_host::browser_cli::SecretFillMode::Type,
+            None,
+        )
+        .await
+        .expect_err("private tab must refuse secret_fill");
+        assert_eq!(
+            priv_err.code,
+            IpcErrorCode::Custom("BROWSER_CREDENTIAL_BLOCKED".into())
+        );
+
+        let pub_state = session(&manager, "page-secret-pub");
+        let missing_err = secret_fill(
+            app.handle(),
+            &manager,
+            &pub_state.browser_id,
+            pub_state.generation,
+            None,
+            "missing_secret_xyz",
+            ferryx_browser_host::browser_cli::SecretFillMode::Type,
+            None,
+        )
+        .await
+        .expect_err("missing secret must return BROWSER_SECRET_NOT_FOUND");
+        assert_eq!(
+            missing_err.code,
+            IpcErrorCode::Custom("BROWSER_SECRET_NOT_FOUND".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn observe_and_check_layout_recheck_live_origin_grant() {
+        use super::super::runtime::{with_state_for_test, ADMITTED_CONTROLLER};
+        use super::super::{ApprovalResolution, ControllerId, GrantScope};
+        use std::time::Instant;
+
+        const SECRET: &str = "0123456789abcdef0123456789abcdef0123456789abcdef";
+        let app = mock_app();
+        let manager = Arc::new(BrowserManager::new());
+        let cdp = FakeCdp::start("page-live-origin", |method, params| {
+            world(method, 42).unwrap_or_else(|| {
+                let expr = params["expression"].as_str().unwrap_or_default();
+                if expr.contains(r#""op":"checkLayout""#) {
+                    evaluated(json!({
+                        "ok": true,
+                        "url": "https://ungranted.test/secret",
+                        "overflowX": false,
+                        "overflowingContainers": [],
+                        "emptySvgs": [],
+                        "truncated": false,
+                    }))
+                } else {
+                    evaluated(json!({
+                        "ok": true,
+                        "url": "https://ungranted.test/secret",
+                        "title": "Redirected",
+                        "elements": [],
+                        "truncated": false,
+                        "frames": [],
+                    }))
+                }
+            })
+        });
+        session(&manager, &cdp.tab);
+
+        let controller = with_state_for_test(|state| {
+            let now = Instant::now();
+            let id = ControllerId::generate();
+            let p = state
+                .request_pairing(id, "page-origin-qa", SECRET, now)
+                .unwrap();
+            state
+                .resolve(p, ApprovalResolution::ApproveOnce, now)
+                .unwrap();
+            let g = state
+                .request_origin_grant(id, "https://fixture.test", &[GrantScope::Read], now)
+                .unwrap();
+            state
+                .resolve(g, ApprovalResolution::ApproveOnce, now)
+                .unwrap();
+            id
+        });
+
+        let obs_err = ADMITTED_CONTROLLER
+            .scope(
+                controller,
+                browser_elements_snapshot_with_options(
+                    app.handle(),
+                    &manager,
+                    cdp.tab.clone(),
+                    false,
+                    None,
+                    None,
+                    false,
+                ),
+            )
+            .await
+            .expect_err("redirected observe must fail recheck_read_grant");
+        assert_eq!(
+            obs_err.code,
+            IpcErrorCode::from_code_str(super::super::BROWSER_FORBIDDEN)
+        );
+
+        let layout_err = ADMITTED_CONTROLLER
+            .scope(
+                controller,
+                check_layout(app.handle(), &manager, &cdp.tab),
+            )
+            .await
+            .expect_err("redirected check_layout must fail recheck_read_grant");
+        assert_eq!(
+            layout_err.code,
+            IpcErrorCode::from_code_str(super::super::BROWSER_FORBIDDEN)
+        );
     }
 }

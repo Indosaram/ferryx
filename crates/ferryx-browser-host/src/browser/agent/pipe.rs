@@ -29,7 +29,7 @@ pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
 /// Ops the pipe understands, named in its protocol errors.
 pub const PIPE_OPS: &str =
-    "list, open, observe, act, navigate, back, forward, reload, close, wait, eval, read, lease, lease_release, upload, native, request_help, get_state, console, cookies, storage, dialog_list, dialog_respond, download_list, focus, tab_activate, screenshot, network, network_body, viewport_set, viewport_reset, grant, request_capability, await, identify, tab_new, cookies_write, storage_write, dialog_policy, download_start, download_cancel, highlight, wait_function, state_export, state_import, extensions";
+    "list, profiles, open, observe, act, batch, navigate, back, forward, reload, close, wait, eval, read, lease, lease_release, upload, native, request_help, get_state, console, cookies, storage, dialog_list, dialog_respond, download_list, focus, tab_activate, screenshot, pdf, network, network_body, viewport_set, viewport_reset, emulate_media, check_layout, grant, request_capability, await, identify, tab_new, cookies_write, storage_write, dialog_policy, download_start, download_cancel, highlight, wait_function, state_export, state_import, extensions, vault_list_for_page, vault_request_use, vault_fill, vault_totp, vault_generate_password, secret_set, secret_list, secret_clear, secret_fill";
 
 /// A frame that could not be read as a request.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -419,6 +419,14 @@ pub enum Call {
         browser_id: String,
         out_path: Option<String>,
     },
+    /// A screenshot with enhanced options (`full_page`, element `reference`, `annotated`).
+    ScreenshotWithOptions {
+        browser_id: String,
+        out_path: Option<String>,
+        full_page: bool,
+        reference: Option<String>,
+        annotated: bool,
+    },
 }
 
 /// A refused or failed call: the app's `{code,message,details}` or a local translation error.
@@ -530,35 +538,167 @@ fn act_action(action: &Map<String, Value>) -> Result<BrowserAutomationAction, Ca
         .map_err(|error| invalid(format!("invalid `action`: {error}")))
 }
 
+/// Parses one `browser.batch` step, accepting either pipe snake_case `action:{kind,ref,...}`
+/// or raw `BrowserAutomationAction` JSON inside `act` steps.
+fn parse_batch_step(value: &Value, index: usize) -> Result<crate::browser_cli::BatchStep, CallError> {
+    use crate::browser_cli::BatchStep;
+    let obj = value
+        .as_object()
+        .ok_or_else(|| invalid(format!("batch step {index} must be an object")))?;
+    let op = obj
+        .get("op")
+        .and_then(Value::as_str)
+        .ok_or_else(|| invalid(format!("batch step {index} missing `op`")))?;
+    match op {
+        "act" => {
+            let generation = match obj.get("generation") {
+                None | Some(Value::Null) => 0,
+                Some(v) => v.as_u64().ok_or_else(|| {
+                    invalid(format!(
+                        "batch step {index}: `generation` must be an unsigned integer"
+                    ))
+                })?,
+            };
+            let action_obj = obj
+                .get("action")
+                .and_then(Value::as_object)
+                .ok_or_else(|| invalid(format!("batch step {index}: `action` must be an object")))?;
+            let action = if action_obj.contains_key("kind") {
+                act_action(action_obj)?
+            } else {
+                serde_json::from_value(Value::Object(action_obj.clone())).map_err(|error| {
+                    invalid(format!("batch step {index}: invalid `action`: {error}"))
+                })?
+            };
+            let postcondition = match obj.get("postcondition") {
+                None | Some(Value::Null) => None,
+                Some(v) => Some(wait_condition(v, "postcondition")?),
+            };
+            Ok(BatchStep::Act {
+                generation,
+                action,
+                postcondition,
+            })
+        }
+        "wait" => {
+            let condition = obj
+                .get("condition")
+                .ok_or_else(|| invalid(format!("batch step {index}: missing `condition`")))?;
+            Ok(BatchStep::Wait {
+                condition: wait_condition(condition, "condition")?,
+            })
+        }
+        "observe" => Ok(BatchStep::Observe {
+            mode: optional_string(obj, "mode")?,
+            max_chars: optional_u32(obj, "max_chars")?,
+            diff: optional_bool(obj, "diff")?.unwrap_or(false),
+            selector: optional_string(obj, "selector")?,
+            reference: match optional_string(obj, "ref")? {
+                Some(r) => Some(r),
+                None => optional_string(obj, "reference")?,
+            },
+            show_hidden: optional_bool(obj, "show_hidden")?.unwrap_or(false),
+        }),
+        "navigate" => Ok(BatchStep::Navigate {
+            url: required_string(obj, "url")?,
+        }),
+        "emulate_media" | "emulateMedia" => Ok(BatchStep::EmulateMedia {
+            media: optional_string(obj, "media")?,
+            color_scheme: optional_string(obj, "color_scheme")?,
+            reduced_motion: optional_string(obj, "reduced_motion")?,
+            reset: optional_bool(obj, "reset")?.unwrap_or(false),
+        }),
+        "check_layout" | "checkLayout" => Ok(BatchStep::CheckLayout),
+        "screenshot" => Ok(BatchStep::Screenshot {
+            out_path: match optional_string(obj, "path")? {
+                Some(p) => Some(p),
+                None => optional_string(obj, "out_path")?,
+            },
+            full_page: optional_bool(obj, "full_page")?.unwrap_or(false),
+            reference: match optional_string(obj, "ref")? {
+                Some(r) => Some(r),
+                None => optional_string(obj, "reference")?,
+            },
+            annotated: optional_bool(obj, "annotated")?.unwrap_or(false),
+        }),
+        other => Err(invalid(format!(
+            "batch step {index}: unsupported op `{other}` (allowed: act, wait, observe, navigate, emulate_media, check_layout, screenshot)"
+        ))),
+    }
+}
+
+/// Parses a JSON array of `browser.batch` steps (1..=[`crate::browser_cli::MAX_BATCH_STEPS`]),
+/// accepting both pipe snake_case `action:{kind,ref,...}` and typed `BrowserAutomationAction` JSON.
+pub fn parse_batch_steps(
+    raw_steps: &[Value],
+) -> Result<Vec<crate::browser_cli::BatchStep>, CallError> {
+    if raw_steps.is_empty() {
+        return Err(invalid("`steps` cannot be empty"));
+    }
+    if raw_steps.len() > crate::browser_cli::MAX_BATCH_STEPS {
+        return Err(invalid(format!(
+            "`steps` exceeds maximum of {} steps",
+            crate::browser_cli::MAX_BATCH_STEPS
+        )));
+    }
+    let mut steps = Vec::with_capacity(raw_steps.len());
+    for (idx, step) in raw_steps.iter().enumerate() {
+        steps.push(parse_batch_step(step, idx)?);
+    }
+    Ok(steps)
+}
+
 /// Maps one op and its arguments to the request the CLI would send. Nothing is sent here, so
 /// an op this build does not advertise is refused before any dispatch.
 pub fn translate(op: &str, args: &Map<String, Value>) -> Result<Call, CallError> {
     use BrowserCliRequest as R;
     let request = match op {
         "list" => R::List,
+        "profiles" => R::ProfilesList,
         "open" => R::Open {
             url: required_string(args, "url")?,
             workspace_id: optional_string(args, "workspace_id")?,
             worktree_path: optional_string(args, "worktree_path")?,
+            profile: optional_string(args, "profile")?,
+            incognito: optional_bool(args, "incognito")?.unwrap_or(false),
         },
-        "observe" => match optional_string(args, "mode")?.as_deref() {
-            None | Some("elements") => R::Snapshot {
-                browser_id: tab_id(args)?,
-            },
-            Some("text") => R::SnapshotText {
-                browser_id: tab_id(args)?,
-                max_chars: match args.get("max_chars") {
-                    None | Some(Value::Null) => None,
-                    Some(value) => Some(
-                        value
-                            .as_u64()
-                            .and_then(|chars| u32::try_from(chars).ok())
-                            .ok_or_else(|| invalid("`max_chars` must be an unsigned integer"))?,
-                    ),
+        "observe" => {
+            let diff = optional_bool(args, "diff")?.unwrap_or(false);
+            let selector = optional_string(args, "selector")?;
+            let reference = match optional_string(args, "ref")? {
+                Some(r) => Some(r),
+                None => optional_string(args, "reference")?,
+            };
+            let show_hidden = optional_bool(args, "show_hidden")?.unwrap_or(false);
+            match optional_string(args, "mode")?.as_deref() {
+                None | Some("elements") => R::Snapshot {
+                    browser_id: tab_id(args)?,
+                    diff,
+                    selector,
+                    reference,
+                    show_hidden,
                 },
-            },
-            Some(_) => return Err(invalid("`mode` must be `elements` or `text`")),
-        },
+                Some("text") => R::SnapshotText {
+                    browser_id: tab_id(args)?,
+                    max_chars: match args.get("max_chars") {
+                        None | Some(Value::Null) => None,
+                        Some(value) => Some(
+                            value
+                                .as_u64()
+                                .and_then(|chars| u32::try_from(chars).ok())
+                                .ok_or_else(|| {
+                                    invalid("`max_chars` must be an unsigned integer")
+                                })?,
+                        ),
+                    },
+                    diff,
+                    selector,
+                    reference,
+                    show_hidden,
+                },
+                Some(_) => return Err(invalid("`mode` must be `elements` or `text`")),
+            }
+        }
         "act" => {
             let generation = args
                 .get("generation")
@@ -572,13 +712,64 @@ pub fn translate(op: &str, args: &Map<String, Value>) -> Result<Call, CallError>
                 None | Some(Value::Null) => None,
                 Some(value) => Some(wait_condition(value, "postcondition")?),
             };
-            R::Act {
-                request: BrowserAutomationRequest {
+            if let Some(secret_name) = optional_string(action, "secret")? {
+                let kind = action
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| invalid("`action.kind` must be a string"))?;
+                let mode = match kind {
+                    "fill" => {
+                        if action.contains_key("value") {
+                            return Err(invalid("pass either `action.value` or `action.secret`, not both"));
+                        }
+                        crate::browser_cli::SecretFillMode::Fill
+                    }
+                    "type" => {
+                        if action.contains_key("text") {
+                            return Err(invalid("pass either `action.text` or `action.secret`, not both"));
+                        }
+                        crate::browser_cli::SecretFillMode::Type
+                    }
+                    _ => {
+                        return Err(invalid("`action.secret` is only valid with kind `fill` or `type`"));
+                    }
+                };
+                let reference = match optional_string(action, "ref")? {
+                    Some(r) => Some(r),
+                    None => optional_string(action, "reference")?,
+                };
+                if mode == crate::browser_cli::SecretFillMode::Fill && reference.is_none() {
+                    return Err(invalid("secret `fill` requires `action.ref`"));
+                }
+                R::SecretFill {
                     browser_id: tab_id(args)?,
                     generation,
-                    action: act_action(action)?,
+                    reference,
+                    secret_name,
+                    mode,
                     postcondition,
-                },
+                }
+            } else {
+                R::Act {
+                    request: BrowserAutomationRequest {
+                        browser_id: tab_id(args)?,
+                        generation,
+                        action: act_action(action)?,
+                        postcondition,
+                    },
+                }
+            }
+        }
+        "batch" => {
+            let raw_steps = args
+                .get("steps")
+                .and_then(Value::as_array)
+                .ok_or_else(|| invalid("`steps` must be a JSON array"))?;
+            let steps = parse_batch_steps(raw_steps)?;
+            R::Batch {
+                browser_id: tab_id(args)?,
+                steps,
+                stop_on_error: optional_bool(args, "stop_on_error")?.unwrap_or(true),
             }
         }
         "navigate" => R::Navigate {
@@ -770,11 +961,48 @@ pub fn translate(op: &str, args: &Map<String, Value>) -> Result<Call, CallError>
             R::TabSwitch { browser_id, index }
         }
         "screenshot" => {
-            return Ok(Call::Screenshot {
-                browser_id: tab_id(args)?,
-                out_path: optional_string(args, "path")?,
-            })
+            let browser_id = tab_id(args)?;
+            let out_path = optional_string(args, "path")?;
+            let full_page = optional_bool(args, "full_page")?.unwrap_or(false);
+            let reference = match optional_string(args, "ref")? {
+                Some(r) => Some(r),
+                None => optional_string(args, "reference")?,
+            };
+            let annotated = optional_bool(args, "annotated")?.unwrap_or(false);
+            if !full_page && reference.is_none() && !annotated {
+                return Ok(Call::Screenshot {
+                    browser_id,
+                    out_path,
+                });
+            }
+            return Ok(Call::ScreenshotWithOptions {
+                browser_id,
+                out_path,
+                full_page,
+                reference,
+                annotated,
+            });
         }
+        "pdf" => R::Pdf {
+            browser_id: tab_id(args)?,
+            out_path: match optional_string(args, "path")? {
+                Some(p) => Some(p),
+                None => optional_string(args, "out_path")?,
+            },
+            format: optional_string(args, "format")?,
+            landscape: optional_bool(args, "landscape")?.unwrap_or(false),
+            print_background: optional_bool(args, "print_background")?.unwrap_or(true),
+        },
+        "emulate_media" => R::EmulateMedia {
+            browser_id: tab_id(args)?,
+            media: optional_string(args, "media")?,
+            color_scheme: optional_string(args, "color_scheme")?,
+            reduced_motion: optional_string(args, "reduced_motion")?,
+            reset: optional_bool(args, "reset")?.unwrap_or(false),
+        },
+        "check_layout" => R::CheckLayout {
+            browser_id: tab_id(args)?,
+        },
         "network" => R::NetworkList {
             browser_id: tab_id(args)?,
             limit: optional_u32(args, "limit")?,
@@ -821,6 +1049,8 @@ pub fn translate(op: &str, args: &Map<String, Value>) -> Result<Call, CallError>
             url: optional_string(args, "url")?,
             workspace_id: optional_string(args, "workspace_id")?,
             worktree_path: optional_string(args, "worktree_path")?,
+            profile: optional_string(args, "profile")?,
+            incognito: optional_bool(args, "incognito")?.unwrap_or(false),
         },
         "cookies_write" => {
             let browser_id = tab_id(args)?;
@@ -951,6 +1181,85 @@ pub fn translate(op: &str, args: &Map<String, Value>) -> Result<Call, CallError>
             extension_id: None,
             profile: optional_string(args, "profile")?,
         },
+        "vault_list_for_page" => R::Vault {
+            browser_id: tab_id(args)?,
+            action: crate::browser_cli::BrowserVaultCliAction::ListForPage,
+        },
+        "vault_request_use" => R::Vault {
+            browser_id: tab_id(args)?,
+            action: crate::browser_cli::BrowserVaultCliAction::RequestUse {
+                handle: required_string(args, "handle")?,
+            },
+        },
+        "vault_fill" => R::Vault {
+            browser_id: tab_id(args)?,
+            action: crate::browser_cli::BrowserVaultCliAction::Fill {
+                handle: required_string(args, "handle")?,
+                grant: required_string(args, "grant")?,
+            },
+        },
+        "vault_totp" => R::Vault {
+            browser_id: tab_id(args)?,
+            action: crate::browser_cli::BrowserVaultCliAction::Totp {
+                handle: required_string(args, "handle")?,
+                grant: required_string(args, "grant")?,
+            },
+        },
+        "vault_generate_password" => R::Vault {
+            browser_id: tab_id(args)?,
+            action: crate::browser_cli::BrowserVaultCliAction::GeneratePassword {
+                length: optional_u32(args, "length")?,
+                mode: optional_string(args, "mode")?,
+                include_lowercase: optional_bool(args, "include_lowercase")?,
+                include_uppercase: optional_bool(args, "include_uppercase")?,
+                include_digits: optional_bool(args, "include_digits")?,
+                include_symbols: optional_bool(args, "include_symbols")?,
+                avoid_ambiguous: optional_bool(args, "avoid_ambiguous")?,
+                word_count: optional_u32(args, "word_count")?,
+                separator: optional_string(args, "separator")?,
+                capitalize: optional_bool(args, "capitalize")?,
+                include_number: optional_bool(args, "include_number")?,
+                store_as: optional_string(args, "store_as")?,
+            },
+        },
+        "secret_set" => R::SecretSet {
+            name: required_string(args, "name")?,
+            value: crate::browser_cli::RedactedSecret::new(required_string(args, "value")?),
+        },
+        "secret_list" => R::SecretList,
+        "secret_clear" => R::SecretClear {
+            name: optional_string(args, "name")?,
+        },
+        "secret_fill" => {
+            let generation = args
+                .get("generation")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| invalid("`generation` must be an unsigned integer"))?;
+            let mode = match optional_string(args, "mode")?.as_deref() {
+                None | Some("fill") => crate::browser_cli::SecretFillMode::Fill,
+                Some("type") => crate::browser_cli::SecretFillMode::Type,
+                Some(_) => return Err(invalid("`mode` must be `fill` or `type`")),
+            };
+            let reference = match optional_string(args, "ref")? {
+                Some(r) => Some(r),
+                None => optional_string(args, "reference")?,
+            };
+            if mode == crate::browser_cli::SecretFillMode::Fill && reference.is_none() {
+                return Err(invalid("`secret_fill` with mode `fill` requires `ref`"));
+            }
+            let postcondition = match args.get("postcondition") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(wait_condition(value, "postcondition")?),
+            };
+            R::SecretFill {
+                browser_id: tab_id(args)?,
+                generation,
+                reference,
+                secret_name: required_string(args, "secret")?,
+                mode,
+                postcondition,
+            }
+        }
         other => {
             return Err(CallError::new(
                 "PIPE_UNKNOWN_OP",
@@ -1058,6 +1367,45 @@ pub async fn execute_on_host<T: Transport>(
             let request = BrowserCliRequest::Screenshot {
                 browser_id,
                 out_path,
+                full_page: false,
+                reference: None,
+                annotated: false,
+            };
+            match transport
+                .browser_on_host(host, request)
+                .await
+                .map_err(unavailable)?
+            {
+                BrowserCliResponse::Error {
+                    code,
+                    message,
+                    details,
+                } => Err(CallError {
+                    code,
+                    message,
+                    details,
+                }),
+                response => serialized(&response),
+            }
+        }
+        Call::ScreenshotWithOptions {
+            browser_id,
+            out_path,
+            full_page,
+            reference,
+            annotated,
+        } => {
+            let out_path = match out_path {
+                Some(path) => path,
+                None if targets_remote => String::new(),
+                None => transport.screenshot_path().map_err(unavailable)?,
+            };
+            let request = BrowserCliRequest::Screenshot {
+                browser_id,
+                out_path,
+                full_page,
+                reference,
+                annotated,
             };
             match transport
                 .browser_on_host(host, request)
@@ -1338,7 +1686,11 @@ pub mod tests {
             vec![
                 BrowserCliRequest::List,
                 BrowserCliRequest::Snapshot {
-                    browser_id: "t1".into()
+                    browser_id: "t1".into(),
+                    diff: false,
+                    selector: None,
+                    reference: None,
+                    show_hidden: false,
                 },
                 BrowserCliRequest::Navigate {
                     browser_id: "t1".into(),
@@ -1720,7 +2072,11 @@ pub mod tests {
             ),
             Call::Browser(BrowserCliRequest::SnapshotText {
                 browser_id: "t1".into(),
-                max_chars: Some(500)
+                max_chars: Some(500),
+                diff: false,
+                selector: None,
+                reference: None,
+                show_hidden: false,
             })
         );
         assert!(translate(
@@ -1849,13 +2205,177 @@ pub mod tests {
             [
                 BrowserCliRequest::Screenshot {
                     browser_id: "t1".into(),
-                    out_path: "/agent-screenshots/local/fresh.png".into()
+                    out_path: "/agent-screenshots/local/fresh.png".into(),
+                    full_page: false,
+                    reference: None,
+                    annotated: false,
                 },
                 BrowserCliRequest::Screenshot {
                     browser_id: "t1".into(),
-                    out_path: "/tmp/x.png".into()
+                    out_path: "/tmp/x.png".into(),
+                    full_page: false,
+                    reference: None,
+                    annotated: false,
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn phase1_pipe_ops_translate_and_reject_invalid_batch_or_secret_args() {
+        use crate::browser_cli::{
+            BatchStep, BrowserVaultCliAction as VA, RedactedSecret, SecretFillMode,
+        };
+        let translated = |op: &str, value: Value| translate(op, &args(value)).expect(op);
+
+        assert_eq!(
+            translated("profiles", json!({})),
+            Call::Browser(BrowserCliRequest::ProfilesList)
+        );
+        assert_eq!(
+            translated(
+                "open",
+                json!({ "url": "https://a.test/", "profile": "personal", "incognito": true })
+            ),
+            Call::Browser(BrowserCliRequest::Open {
+                url: "https://a.test/".into(),
+                workspace_id: None,
+                worktree_path: None,
+                profile: Some("personal".into()),
+                incognito: true,
+            })
+        );
+        assert_eq!(
+            translated(
+                "observe",
+                json!({ "tab_id": "t1", "mode": "text", "max_chars": 500, "diff": true, "selector": "#app", "ref": "e1", "show_hidden": true })
+            ),
+            Call::Browser(BrowserCliRequest::SnapshotText {
+                browser_id: "t1".into(),
+                max_chars: Some(500),
+                diff: true,
+                selector: Some("#app".into()),
+                reference: Some("e1".into()),
+                show_hidden: true,
+            })
+        );
+        assert_eq!(
+            translated(
+                "screenshot",
+                json!({ "tab_id": "t1", "full_page": true, "annotated": true })
+            ),
+            Call::ScreenshotWithOptions {
+                browser_id: "t1".into(),
+                out_path: None,
+                full_page: true,
+                reference: None,
+                annotated: true,
+            }
+        );
+        assert_eq!(
+            translated("pdf", json!({ "tab_id": "t1", "format": "Letter", "landscape": true })),
+            Call::Browser(BrowserCliRequest::Pdf {
+                browser_id: "t1".into(),
+                out_path: None,
+                format: Some("Letter".into()),
+                landscape: true,
+                print_background: true,
+            })
+        );
+        assert_eq!(
+            translated(
+                "emulate_media",
+                json!({ "tab_id": "t1", "color_scheme": "dark", "reduced_motion": "reduce" })
+            ),
+            Call::Browser(BrowserCliRequest::EmulateMedia {
+                browser_id: "t1".into(),
+                media: None,
+                color_scheme: Some("dark".into()),
+                reduced_motion: Some("reduce".into()),
+                reset: false,
+            })
+        );
+        assert_eq!(
+            translated("check_layout", json!({ "tab_id": "t1" })),
+            Call::Browser(BrowserCliRequest::CheckLayout {
+                browser_id: "t1".into(),
+            })
+        );
+        assert_eq!(
+            translated(
+                "batch",
+                json!({ "tab_id": "t1", "steps": [{ "op": "navigate", "url": "https://a.test/" }, { "op": "check_layout" }] })
+            ),
+            Call::Browser(BrowserCliRequest::Batch {
+                browser_id: "t1".into(),
+                steps: vec![
+                    BatchStep::Navigate {
+                        url: "https://a.test/".into(),
+                    },
+                    BatchStep::CheckLayout,
+                ],
+                stop_on_error: true,
+            })
+        );
+        assert!(translate("batch", &args(json!({ "tab_id": "t1", "steps": [] }))).is_err());
+        assert!(translate(
+            "batch",
+            &args(json!({ "tab_id": "t1", "steps": [{ "op": "sleep_ms", "ms": 100 }] }))
+        )
+        .is_err());
+        let too_many: Vec<Value> = (0..=crate::browser_cli::MAX_BATCH_STEPS)
+            .map(|_| json!({ "op": "check_layout" }))
+            .collect();
+        assert!(translate("batch", &args(json!({ "tab_id": "t1", "steps": too_many }))).is_err());
+
+        assert_eq!(
+            translated(
+                "act",
+                json!({ "tab_id": "t1", "generation": 4, "action": { "kind": "type", "secret": "otp" } })
+            ),
+            Call::Browser(BrowserCliRequest::SecretFill {
+                browser_id: "t1".into(),
+                generation: 4,
+                reference: None,
+                secret_name: "otp".into(),
+                mode: SecretFillMode::Type,
+                postcondition: None,
+            })
+        );
+        assert!(translate(
+            "act",
+            &args(json!({ "tab_id": "t1", "generation": 4, "action": { "kind": "fill", "ref": "e1", "value": "x", "secret": "y" } }))
+        )
+        .is_err());
+        assert!(translate(
+            "act",
+            &args(json!({ "tab_id": "t1", "generation": 4, "action": { "kind": "click", "ref": "e1", "secret": "y" } }))
+        )
+        .is_err());
+
+        assert_eq!(
+            translated("secret_set", json!({ "name": "k", "value": "v" })),
+            Call::Browser(BrowserCliRequest::SecretSet {
+                name: "k".into(),
+                value: RedactedSecret::new("v".into()),
+            })
+        );
+        assert_eq!(
+            translated("secret_list", json!({})),
+            Call::Browser(BrowserCliRequest::SecretList)
+        );
+        assert_eq!(
+            translated("secret_clear", json!({ "name": "k" })),
+            Call::Browser(BrowserCliRequest::SecretClear {
+                name: Some("k".into()),
+            })
+        );
+        assert_eq!(
+            translated("vault_list_for_page", json!({ "tab_id": "t1" })),
+            Call::Browser(BrowserCliRequest::Vault {
+                browser_id: "t1".into(),
+                action: VA::ListForPage,
+            })
         );
     }
 }

@@ -9,7 +9,8 @@ use super::{Key, browser_of, emit, key_of};
 use cef::*;
 use ferryx_browser_engine_protocol::{
     DownloadAction, DownloadFailure, DownloadState, Event, FileDialogMode as PaneFileDialogMode,
-    PAGE_MESSAGE_CONSOLE_PREFIX, PagePermission, notification_permission_script, notification_shim,
+    PAGE_MESSAGE_CONSOLE_PREFIX, PagePermission, PrintPdfOptions, notification_permission_script,
+    notification_shim,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -206,7 +207,37 @@ pub(super) fn print(tab: &str) {
     }
 }
 
-pub(super) fn print_pdf(tab: &str, path: &str) {
+/// Converts a standard paper format name into `(width, height)` in inches for `PdfPrintSettings`.
+fn pdf_paper_dimensions_inches(format: Option<&str>) -> (f64, f64) {
+    match format
+        .map(|value| value.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("letter") => (8.5, 11.0),
+        Some("legal") => (8.5, 14.0),
+        Some("tabloid") => (11.0, 17.0),
+        Some("ledger") => (17.0, 11.0),
+        Some("a3") => (11.69, 16.54),
+        Some("a4") => (8.27, 11.69),
+        Some("a5") => (5.83, 8.27),
+        Some("a6") => (4.13, 5.83),
+        _ => (0.0, 0.0),
+    }
+}
+
+fn pdf_print_settings(options: Option<&PrintPdfOptions>) -> PdfPrintSettings {
+    let options = options.cloned().unwrap_or_default();
+    let (paper_width, paper_height) = pdf_paper_dimensions_inches(options.format.as_deref());
+    PdfPrintSettings {
+        landscape: options.landscape as _,
+        print_background: options.print_background as _,
+        paper_width,
+        paper_height,
+        ..Default::default()
+    }
+}
+
+pub(super) fn print_pdf(tab: &str, path: &str, options: Option<&PrintPdfOptions>) {
     let Some(host) = host_of(tab) else {
         emit(Event::PdfDone {
             tab: tab.to_string(),
@@ -215,10 +246,7 @@ pub(super) fn print_pdf(tab: &str, path: &str) {
         });
         return;
     };
-    let settings = PdfPrintSettings {
-        print_background: 1,
-        ..Default::default()
-    };
+    let settings = pdf_print_settings(options);
     let mut callback = PdfDone::new(tab.to_string());
     host.print_to_pdf(
         Some(&CefString::from(path)),
@@ -537,5 +565,28 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn pdf_print_settings_map_format_landscape_and_background_options() {
+        let default_settings = pdf_print_settings(None);
+        assert_eq!(default_settings.landscape, 0);
+        assert_eq!(default_settings.print_background, 1);
+        assert_eq!(default_settings.paper_width, 0.0);
+        assert_eq!(default_settings.paper_height, 0.0);
+
+        let a4_landscape = pdf_print_settings(Some(&PrintPdfOptions {
+            format: Some("A4".into()),
+            landscape: true,
+            print_background: false,
+        }));
+        assert_eq!(a4_landscape.landscape, 1);
+        assert_eq!(a4_landscape.print_background, 0);
+        assert!((a4_landscape.paper_width - 8.27).abs() < 1e-6);
+        assert!((a4_landscape.paper_height - 11.69).abs() < 1e-6);
+
+        assert_eq!(pdf_paper_dimensions_inches(Some("letter")), (8.5, 11.0));
+        assert_eq!(pdf_paper_dimensions_inches(Some("LEGAL")), (8.5, 14.0));
+        assert_eq!(pdf_paper_dimensions_inches(Some("unknown")), (0.0, 0.0));
     }
 }

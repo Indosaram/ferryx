@@ -313,6 +313,7 @@ pub async fn create_cef_browser_session<R: tauri::Runtime>(
         Ok(state) => state,
         Err(error) => {
             crate::browser::popup::unlink(&browser_id);
+            crate::ipc_browser_parity::unbind_tab_sub_profile(&browser_id);
             discard_failed_session(manager, &browser_id);
             return Err(BrowserError::CreateFailed(error.to_string()).into());
         }
@@ -322,6 +323,7 @@ pub async fn create_cef_browser_session<R: tauri::Runtime>(
         open_cef_tab(app, manager, &state, engine_dir, url.clone(), host_window).await
     {
         crate::browser::popup::unlink(&browser_id);
+        crate::ipc_browser_parity::unbind_tab_sub_profile(&browser_id);
         discard_failed_session(manager, &browser_id);
         return Err(error);
     }
@@ -413,13 +415,16 @@ async fn open_cef_tab<R: tauri::Runtime>(
         );
     }
     let lock_profile = profile.clone();
+    let app_for_adblock = app.clone();
+    let sub_profile = crate::ipc_browser_parity::sub_profile_for_tab(&browser_id);
     let open = ferryx_foundation::blocking::run_blocking(move || {
+        crate::ipc_browser_parity::sync_adblock_profile(&app_for_adblock, &profile);
         let launch = cef_engine::EngineLaunch {
             engine_dir: &engine_dir,
             cache_dir: cache_dir.as_deref(),
             parent,
         };
-        cef_engine::open(
+        cef_engine::open_with_sub_profile(
             &launch,
             &profile,
             sink,
@@ -429,6 +434,7 @@ async fn open_cef_tab<R: tauri::Runtime>(
             visible,
             session_sequence,
             &open_request,
+            sub_profile,
         )
         .map_err(IpcError::from)
     });
@@ -5123,6 +5129,7 @@ pub async fn close_browser_session<R: tauri::Runtime>(
     );
     crate::browser::sign_in_handoff::untrack(browser_id);
     crate::ipc_browser_library::forget_tab(browser_id);
+    crate::ipc_browser_parity::unbind_tab_sub_profile(browser_id);
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
     if crate::browser::cef_engine::close(browser_id) {
         crate::browser::popup::forget_opener(browser_id);

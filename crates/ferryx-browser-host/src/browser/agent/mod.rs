@@ -37,6 +37,7 @@ pub use ferryx_browser::browser::agent::protocol;
 pub use ferryx_browser::browser::agent::redact;
 pub mod repl;
 pub mod runtime;
+pub mod secrets;
 pub mod wire;
 
 pub use crate::remote::browser_agent_ws_proto::{

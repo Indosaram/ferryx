@@ -31,6 +31,8 @@ use ferryx_foundation::ipc_error::IpcError;
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// A screenshot of a large page can take longer than a script.
 const CAPTURE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Rendering a multi-page PDF can take longer than a screenshot.
+const PDF_TIMEOUT: Duration = Duration::from_secs(30);
 
 async fn call(browser_id: &str, method: &str, params: Value) -> Result<Value, BrowserError> {
     cef_engine::devtools(browser_id, method, params, CALL_TIMEOUT).await
@@ -784,24 +786,89 @@ pub async fn click_point(
     Ok(())
 }
 
+/// Options for enhanced CDP PNG screenshots (`full_page`, element `reference`, `annotated`).
+#[derive(Debug, Clone, Default)]
+pub struct CaptureOptions {
+    pub full_page: bool,
+    pub reference: Option<String>,
+    pub expect: Option<String>,
+    pub expected_origin: Option<String>,
+    pub annotated: bool,
+}
+
 /// A PNG of the tab's visible page. A hidden tab is the typed `tab_hidden` refusal at once, on
 /// every OS: Chromium paints nothing for it (windowed or off screen), so `Page.captureScreenshot`
 /// would wait out the full timeout and fail untyped (task-30, Windows GUI QA r3), and showing
 /// the tab to capture it would put it over the one the user sees. The WebView2 capture refuses
 /// a hidden controller the same way (`agent::platform::windows::capture_gate`).
 pub async fn capture(browser_id: &str) -> Result<BrowserSnapshot, BrowserError> {
+    capture_with_options(browser_id, CaptureOptions::default()).await
+}
+
+/// Captures a PNG of the tab with optional `full_page`, element `reference` clip, and temporary
+/// `annotated` ref badge overlays (which are ALWAYS removed before returning, even on failure).
+pub async fn capture_with_options(
+    browser_id: &str,
+    options: CaptureOptions,
+) -> Result<BrowserSnapshot, BrowserError> {
     if !on_screen(browser_id).await {
         return Err(BrowserError::AutomationUnsupported(
             super::limits::AutomationLimit::TabHidden,
         ));
     }
-    let result = cef_engine::devtools(
+    let clip = if let Some(reference) = options.reference.as_deref() {
+        let rect = super::cdp_automation::rect_for_ref(
+            browser_id,
+            reference,
+            options.expect.as_deref(),
+        )
+        .await?;
+        if let Some(expected_origin) = options.expected_origin.as_deref() {
+            let live_origin = super::authority::Origin::parse(&rect.url)
+                .map(|origin| origin.as_str().to_string())
+                .ok();
+            let expected = super::authority::Origin::parse(expected_origin)
+                .map(|origin| origin.as_str().to_string())
+                .ok();
+            if live_origin != expected {
+                return Err(BrowserError::AutomationSnapshotStale);
+            }
+        }
+        Some(cdp::ScreenshotClip {
+            x: rect.page_x,
+            y: rect.page_y,
+            width: rect.width,
+            height: rect.height,
+            scale: 1.0,
+        })
+    } else {
+        None
+    };
+
+    if options.annotated {
+        let raw = eval_isolated(
+            browser_id,
+            &observe::annotate_script(true, options.full_page),
+        )
+        .await?;
+        let _ = observe::parse_annotate(&raw)?;
+    }
+
+    let params = cdp::screenshot_params_with_options(options.full_page, clip);
+    let capture_result = cef_engine::devtools(
         browser_id,
         "Page.captureScreenshot",
-        cdp::screenshot_params(),
+        params,
         CAPTURE_TIMEOUT,
     )
-    .await?;
+    .await;
+
+    // ALWAYS remove the ref overlay container even if captureScreenshot failed or timed out.
+    if options.annotated {
+        let _ = eval_isolated(browser_id, &observe::clear_annotations_script(true)).await;
+    }
+
+    let result = capture_result?;
     let (bytes, width, height) = cdp::screenshot_png(&result)?;
     Ok(BrowserSnapshot::new(
         bytes,
@@ -837,6 +904,68 @@ pub async fn capture_clipped(
         width,
         height,
     ))
+}
+
+/// Prints the tab to a PDF via CDP `Page.printToPDF` and returns the decoded PDF bytes.
+pub async fn print_to_pdf(
+    browser_id: &str,
+    format: Option<&str>,
+    landscape: bool,
+    print_background: bool,
+) -> Result<Vec<u8>, BrowserError> {
+    let params = cdp::print_to_pdf_params(format, landscape, print_background)?;
+    let result = cef_engine::devtools(browser_id, "Page.printToPDF", params, PDF_TIMEOUT).await?;
+    cdp::decode_pdf_result(&result)
+}
+
+/// Fills or types a resolved RAM-only secret strictly inside the tab's isolated world,
+/// scrubbing any error so the secret never leaks into logs, replies, or errors.
+pub async fn secret_fill(
+    browser_id: &str,
+    reference: Option<&str>,
+    expect: Option<&str>,
+    mode: crate::browser_cli::SecretFillMode,
+    secret_value: &str,
+) -> Result<(), BrowserError> {
+    if let Some(reference) = reference {
+        let expect = expect.ok_or(BrowserError::AutomationSnapshotStale)?;
+        if let (Some(key), inner) = observe::split_frame_ref(reference) {
+            return super::cdp_automation::secret_fill_in_frame(
+                browser_id,
+                key,
+                inner,
+                expect,
+                mode,
+                secret_value,
+            )
+            .await;
+        }
+        let script = match mode {
+            crate::browser_cli::SecretFillMode::Fill => {
+                observe::secret_fill_script(reference, expect, secret_value)
+            }
+            crate::browser_cli::SecretFillMode::Type => {
+                observe::secret_type_script(reference, expect, secret_value)
+            }
+        };
+        recheck_act(browser_id)?;
+        let raw = eval_isolated(browser_id, script.as_str())
+            .await
+            .map_err(|err| super::secrets::scrub_browser_error(err, secret_value))?;
+        return observe::parse_act(&raw)
+            .map_err(|err| super::secrets::scrub_browser_error(err, secret_value));
+    }
+    if mode != crate::browser_cli::SecretFillMode::Type {
+        return Err(BrowserError::AutomationFailed(
+            "secret fill requires an observed element ref".into(),
+        ));
+    }
+    let script = observe::secret_type_focused_script(secret_value);
+    recheck_act(browser_id)?;
+    let raw = eval_isolated(browser_id, script.as_str())
+        .await
+        .map_err(|err| super::secrets::scrub_browser_error(err, secret_value))?;
+    observe::parse_act(&raw).map_err(|err| super::secrets::scrub_browser_error(err, secret_value))
 }
 
 /// Resolves an observed `<input type="file">` in the isolated world and attaches `staged_path`
@@ -2656,5 +2785,93 @@ mod tests {
             cdp.methods().len(),
             elapsed.as_secs_f64() * 1000.0
         );
+    }
+
+    #[tokio::test]
+    async fn annotated_screenshot_always_clears_overlay_even_when_capture_fails() {
+        let cdp = FakeCdp::start("annotated-cleanup", |method, params| {
+            if let Some(reply) = world(method, 7) {
+                return reply;
+            }
+            match method {
+                "Runtime.evaluate" => {
+                    let op = params["expression"]
+                        .as_str()
+                        .map(observe_payload)
+                        .and_then(|p| p["op"].as_str().map(str::to_string));
+                    match op.as_deref() {
+                        Some("annotate") => evaluated(json!({ "ok": true, "count": 3 })),
+                        Some("clearAnnotations") => evaluated(json!({ "ok": true })),
+                        other => Reply::Fail(Box::leak(
+                            format!("unexpected op {other:?}").into_boxed_str(),
+                        )),
+                    }
+                }
+                "Page.captureScreenshot" => Reply::Fail("gpu compositor lost"),
+                _ => Reply::Ok(json!({})),
+            }
+        });
+        assert!(cef_engine::set_visible(&cdp.tab, true));
+        let err = capture_with_options(
+            &cdp.tab,
+            CaptureOptions {
+                full_page: true,
+                annotated: true,
+                ..CaptureOptions::default()
+            },
+        )
+        .await
+        .expect_err("capture failure surfaces");
+        assert!(matches!(err, BrowserError::AutomationFailed(_)));
+        let ops: Vec<Option<String>> = cdp
+            .calls()
+            .into_iter()
+            .filter(|(m, _)| m == "Runtime.evaluate")
+            .map(|(_, p)| {
+                p["expression"]
+                    .as_str()
+                    .map(observe_payload)
+                    .and_then(|v| v["op"].as_str().map(str::to_string))
+            })
+            .collect();
+        assert_eq!(
+            ops,
+            vec![Some("annotate".into()), Some("clearAnnotations".into())],
+            "overlay must always be removed after capture failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn print_to_pdf_and_secret_fill_scrub_errors() {
+        use base64::Engine as _;
+        let sample_pdf = b"%PDF-1.7\n%hello\n".to_vec();
+        let encoded_pdf = base64::engine::general_purpose::STANDARD.encode(&sample_pdf);
+        let cdp = FakeCdp::start("pdf-and-secret", move |method, _params| {
+            if let Some(reply) = world(method, 9) {
+                return reply;
+            }
+            match method {
+                "Page.printToPDF" => Reply::Ok(json!({ "data": encoded_pdf })),
+                "Runtime.evaluate" => Reply::Fail("script threw with top-secret-xyz"),
+                _ => Reply::Ok(json!({})),
+            }
+        });
+        let bytes = print_to_pdf(&cdp.tab, Some("A4"), true, false)
+            .await
+            .expect("pdf bytes");
+        assert_eq!(bytes, sample_pdf);
+
+        let err = secret_fill(
+            &cdp.tab,
+            Some("d1.1"),
+            Some("input\ntextbox\n"),
+            crate::browser_cli::SecretFillMode::Fill,
+            "top-secret-xyz",
+        )
+        .await
+        .expect_err("failure scrubbed");
+        let msg = err.to_string();
+        assert!(!msg.contains("top-secret-xyz"), "secret leaked: {msg}");
+        assert!(msg.contains("[redacted]"), "{msg}");
     }
 }

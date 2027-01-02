@@ -190,9 +190,153 @@ pub fn key_events(keypress: &crate::browser_input::ParsedKeypress) -> Vec<Value>
     vec![down, up]
 }
 
+/// Viewport clip rectangle for `Page.captureScreenshot`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScreenshotClip {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub scale: f64,
+}
+
 /// `Page.captureScreenshot` params for a PNG of the visible page.
 pub fn screenshot_params() -> Value {
     json!({ "format": "png", "fromSurface": true })
+}
+
+/// `Page.captureScreenshot` params with optional full-page capture and element clip rect.
+pub fn screenshot_params_with_options(full_page: bool, clip: Option<ScreenshotClip>) -> Value {
+    let mut params = screenshot_params();
+    if full_page || clip.is_some() {
+        params["captureBeyondViewport"] = json!(true);
+    }
+    if let Some(clip) = clip {
+        params["clip"] = json!({
+            "x": clip.x.max(0.0),
+            "y": clip.y.max(0.0),
+            "width": clip.width,
+            "height": clip.height,
+            "scale": if clip.scale.is_finite() && clip.scale > 0.0 { clip.scale } else { 1.0 },
+        });
+    }
+    params
+}
+
+/// `Page.printToPDF` params for paper format, orientation, and background printing.
+pub fn print_to_pdf_params(
+    format: Option<&str>,
+    landscape: bool,
+    print_background: bool,
+) -> Result<Value, BrowserError> {
+    let (paper_width, paper_height) = match format
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None | Some("letter") => (8.5, 11.0),
+        Some("a4") => (8.27, 11.69),
+        Some("a3") => (11.69, 16.54),
+        Some("a5") => (5.83, 8.27),
+        Some("legal") => (8.5, 14.0),
+        Some("tabloid") => (11.0, 17.0),
+        Some(other) => {
+            return Err(BrowserError::AutomationFailed(format!(
+                "unsupported PDF format `{other}`: use Letter, A4, A3, A5, Legal, or Tabloid"
+            )));
+        }
+    };
+    Ok(json!({
+        "landscape": landscape,
+        "printBackground": print_background,
+        "paperWidth": paper_width,
+        "paperHeight": paper_height,
+        "preferCSSPageSize": false,
+        "transferMode": "ReturnAsBase64",
+    }))
+}
+
+/// Decodes a `Page.printToPDF` base64 reply and verifies the PDF magic header.
+pub fn decode_pdf_result(result: &Value) -> Result<Vec<u8>, BrowserError> {
+    use base64::Engine as _;
+    let data = result.get("data").and_then(Value::as_str).ok_or_else(|| {
+        BrowserError::AutomationFailed("Page.printToPDF returned no data".into())
+    })?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|error| BrowserError::AutomationFailed(format!("PDF data: {error}")))?;
+    if !bytes.starts_with(b"%PDF-") {
+        return Err(BrowserError::AutomationFailed(
+            "Page.printToPDF did not return a PDF document".into(),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// `Emulation.setEmulatedMedia` params for CSS media type and media feature overrides.
+pub fn emulate_media_params(
+    media: Option<&str>,
+    color_scheme: Option<&str>,
+    reduced_motion: Option<&str>,
+    reset: bool,
+) -> Result<Value, BrowserError> {
+    if reset {
+        return Ok(json!({ "media": "", "features": [] }));
+    }
+    let normalized_media = match media.map(str::trim).filter(|s| !s.is_empty()) {
+        None => None,
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "screen" => Some("screen"),
+            "print" => Some("print"),
+            "none" | "reset" => Some(""),
+            other => {
+                return Err(BrowserError::AutomationFailed(format!(
+                    "unsupported media type `{other}`: use screen or print"
+                )));
+            }
+        },
+    };
+    let mut features: Vec<Value> = Vec::new();
+    if let Some(raw) = color_scheme.map(str::trim).filter(|s| !s.is_empty()) {
+        let value = match raw.to_ascii_lowercase().as_str() {
+            "light" => "light",
+            "dark" => "dark",
+            "no-preference" => "no-preference",
+            "none" | "auto" | "reset" => "",
+            other => {
+                return Err(BrowserError::AutomationFailed(format!(
+                    "unsupported color-scheme `{other}`: use light, dark, or no-preference"
+                )));
+            }
+        };
+        features.push(json!({ "name": "prefers-color-scheme", "value": value }));
+    }
+    if let Some(raw) = reduced_motion.map(str::trim).filter(|s| !s.is_empty()) {
+        let value = match raw.to_ascii_lowercase().as_str() {
+            "reduce" => "reduce",
+            "no-preference" => "no-preference",
+            "none" | "reset" => "",
+            other => {
+                return Err(BrowserError::AutomationFailed(format!(
+                    "unsupported reduced-motion `{other}`: use reduce or no-preference"
+                )));
+            }
+        };
+        features.push(json!({ "name": "prefers-reduced-motion", "value": value }));
+    }
+    if normalized_media.is_none() && features.is_empty() {
+        return Err(BrowserError::AutomationFailed(
+            "emulate-media requires at least one of media, color-scheme, reduced-motion, or reset"
+                .into(),
+        ));
+    }
+    let mut params = serde_json::Map::new();
+    if let Some(media) = normalized_media {
+        params.insert("media".into(), json!(media));
+    }
+    params.insert("features".into(), json!(features));
+    Ok(Value::Object(params))
 }
 
 /// `Page.captureScreenshot` params for a fast direct JPEG of the visible page.
@@ -1240,5 +1384,50 @@ mod tests {
             height: 20.0,
         })
         .is_err());
+    }
+
+    #[test]
+    fn screenshot_options_pdf_and_emulate_media_params_build_and_validate() {
+        use base64::Engine as _;
+
+        let full = screenshot_params_with_options(true, None);
+        assert_eq!(full["captureBeyondViewport"], true);
+        assert!(full.get("clip").is_none());
+
+        let clipped = screenshot_params_with_options(
+            false,
+            Some(ScreenshotClip {
+                x: -4.0,
+                y: 12.5,
+                width: 200.0,
+                height: 80.0,
+                scale: 1.0,
+            }),
+        );
+        assert_eq!(clipped["captureBeyondViewport"], true);
+        assert_eq!(clipped["clip"]["x"], 0.0);
+        assert_eq!(clipped["clip"]["y"], 12.5);
+        assert_eq!(clipped["clip"]["scale"], 1.0);
+
+        let pdf = print_to_pdf_params(Some("A4"), true, false).expect("A4 valid");
+        assert_eq!(pdf["landscape"], true);
+        assert_eq!(pdf["printBackground"], false);
+        assert_eq!(pdf["paperWidth"], 8.27);
+        assert!(print_to_pdf_params(Some("B99"), false, true).is_err());
+
+        let raw_pdf = b"%PDF-1.4\n%test\n".to_vec();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&raw_pdf);
+        assert_eq!(decode_pdf_result(&json!({ "data": encoded })).unwrap(), raw_pdf);
+        assert!(decode_pdf_result(&json!({ "data": "aGVsbG8=" })).is_err());
+
+        let media = emulate_media_params(Some("print"), Some("dark"), Some("reduce"), false)
+            .expect("valid media");
+        assert_eq!(media["media"], "print");
+        assert_eq!(media["features"].as_array().unwrap().len(), 2);
+        let reset = emulate_media_params(None, None, None, true).expect("reset valid");
+        assert_eq!(reset["media"], "");
+        assert!(reset["features"].as_array().unwrap().is_empty());
+        assert!(emulate_media_params(Some("vr"), None, None, false).is_err());
+        assert!(emulate_media_params(None, None, None, false).is_err());
     }
 }

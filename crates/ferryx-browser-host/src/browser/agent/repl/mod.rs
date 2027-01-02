@@ -194,7 +194,15 @@ impl<'t, T: Transport> Session<'t, T> {
             }
             Command::Observe { mode } => {
                 let browser_id = self.target("observe")?;
-                let result = self.send(R::Snapshot { browser_id }).await?;
+                let result = self
+                    .send(R::Snapshot {
+                        browser_id,
+                        diff: false,
+                        selector: None,
+                        reference: None,
+                        show_hidden: false,
+                    })
+                    .await?;
                 let snapshot: BrowserAutomationSnapshot =
                     serde_json::from_value(result["snapshot"].clone())
                         .map_err(|_| invalid_answer("the observe answer is not a snapshot"))?;

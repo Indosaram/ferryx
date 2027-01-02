@@ -258,6 +258,18 @@ tokio::task_local! {
     pub static ADMITTED_CONTROLLER: ControllerId;
 }
 
+tokio::task_local! {
+    /// True while executing a request forwarded from a remote machine over `/api/v1/browser/agent`
+    /// or `DaemonAgentForward`. Remote requests never fall back to the shared `"local"` secret
+    /// store namespace.
+    pub static REMOTE_FORWARDED_REQUEST: bool;
+}
+
+/// True when running inside a remote-forwarded browser agent execution scope.
+pub fn is_remote_forwarded() -> bool {
+    REMOTE_FORWARDED_REQUEST.try_with(|v| *v).unwrap_or(false)
+}
+
 /// Whether the running request may reach a frame whose document is `url` with `scope`.
 ///
 /// The tab's origin grant was checked at admission through the policy; an embedded frame of
@@ -1161,12 +1173,20 @@ pub struct Admitted {
 
 /// The controller session and tab lease an act was admitted under.
 
-pub fn recheck_read_grant(url: &str) -> Result<(), IpcError> {
-    if let Ok(controller) = ADMITTED_CONTROLLER.try_with(|id| *id) {
+/// Rechecks that the admitted controller holds `scope` on `url`'s origin.
+pub fn recheck_origin_grant(url: &str, scope: GrantScope, tool: ToolId) -> Result<(), IpcError> {
+    let controller = ADMITTED_CONTROLLER
+        .try_with(|id| *id)
+        .ok()
+        .or_else(|| ACT_FENCE.try_with(|fence| fence.controller).ok());
+    if let Some(controller) = controller {
+        if url.trim().eq_ignore_ascii_case("about:blank") && scope != GrantScope::Eval {
+            return Ok(());
+        }
         let service = SERVICE.lock();
-        if !service.state.has_grant(&controller, url, GrantScope::Read) {
+        if !service.state.has_grant(&controller, url, scope) {
             return Err(IpcError::from(AuthorityError::Forbidden {
-                tool: Some(ToolId::Read),
+                tool: Some(tool),
                 reason: "no grant for this tab's origin and scope; request one and have the desktop user approve it",
             }));
         }
@@ -1174,16 +1194,27 @@ pub fn recheck_read_grant(url: &str) -> Result<(), IpcError> {
     Ok(())
 }
 
-fn tab_url(host: &dyn BrowserAgentHost, target: &Target) -> Option<(String, String)> {
+pub fn recheck_read_grant(url: &str) -> Result<(), IpcError> {
+    recheck_origin_grant(url, GrantScope::Read, ToolId::Read)
+}
+
+fn tab_facts_info(host: &dyn BrowserAgentHost, target: &Target) -> Option<(String, String, bool)> {
     match target {
         Target::Browser(browser_id) => host
-            .tab_url(browser_id)
-            .map(|url| (browser_id.clone(), url)),
+            .resolve_tab(browser_id)
+            .map(|tab| (browser_id.clone(), tab.url, tab.is_private))
+            .or_else(|| host.tab_url(browser_id).map(|url| (browser_id.clone(), url, false))),
         Target::TabIndex(index) => host
             .list_tabs()
             .into_iter()
             .nth(index.saturating_sub(1))
-            .map(|session| (session.browser_id, session.url)),
+            .map(|session| {
+                (
+                    session.browser_id,
+                    session.url,
+                    session.profile_id.is_private(),
+                )
+            }),
         Target::Global | Target::Unspecified | Target::Download(_) => None,
     }
 }
@@ -1279,12 +1310,78 @@ pub const fn tool_requires_remote_approval(tool: ToolId) -> bool {
             | ToolId::VaultRequestUse
             | ToolId::VaultFill
             | ToolId::VaultTotp
+            | ToolId::VaultGeneratePassword
     )
 }
 
-/// Whether `request` (classified as `tool`) requires explicit per-call user approval.
+/// Whether `raw_path` is lexically confined to a direct file with extension `ext` inside
+/// `<root>/<subdir>/<file>.<ext>` (no `..` traversal or nested subdirectories).
+fn is_confined_agent_output_path(root: Option<PathBuf>, raw_path: &str, ext: &str) -> bool {
+    let Some(root) = root else {
+        return false;
+    };
+    let path = Path::new(raw_path.trim());
+    if !path.is_absolute() {
+        return false;
+    }
+    let Ok(rest) = path.strip_prefix(&root) else {
+        return false;
+    };
+    let mut comps = rest.components();
+    matches!(
+        (comps.next(), comps.next(), comps.next()),
+        (
+            Some(std::path::Component::Normal(_)),
+            Some(std::path::Component::Normal(_)),
+            None
+        )
+    ) && path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+}
+
+/// Whether `request` (classified as `tool`) requires explicit per-call user approval over
+/// `/api/v1/browser/agent`.
 pub fn request_requires_remote_approval(request: &BrowserCliRequest, tool: ToolId) -> bool {
-    tool_requires_remote_approval(tool) || matches!(request, BrowserCliRequest::DropFiles { .. })
+    if tool_requires_remote_approval(tool) || matches!(request, BrowserCliRequest::DropFiles { .. })
+    {
+        return true;
+    }
+    match request {
+        BrowserCliRequest::Screenshot { out_path, .. } => {
+            let trimmed = out_path.trim();
+            !trimmed.is_empty()
+                && !is_confined_agent_output_path(
+                    super::authority::agent_screenshot_root(),
+                    trimmed,
+                    "png",
+                )
+        }
+        BrowserCliRequest::Pdf { out_path, .. } => match out_path.as_deref().map(str::trim) {
+            None | Some("") => false,
+            Some(custom) => !is_confined_agent_output_path(
+                super::authority::agent_pdf_root(),
+                custom,
+                "pdf",
+            ),
+        },
+        BrowserCliRequest::Batch { steps, .. } => steps.iter().any(|step| match step {
+            crate::browser_cli::BatchStep::Screenshot {
+                out_path: Some(p), ..
+            } => {
+                let trimmed = p.trim();
+                !trimmed.is_empty()
+                    && !is_confined_agent_output_path(
+                        super::authority::agent_screenshot_root(),
+                        trimmed,
+                        "png",
+                    )
+            }
+            _ => false,
+        }),
+        _ => false,
+    }
 }
 
 /// Secret-free controller identity and granted scopes verified on the calling machine before
@@ -1403,10 +1500,12 @@ fn decide(
     let Caller::Principal(principal) = caller else {
         return Ok(Admitted::default());
     };
-    let tab = tab_url(host, &classification.target);
-    let facts = tab
-        .as_ref()
-        .map(|(browser_id, url)| TabFacts { browser_id, url });
+    let tab = tab_facts_info(host, &classification.target);
+    let facts = tab.as_ref().map(|(browser_id, url, is_private)| TabFacts {
+        browser_id,
+        url,
+        is_private: *is_private,
+    });
     let spent = state.enforce(principal, &authorization, facts, Instant::now())?;
     let Principal::LocalController { id, .. } = principal else {
         return Ok(Admitted::default());
@@ -1416,7 +1515,9 @@ fn decide(
     {
         let record = crate::browser::download::get_download(download);
         may_cancel_download(state, id, record.as_ref(), |browser_id| {
-            host.tab_url(browser_id)
+            host.resolve_tab(browser_id)
+                .filter(|tab| !tab.is_private)
+                .map(|tab| tab.url)
         })?;
     }
     Ok(Admitted {
@@ -1428,7 +1529,7 @@ fn decide(
             state,
             principal,
             &authorization,
-            tab.as_ref().map(|(browser_id, _)| browser_id.as_str()),
+            tab.as_ref().map(|(browser_id, _, _)| browser_id.as_str()),
         ),
         resolved_tab: None,
         controller: Some(*id),
@@ -1499,7 +1600,16 @@ fn visible_sessions(
 ) -> Vec<BrowserSessionSummary> {
     sessions
         .into_iter()
-        .filter(|session| state.may_list(controller, &session.browser_id, &session.url))
+        .filter(|session| {
+            state.may_list_tab(
+                controller,
+                TabFacts {
+                    browser_id: &session.browser_id,
+                    url: &session.url,
+                    is_private: session.profile_id.is_private(),
+                },
+            )
+        })
         .collect()
 }
 
@@ -1509,7 +1619,16 @@ pub fn visible_identified(
     controller: &ControllerId,
     browser: Option<BrowserSessionSummary>,
 ) -> Option<BrowserSessionSummary> {
-    browser.filter(|session| state.may_list(controller, &session.browser_id, &session.url))
+    browser.filter(|session| {
+        state.may_list_tab(
+            controller,
+            TabFacts {
+                browser_id: &session.browser_id,
+                url: &session.url,
+                is_private: session.profile_id.is_private(),
+            },
+        )
+    })
 }
 
 #[doc(hidden)]
@@ -1525,7 +1644,7 @@ pub fn visible_downloads(
         .collect()
 }
 
-/// Limits listings (tabs, the identified tab, downloads) to what the controller may see.
+/// Limits listings (tabs, the identified tab, downloads, profiles) to what the controller may see.
 pub fn filter_response(
     listing: Option<ControllerId>,
     host: &dyn BrowserAgentHost,
@@ -1545,8 +1664,13 @@ pub fn filter_response(
         },
         BrowserCliResponse::Downloads { downloads } => BrowserCliResponse::Downloads {
             downloads: visible_downloads(state, &controller, downloads, |browser_id| {
-                host.tab_url(browser_id)
+                host.resolve_tab(browser_id)
+                    .filter(|tab| !tab.is_private)
+                    .map(|tab| tab.url)
             }),
+        },
+        BrowserCliResponse::Profiles { profiles } => BrowserCliResponse::Profiles {
+            profiles: profiles.into_iter().filter(|p| !p.is_private).collect(),
         },
         other => other,
     }
@@ -1708,7 +1832,7 @@ pub async fn revoke_self(
     auth: &ControllerAuth,
 ) -> Result<(), IpcError> {
     ensure_loaded_for_host(host).await?;
-    let leased_tabs = {
+    let (controller_id, leased_tabs) = {
         let mut service = SERVICE.lock();
         let Principal::LocalController { id, .. } =
             service.state.authenticate(&auth.id, &auth.secret)?
@@ -1717,8 +1841,9 @@ pub async fn revoke_self(
         };
         let leased_tabs = service.state.leased_tabs(&id);
         service.state.revoke(&id, Instant::now());
-        leased_tabs
+        (id, leased_tabs)
     };
+    super::secrets::SECRET_STORE.clear(&controller_id.to_string(), None);
     // After the guard drops: `cleanup_upload_staging` takes the staging lock.
     for browser_id in &leased_tabs {
         cleanup_tab_upload_staging(browser_id);
@@ -1845,12 +1970,498 @@ pub fn execute_tab_lease(
     }
 }
 
-/// Forgets a closed tab's lease and reclaim mark.
+/// Forgets a closed tab's lease, reclaim mark, upload staging, and cached snapshot baseline.
 pub fn tab_closed(browser_id: &str) {
     SERVICE.lock().state.release_tab(browser_id);
     CREDENTIAL_GRANTS.bump_generation();
     cleanup_tab_upload_staging(browser_id);
+    forget_tab_snapshots(browser_id);
     notify_lease_change_observer();
+}
+
+/// Stable per-controller key for RAM-only caches (`ADMITTED_CONTROLLER` UUID or `"local"`).
+pub fn current_controller_key() -> String {
+    ADMITTED_CONTROLLER
+        .try_with(|id| id.to_string())
+        .ok()
+        .or_else(|| ACT_FENCE.try_with(|fence| fence.controller.to_string()).ok())
+        .unwrap_or_else(|| "local".to_string())
+}
+
+/// Resolves the RAM-only secret store controller namespace.
+///
+/// Secrets are strictly local-machine only: remote-forwarded requests (`REMOTE_FORWARDED_REQUEST`)
+/// NEVER fall back to the shared `"local"` namespace and are always refused. When pairing is
+/// required and no admitted local controller is in scope, refuses rather than falling back to
+/// `"local"`.
+pub fn secret_controller_key() -> Result<String, IpcError> {
+    if is_remote_forwarded() {
+        return Err(IpcError::new(
+            IpcErrorCode::Custom(super::protocol::BROWSER_FORBIDDEN.into()),
+            "RAM-only secrets are strictly local-machine only and are not permitted over remote forwarding",
+        ));
+    }
+    if let Some(id) = ADMITTED_CONTROLLER
+        .try_with(|id| id.to_string())
+        .ok()
+        .or_else(|| ACT_FENCE.try_with(|fence| fence.controller.to_string()).ok())
+    {
+        return Ok(id);
+    }
+    if SERVICE.lock().settings.require_pairing {
+        return Err(AuthorityError::PairingRequired.into());
+    }
+    Ok("local".to_string())
+}
+
+/// Refuses secret fill/type if the calling controller holds an `eval` grant on `url`'s origin
+/// (enforcing the `eval_blocks_vault` invariant so an agent with `eval` cannot read a filled
+/// secret back from page world).
+pub fn check_eval_blocks_secret(url: &str) -> Result<(), IpcError> {
+    let controller = ADMITTED_CONTROLLER
+        .try_with(|id| *id)
+        .ok()
+        .or_else(|| ACT_FENCE.try_with(|fence| fence.controller).ok());
+    if let Some(controller) = controller {
+        let service = SERVICE.lock();
+        if service.state.eval_blocks_vault(&controller, url) {
+            return Err(IpcError::new(
+                IpcErrorCode::Custom("BROWSER_CREDENTIAL_BLOCKED".into()),
+                "this controller holds an eval grant on this origin, so a secret could be read back after filling; revoke the eval grant to use secret fill",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Re-authorizes one sub-step inside a `browser.batch` against the live tab URL, active lease
+/// fence, and controller policy — guaranteeing a batch step can never bypass origin grants,
+/// eval gates, file capabilities, or lease fencing.
+pub fn authorize_batch_step(
+    host: &dyn BrowserAgentHost,
+    browser_id: &str,
+    sub_request: &BrowserCliRequest,
+) -> Result<Option<SpentCapability>, IpcError> {
+    authorize_batch_step_with_url(host, browser_id, sub_request, None)
+}
+
+/// Like [`authorize_batch_step`], but authorizes against `live_url_override` (queried directly
+/// from the live frame via `location.href`) when available so redirects after a previous step
+/// cannot use a stale manager URL.
+pub fn authorize_batch_step_with_url(
+    host: &dyn BrowserAgentHost,
+    browser_id: &str,
+    sub_request: &BrowserCliRequest,
+    live_url_override: Option<&str>,
+) -> Result<Option<SpentCapability>, IpcError> {
+    recheck_act(browser_id)?;
+    let classification = classify_cli(sub_request)?;
+    let controller = ADMITTED_CONTROLLER
+        .try_with(|id| *id)
+        .ok()
+        .or_else(|| ACT_FENCE.try_with(|fence| fence.controller).ok());
+    let Some(controller_id) = controller else {
+        return Ok(None);
+    };
+    let mut service = SERVICE.lock();
+    let session_epoch = match service.state.standing(&controller_id) {
+        ControllerStanding::Active { session_epoch } => session_epoch,
+        ControllerStanding::Revoked => {
+            return Err(AuthorityError::Revoked {
+                controller: controller_id,
+            }
+            .into());
+        }
+        ControllerStanding::Unpaired => return Err(AuthorityError::PairingRequired.into()),
+    };
+    let principal = Principal::LocalController {
+        id: controller_id,
+        session_epoch,
+    };
+    let authorization = {
+        let ctx = PolicyContext {
+            controllers: &service.state,
+            platform: Platform::current(),
+        };
+        authorize(&Caller::Principal(principal.clone()), &classification, &ctx)?
+    };
+    let tab = tab_facts_info(host, &classification.target);
+    let facts = tab.as_ref().map(|(bid, url, is_private)| TabFacts {
+        browser_id: bid,
+        url: live_url_override
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .unwrap_or(url.as_str()),
+        is_private: *is_private,
+    });
+    let spent = service
+        .state
+        .enforce(&principal, &authorization, facts, Instant::now())?;
+    Ok(spent)
+}
+
+/// Handles `SecretSet`, `SecretList`, and `SecretClear` against the process-wide RAM-only
+/// [`super::secrets::SECRET_STORE`] scoped to the current local controller.
+pub fn execute_secret_management(request: BrowserCliRequest) -> Result<BrowserCliResponse, BrowserCliRequest> {
+    let controller = match secret_controller_key() {
+        Ok(key) => key,
+        Err(error) => {
+            return Ok(super::host::error_to_cli_response(error));
+        }
+    };
+    match request {
+        BrowserCliRequest::SecretSet { name, value } => {
+            match super::secrets::SECRET_STORE.set(&controller, &name, value.into_zeroizing()) {
+                Ok(secret) => Ok(BrowserCliResponse::SecretStored { secret }),
+                Err(message) => Ok(BrowserCliResponse::Error {
+                    code: super::protocol::BROWSER_CLI_REQUEST_INVALID.into(),
+                    message,
+                    details: None,
+                }),
+            }
+        }
+        BrowserCliRequest::SecretList => Ok(BrowserCliResponse::SecretList {
+            secrets: super::secrets::SECRET_STORE.list(&controller),
+        }),
+        BrowserCliRequest::SecretClear { name } => Ok(BrowserCliResponse::SecretCleared {
+            cleared: super::secrets::SECRET_STORE.clear(&controller, name.as_deref()),
+        }),
+        other => Err(other),
+    }
+}
+
+/// Generates a strong password or passphrase using `ferryx_browser::browser::vault::generator`.
+/// When `store_as` is `Some(name)`, stores the generated password directly in the calling
+/// controller's RAM-only [`super::secrets::SECRET_STORE`] without returning the plaintext value.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_vault_password_reply(
+    length: Option<u32>,
+    mode: Option<String>,
+    include_lowercase: Option<bool>,
+    include_uppercase: Option<bool>,
+    include_digits: Option<bool>,
+    include_symbols: Option<bool>,
+    avoid_ambiguous: Option<bool>,
+    word_count: Option<u32>,
+    separator: Option<String>,
+    capitalize: Option<bool>,
+    include_number: Option<bool>,
+    store_as: Option<String>,
+) -> Result<crate::browser_cli::VaultCliReply, IpcError> {
+    use ferryx_browser::browser::vault::generator::{
+        generate_password, PasswordGeneratorMode, PasswordGeneratorOptions,
+    };
+    let defaults = PasswordGeneratorOptions::default();
+    let mode = match mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        None | Some("password") => PasswordGeneratorMode::Password,
+        Some("passphrase") => PasswordGeneratorMode::Passphrase,
+        Some(other) => {
+            return Err(IpcError::new(
+                IpcErrorCode::InvalidArgument,
+                format!("unknown password generator mode `{other}`: use password or passphrase"),
+            ));
+        }
+    };
+    let opts = PasswordGeneratorOptions {
+        mode,
+        length: length.unwrap_or(defaults.length),
+        include_lowercase: include_lowercase.unwrap_or(defaults.include_lowercase),
+        include_uppercase: include_uppercase.unwrap_or(defaults.include_uppercase),
+        include_digits: include_digits.unwrap_or(defaults.include_digits),
+        include_symbols: include_symbols.unwrap_or(defaults.include_symbols),
+        avoid_ambiguous: avoid_ambiguous.unwrap_or(defaults.avoid_ambiguous),
+        word_count: word_count.unwrap_or(defaults.word_count),
+        separator: separator.unwrap_or(defaults.separator),
+        capitalize: capitalize.unwrap_or(defaults.capitalize),
+        include_number: include_number.unwrap_or(defaults.include_number),
+    };
+    let generated = generate_password(&opts)
+        .map_err(|error| IpcError::new(IpcErrorCode::InvalidArgument, error.to_string()))?;
+    let password = zeroize::Zeroizing::new(generated.password.unwrap_or_default());
+    let entropy_bits = serde_json::Number::from_f64(generated.entropy_bits)
+        .unwrap_or_else(|| serde_json::Number::from(0));
+    if let Some(name) = store_as.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        let controller = secret_controller_key()?;
+        let meta = super::secrets::SECRET_STORE
+            .set(&controller, &name, password)
+            .map_err(|error| IpcError::new(IpcErrorCode::InvalidArgument, error))?;
+        return Ok(crate::browser_cli::VaultCliReply::GeneratePassword {
+            password: None,
+            secret_name: Some(meta.name),
+            strength_score: generated.strength_score,
+            entropy_bits,
+        });
+    }
+    Ok(crate::browser_cli::VaultCliReply::GeneratePassword {
+        password: Some(password.to_string()),
+        secret_name: None,
+        strength_score: generated.strength_score,
+        entropy_bits,
+    })
+}
+
+/// Resolves and confines a PDF output path. When `out_path` is `None`, creates a fresh file
+/// inside `<data>/agent-pdfs/<controller>/<uuid>.pdf`.
+pub fn resolve_pdf_target_path(out_path: Option<&str>) -> Result<PathBuf, IpcError> {
+    let raw = match out_path.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(path) => path.to_string(),
+        None => {
+            let controller = ADMITTED_CONTROLLER.try_with(|id| id.to_string()).ok();
+            super::authority::new_agent_pdf_path(controller.as_deref())
+                .map_err(|error| IpcError::new(IpcErrorCode::IoError, error))?
+        }
+    };
+    let target = resolve_screenshot_path(&raw)?;
+    if let Some(root) = super::authority::agent_pdf_root() {
+        crate::ipc_browser_pure::confine_agent_screenshot(&root, &target)?;
+    }
+    Ok(target)
+}
+
+/// Writes `bytes` atomically to `target` (temp file in parent dir + rename, owner-only on unix).
+pub fn write_atomic_output_file(target: &Path, bytes: &[u8]) -> Result<(), IpcError> {
+    let io = |error: std::io::Error| IpcError::new(IpcErrorCode::IoError, error.to_string());
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(io)?;
+        }
+    }
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("output");
+    let temp = target.with_file_name(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
+    write_private(&temp, bytes).map_err(io)?;
+    std::fs::rename(&temp, target).map_err(|error| {
+        let _ = std::fs::remove_file(&temp);
+        io(error)
+    })
+}
+
+/// Scans `<data>/browser-profiles/` for managed profile directory names (never exposes paths).
+pub fn scan_profile_dir_names(data_dir: &Path) -> Vec<String> {
+    let dir = data_dir.join("browser-profiles");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if crate::browser::BrowserProfileId::from_id(&name).is_some() {
+            names.push(name);
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+// ---------------------------------------------------------------------------------------------
+// Per-(controller, browser_id) snapshot cache & compact SnapshotDiff
+// ---------------------------------------------------------------------------------------------
+
+const MAX_CACHED_SNAPSHOTS: usize = 256;
+
+#[derive(Debug, Clone)]
+struct CachedSnapshot {
+    generation: u64,
+    url: String,
+    title: String,
+    elements: Vec<crate::browser::model::BrowserAutomationElement>,
+    text: Option<String>,
+}
+
+static SNAPSHOT_CACHE: LazyLock<parking_lot::Mutex<HashMap<(String, String), CachedSnapshot>>> =
+    LazyLock::new(Default::default);
+
+/// Drops all cached snapshot baselines for a closed tab.
+pub fn forget_tab_snapshots(browser_id: &str) {
+    SNAPSHOT_CACHE
+        .lock()
+        .retain(|(_, tab_id), _| tab_id != browser_id);
+}
+
+/// Records the latest snapshot baseline for `(current_controller_key(), browser_id)` without
+/// building a diff (so a later `--diff` call has a fresh baseline).
+pub fn record_snapshot_baseline(
+    browser_id: &str,
+    generation: u64,
+    url: &str,
+    title: &str,
+    elements: &[crate::browser::model::BrowserAutomationElement],
+    text: Option<&str>,
+) {
+    let key = (current_controller_key(), browser_id.to_string());
+    let mut cache = SNAPSHOT_CACHE.lock();
+    if !cache.contains_key(&key) && cache.len() >= MAX_CACHED_SNAPSHOTS {
+        if let Some(evict) = cache.keys().next().cloned() {
+            cache.remove(&evict);
+        }
+    }
+    cache.insert(
+        key,
+        CachedSnapshot {
+            generation,
+            url: url.to_string(),
+            title: title.to_string(),
+            elements: elements.to_vec(),
+            text: text.map(str::to_string),
+        },
+    );
+}
+
+/// Computes a compact [`super::protocol::SnapshotDiff`] against the previous snapshot for
+/// `(current_controller_key(), browser_id)` and stores the new snapshot as the next baseline.
+pub fn record_snapshot_and_diff(
+    browser_id: &str,
+    generation: u64,
+    url: &str,
+    title: &str,
+    elements: &[crate::browser::model::BrowserAutomationElement],
+    text: Option<&str>,
+) -> super::protocol::SnapshotDiff {
+    let key = (current_controller_key(), browser_id.to_string());
+    let current = CachedSnapshot {
+        generation,
+        url: url.to_string(),
+        title: title.to_string(),
+        elements: elements.to_vec(),
+        text: text.map(str::to_string),
+    };
+    let previous = {
+        let mut cache = SNAPSHOT_CACHE.lock();
+        if !cache.contains_key(&key) && cache.len() >= MAX_CACHED_SNAPSHOTS {
+            if let Some(evict) = cache.keys().next().cloned() {
+                cache.remove(&evict);
+            }
+        }
+        cache.insert(key, current.clone())
+    };
+    compute_snapshot_diff(previous.as_ref(), &current)
+}
+
+fn compute_snapshot_diff(
+    previous: Option<&CachedSnapshot>,
+    current: &CachedSnapshot,
+) -> super::protocol::SnapshotDiff {
+    use super::protocol::{SnapshotDiff, SnapshotElementChange};
+
+    let Some(prev) = previous else {
+        let added_lines = current
+            .text
+            .as_deref()
+            .map(|t| t.lines().map(str::to_string).collect());
+        return SnapshotDiff {
+            baseline_available: false,
+            previous_generation: None,
+            previous_url: None,
+            url_changed: false,
+            title_changed: false,
+            added: current.elements.clone(),
+            removed: Vec::new(),
+            changed: Vec::new(),
+            unchanged_count: 0,
+            added_lines,
+            removed_lines: current.text.as_ref().map(|_| Vec::new()),
+        };
+    };
+
+    let prev_map: HashMap<&str, &crate::browser::model::BrowserAutomationElement> = prev
+        .elements
+        .iter()
+        .map(|el| (el.reference.as_str(), el))
+        .collect();
+    let mut curr_refs: std::collections::HashSet<&str> =
+        std::collections::HashSet::with_capacity(current.elements.len());
+    let mut added = Vec::new();
+    let mut changed = Vec::new();
+    let mut unchanged_count = 0usize;
+
+    for el in &current.elements {
+        curr_refs.insert(el.reference.as_str());
+        match prev_map.get(el.reference.as_str()) {
+            None => added.push(el.clone()),
+            Some(old) if *old == el => unchanged_count += 1,
+            Some(old) => changed.push(SnapshotElementChange {
+                reference: el.reference.clone(),
+                before: (*old).clone(),
+                after: el.clone(),
+            }),
+        }
+    }
+    let removed: Vec<_> = prev
+        .elements
+        .iter()
+        .filter(|el| !curr_refs.contains(el.reference.as_str()))
+        .cloned()
+        .collect();
+
+    let (added_lines, removed_lines) = match (&prev.text, &current.text) {
+        (Some(old_text), Some(new_text)) => {
+            let mut old_counts: HashMap<&str, usize> = HashMap::new();
+            for line in old_text.lines() {
+                *old_counts.entry(line).or_insert(0) += 1;
+            }
+            let mut added_l = Vec::new();
+            for line in new_text.lines() {
+                if let Some(count) = old_counts.get_mut(line) {
+                    if *count > 0 {
+                        *count -= 1;
+                        continue;
+                    }
+                }
+                added_l.push(line.to_string());
+            }
+            let mut new_counts: HashMap<&str, usize> = HashMap::new();
+            for line in new_text.lines() {
+                *new_counts.entry(line).or_insert(0) += 1;
+            }
+            let mut removed_l = Vec::new();
+            for line in old_text.lines() {
+                if let Some(count) = new_counts.get_mut(line) {
+                    if *count > 0 {
+                        *count -= 1;
+                        continue;
+                    }
+                }
+                removed_l.push(line.to_string());
+            }
+            (Some(added_l), Some(removed_l))
+        }
+        (None, Some(new_text)) => (
+            Some(new_text.lines().map(str::to_string).collect()),
+            Some(Vec::new()),
+        ),
+        _ => (None, None),
+    };
+
+    SnapshotDiff {
+        baseline_available: true,
+        previous_generation: Some(prev.generation),
+        previous_url: Some(prev.url.clone()),
+        url_changed: prev.url != current.url,
+        title_changed: prev.title != current.title,
+        added,
+        removed,
+        changed,
+        unchanged_count,
+        added_lines,
+        removed_lines,
+    }
 }
 
 /// Test seam: runs `f` on the process-wide registry (marked loaded, so a later admission
@@ -1919,6 +2530,7 @@ pub fn admitted_act_fence_for_test(browser_id: &str) -> (ControllerId, ActFence)
         let tab = TabFacts {
             browser_id,
             url: "https://fixture.test/form",
+            is_private: false,
         };
         state
             .enforce(&principal, &authorization, Some(tab), now)
@@ -1934,4 +2546,206 @@ pub fn with_settings_for_test<T>(f: impl FnOnce(&mut AgentSettings) -> T) -> T {
     let mut service = SERVICE.lock();
     service.loaded = true;
     f(&mut service.settings)
+}
+
+#[cfg(test)]
+mod phase1_runtime_tests {
+    use super::*;
+    use crate::browser::model::BrowserAutomationElement;
+    use crate::browser_cli::{BrowserCliRequest, BrowserCliResponse, RedactedSecret, VaultCliReply};
+
+    fn sample_element(reference: &str, name: &str) -> BrowserAutomationElement {
+        BrowserAutomationElement {
+            reference: reference.into(),
+            role: "button".into(),
+            name: name.into(),
+            tag_name: "button".into(),
+            disabled: false,
+            checked: None,
+        }
+    }
+
+    #[test]
+    fn snapshot_diff_tracks_added_removed_changed_lines_and_forgets_on_close() {
+        let tab = format!("diff-tab-{}", uuid::Uuid::new_v4());
+        let first = record_snapshot_and_diff(
+            &tab,
+            1,
+            "https://example.test/a",
+            "Title A",
+            &[sample_element("e1", "Save"), sample_element("e2", "Cancel")],
+            Some("Line 1\nLine 2"),
+        );
+        assert!(!first.baseline_available);
+        assert_eq!(first.added.len(), 2);
+        assert!(first.removed.is_empty());
+
+        let second = record_snapshot_and_diff(
+            &tab,
+            2,
+            "https://example.test/b",
+            "Title B",
+            &[sample_element("e1", "Saved"), sample_element("e3", "Next")],
+            Some("Line 1\nLine 3"),
+        );
+        assert!(second.baseline_available);
+        assert_eq!(second.previous_generation, Some(1));
+        assert!(second.url_changed);
+        assert!(second.title_changed);
+        assert_eq!(second.added.len(), 1);
+        assert_eq!(second.added[0].reference, "e3");
+        assert_eq!(second.removed.len(), 1);
+        assert_eq!(second.removed[0].reference, "e2");
+        assert_eq!(second.changed.len(), 1);
+        assert_eq!(second.changed[0].reference, "e1");
+        assert_eq!(second.unchanged_count, 0);
+        assert_eq!(second.added_lines, Some(vec!["Line 3".to_string()]));
+        assert_eq!(second.removed_lines, Some(vec!["Line 2".to_string()]));
+
+        forget_tab_snapshots(&tab);
+        let after_forget = record_snapshot_and_diff(&tab, 3, "https://example.test/b", "Title B", &[], None);
+        assert!(!after_forget.baseline_available);
+    }
+
+    #[test]
+    fn generate_vault_password_store_as_hides_plaintext_and_secret_management_never_leaks() {
+        let name = format!("pw_{}", uuid::Uuid::new_v4().simple());
+        let reply = generate_vault_password_reply(
+            Some(20),
+            Some("password".into()),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(name.clone()),
+        )
+        .expect("generate password into secret store");
+        match reply {
+            VaultCliReply::GeneratePassword {
+                password,
+                secret_name,
+                strength_score,
+                ..
+            } => {
+                assert!(password.is_none(), "store_as must never return plaintext");
+                assert_eq!(secret_name.as_deref(), Some(name.as_str()));
+                assert!(strength_score > 0);
+            }
+            other => panic!("unexpected reply: {other:?}"),
+        }
+
+        let listed = execute_secret_management(BrowserCliRequest::SecretList).expect("list");
+        let BrowserCliResponse::SecretList { secrets } = listed else {
+            panic!("expected SecretList");
+        };
+        assert!(secrets.iter().any(|s| s.name == name));
+
+        let stored = execute_secret_management(BrowserCliRequest::SecretSet {
+            name: name.clone(),
+            value: RedactedSecret::new("super-secret-value-xyz".into()),
+        })
+        .expect("set");
+        let serialized = serde_json::to_string(&stored).unwrap();
+        assert!(!serialized.contains("super-secret-value-xyz"));
+
+        let cleared = execute_secret_management(BrowserCliRequest::SecretClear {
+            name: Some(name.clone()),
+        })
+        .expect("clear");
+        assert_eq!(cleared, BrowserCliResponse::SecretCleared { cleared: 1 });
+    }
+
+    #[test]
+    fn scan_profile_dir_names_lists_only_valid_profile_subdirs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let profiles = dir.path().join("browser-profiles");
+        std::fs::create_dir_all(profiles.join("work-1")).unwrap();
+        std::fs::create_dir_all(profiles.join("BAD PROFILE!")).unwrap();
+        std::fs::write(profiles.join("not-a-dir"), b"x").unwrap();
+        let found = scan_profile_dir_names(dir.path());
+        assert_eq!(found, vec!["work-1".to_string()]);
+    }
+
+    #[test]
+    fn remote_forwarded_requests_never_fall_back_to_local_secret_namespace() {
+        let err = REMOTE_FORWARDED_REQUEST
+            .sync_scope(true, || secret_controller_key())
+            .expect_err("remote forwarded requests must be refused from secret store");
+        assert_eq!(
+            err.code,
+            IpcErrorCode::Custom(super::super::protocol::BROWSER_FORBIDDEN.into())
+        );
+        let resp = REMOTE_FORWARDED_REQUEST.sync_scope(true, || {
+            execute_secret_management(BrowserCliRequest::SecretList).expect("handled")
+        });
+        assert!(matches!(
+            resp,
+            BrowserCliResponse::Error { ref code, .. } if code == super::super::protocol::BROWSER_FORBIDDEN
+        ));
+    }
+
+    #[test]
+    fn remote_approval_required_for_custom_pdf_and_screenshot_out_paths() {
+        let custom_shot = BrowserCliRequest::Screenshot {
+            browser_id: "b1".into(),
+            out_path: "/tmp/arbitrary-shot.png".into(),
+            full_page: false,
+            reference: None,
+            annotated: false,
+        };
+        assert!(request_requires_remote_approval(
+            &custom_shot,
+            ToolId::Screenshot
+        ));
+
+        let empty_shot = BrowserCliRequest::Screenshot {
+            browser_id: "b1".into(),
+            out_path: String::new(),
+            full_page: false,
+            reference: None,
+            annotated: false,
+        };
+        assert!(!request_requires_remote_approval(
+            &empty_shot,
+            ToolId::Screenshot
+        ));
+
+        let custom_pdf = BrowserCliRequest::Pdf {
+            browser_id: "b1".into(),
+            out_path: Some("/tmp/arbitrary.pdf".into()),
+            format: None,
+            landscape: false,
+            print_background: false,
+        };
+        assert!(request_requires_remote_approval(&custom_pdf, ToolId::Pdf));
+
+        let default_pdf = BrowserCliRequest::Pdf {
+            browser_id: "b1".into(),
+            out_path: None,
+            format: None,
+            landscape: false,
+            print_background: false,
+        };
+        assert!(!request_requires_remote_approval(&default_pdf, ToolId::Pdf));
+
+        let batch_custom_shot = BrowserCliRequest::Batch {
+            browser_id: "b1".into(),
+            steps: vec![crate::browser_cli::BatchStep::Screenshot {
+                out_path: Some("/tmp/batch-escape.png".into()),
+                full_page: false,
+                reference: None,
+                annotated: false,
+            }],
+            stop_on_error: true,
+        };
+        assert!(request_requires_remote_approval(
+            &batch_custom_shot,
+            ToolId::Batch
+        ));
+    }
 }

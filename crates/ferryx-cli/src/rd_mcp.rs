@@ -10,7 +10,8 @@ use std::io::{BufRead, Read, Write};
 use std::sync::OnceLock;
 
 use ferryx_daemon_protocol::protocol::{
-    RdAgentCropRect, RdAgentInputAction, RdAgentMouseButton, RdAgentOp, RdAgentScreenshotFormat,
+    RdAgentCropRect, RdAgentInputAction, RdAgentMouseButton, RdAgentOp,
+    RdAgentScreenshotFormat, RD_ALLOWED_APPS_ENV,
 };
 use serde_json::{json, Map, Value};
 
@@ -615,6 +616,15 @@ pub fn run_rd_mcp_stdio(default_host: Option<String>) -> i32 {
 
     let controller_id = format!("mcp-{}", uuid::Uuid::new_v4());
     let controller_label = "ferryx-rd-mcp".to_owned();
+    let allowed_apps = match crate::cli::rd::parse_rd_allowed_apps_env(
+        std::env::var(RD_ALLOWED_APPS_ENV).ok().as_deref(),
+    ) {
+        Ok(list) => list,
+        Err(err) => {
+            eprintln!("ferryx-rd mcp invalid {RD_ALLOWED_APPS_ENV}: {err}");
+            return 2;
+        }
+    };
     let client =
         crate::daemon::DaemonClient::existing_only(crate::daemon::daemon_restart_wait_from_env());
     let mut leases: HashMap<Option<String>, String> = HashMap::new();
@@ -742,9 +752,36 @@ pub fn run_rd_mcp_stdio(default_host: Option<String>) -> i32 {
                         continue;
                     }
                 };
+                let is_status = matches!(op, RdAgentOp::Status);
                 let is_screenshot = matches!(op, RdAgentOp::Screenshot { .. });
                 let is_claim = matches!(op, RdAgentOp::DriverClaim { .. });
                 let is_release = matches!(op, RdAgentOp::DriverRelease { .. });
+
+                if let Err(refusal) = crate::cli::rd::enforce_rd_op_allowlist(
+                    &allowed_apps,
+                    target_host.as_deref(),
+                    &op,
+                    crate::cli::rd::detect_local_frontmost_app,
+                ) {
+                    let payload = json!({
+                        "ok": false,
+                        "code": refusal.code,
+                        "message": refusal.message,
+                        "allowedApps": refusal.allowed_apps,
+                        "focusedApp": refusal.focused_app,
+                    });
+                    let reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "content": [{ "type": "text", "text": payload.to_string() }],
+                            "isError": true
+                        }
+                    });
+                    let _ = writeln!(stdout, "{reply}");
+                    let _ = stdout.flush();
+                    continue;
+                }
 
                 match rt.block_on(client.remote_desktop_agent(
                     target_host.clone(),
@@ -753,6 +790,14 @@ pub fn run_rd_mcp_stdio(default_host: Option<String>) -> i32 {
                     op,
                 )) {
                     Ok(mut value) => {
+                        if is_status && !allowed_apps.is_empty() {
+                            if let Some(obj) = value.as_object_mut() {
+                                obj.insert(
+                                    "allowedApps".to_owned(),
+                                    json!(allowed_apps.entries()),
+                                );
+                            }
+                        }
                         if is_claim {
                             if let Some(tok) = value.get("leaseToken").and_then(Value::as_str) {
                                 leases.insert(lease_key.clone(), tok.to_owned());
@@ -911,5 +956,64 @@ mod tests {
         let cached = cached_rd_tools_list();
         assert_eq!(*cached, json!({ "tools": rd_mcp_tool_definitions() }));
         assert_eq!(cached["tools"].as_array().unwrap().len(), 24);
+    }
+
+    #[test]
+    fn rd_mcp_allowlist_never_trusts_tool_args_and_fails_closed_on_remote_and_unknown_focus() {
+        use ferryx_daemon_protocol::protocol::{
+            AppAllowlist, RdFocusedApp, RD_APP_NOT_ALLOWED_CODE,
+        };
+
+        let allowlist = AppAllowlist::parse(["Safari"]).unwrap();
+        let mut spoofed_args = Map::new();
+        spoofed_args.insert("x".into(), json!(0.5));
+        spoofed_args.insert("y".into(), json!(0.5));
+        spoofed_args.insert("focusedApp".into(), json!({ "name": "Safari" }));
+        let click_op = translate_tool_call("rd_mouse_click", &spoofed_args, None).unwrap();
+
+        // Even though args included a spoofed focusedApp="Safari", enforcement uses OS focus only.
+        assert_eq!(
+            crate::cli::rd::enforce_rd_op_allowlist(&allowlist, None, &click_op, || Some(
+                RdFocusedApp::from_name("Terminal")
+            ))
+            .unwrap_err()
+            .code,
+            RD_APP_NOT_ALLOWED_CODE
+        );
+        assert_eq!(
+            crate::cli::rd::enforce_rd_op_allowlist(&allowlist, None, &click_op, || None)
+                .unwrap_err()
+                .code,
+            RD_APP_NOT_ALLOWED_CODE
+        );
+        // Remote host refuses gated ops fail-closed.
+        assert_eq!(
+            crate::cli::rd::enforce_rd_op_allowlist(
+                &allowlist,
+                Some("paired-win"),
+                &click_op,
+                || Some(RdFocusedApp::from_name("Safari"))
+            )
+            .unwrap_err()
+            .code,
+            RD_APP_NOT_ALLOWED_CODE
+        );
+        // ClipboardRead and SwitchDisplay are gated too.
+        let clip_read = translate_tool_call("rd_clipboard_read", &Map::new(), None).unwrap();
+        assert_eq!(
+            crate::cli::rd::enforce_rd_op_allowlist(&allowlist, None, &clip_read, || None)
+                .unwrap_err()
+                .code,
+            RD_APP_NOT_ALLOWED_CODE
+        );
+        let mut switch_args = Map::new();
+        switch_args.insert("display_index".into(), json!(1));
+        let switch_op = translate_tool_call("rd_switch_display", &switch_args, None).unwrap();
+        assert_eq!(
+            crate::cli::rd::enforce_rd_op_allowlist(&allowlist, None, &switch_op, || None)
+                .unwrap_err()
+                .code,
+            RD_APP_NOT_ALLOWED_CODE
+        );
     }
 }

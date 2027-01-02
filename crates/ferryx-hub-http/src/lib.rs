@@ -3,7 +3,7 @@
 
 #[allow(unused_imports)]
 pub(crate) use ferryx_hub_agent::{
-    browser, browser_bridge, harness, mcp, mcp_client, supervisor_chat, tools,
+    browser, browser_bridge, browser_exec, harness, mcp, mcp_client, supervisor_chat, tools,
 };
 #[allow(unused_imports)]
 pub(crate) use ferryx_hub_checkpoint::{adoption, checkpoint, checkpoint_import};
@@ -39,6 +39,7 @@ pub(crate) use ferryx_hub_voice::{codex_speech, realtime_speech};
 pub(crate) use ferryx_hub_voice::{discord_surface, live_voice, voice, voice_pcm};
 
 pub mod agent_api;
+pub mod browser_exec_api;
 pub mod dashboard_api;
 pub mod harness_api;
 pub mod http;

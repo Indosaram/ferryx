@@ -3,6 +3,7 @@
 //! Mirrors `src-tauri/src/browser/`, combining the pure core (`ferryx_browser`), headless host
 //! (`ferryx_browser_host`), and desktop Tauri modules owned by this crate.
 
+pub use ferryx_browser::browser::adblock;
 pub mod adoption;
 pub mod agent;
 pub mod auth_session;
@@ -42,10 +43,12 @@ pub mod screenshot;
 pub mod security;
 pub use ferryx_browser::browser::sign_in_handoff;
 pub mod site_permissions;
+pub use ferryx_browser::browser::skills;
 pub mod snapshot_source;
 #[cfg(test)]
 mod snapshot_source_tests;
 pub use ferryx_browser::browser::state_cookies;
+pub use ferryx_browser::browser::sub_profiles;
 pub use ferryx_browser_host::browser::sync;
 pub use ferryx_browser_host::browser::system;
 pub use ferryx_browser_host::browser::vault;

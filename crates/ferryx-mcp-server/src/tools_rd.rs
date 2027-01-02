@@ -3,7 +3,287 @@
 
 use crate::protocol::McpToolDefinition;
 use crate::tools::McpToolError;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+
+pub const RD_APP_NOT_ALLOWED_CODE: &str = "RD_APP_NOT_ALLOWED";
+
+/// Focused application identity reported by a host or caller for RD `--app` allowlist checks.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RdFocusedApp {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_name: Option<String>,
+}
+
+impl RdFocusedApp {
+    pub fn from_name(name: impl Into<String>) -> Self {
+        Self {
+            name: Some(name.into()),
+            ..Self::default()
+        }
+    }
+
+    pub fn from_bundle_id(bundle_id: impl Into<String>) -> Self {
+        Self {
+            bundle_id: Some(bundle_id.into()),
+            ..Self::default()
+        }
+    }
+
+    pub fn identifiers(&self) -> impl Iterator<Item = &str> {
+        [
+            self.name.as_deref(),
+            self.bundle_id.as_deref(),
+            self.process_name.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    }
+
+    pub fn has_identity(&self) -> bool {
+        self.identifiers().next().is_some()
+    }
+
+    pub fn display_label(&self) -> String {
+        match (
+            self.name.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            self.bundle_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            (Some(name), Some(bundle)) => format!("{name} ({bundle})"),
+            (Some(name), None) => name.to_owned(),
+            (None, Some(bundle)) => bundle.to_owned(),
+            (None, None) => self
+                .process_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown")
+                .to_owned(),
+        }
+    }
+}
+
+/// Structured refusal returned when an RD input action targets a non-allowlisted application.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RdAppAllowlistRefusal {
+    pub code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_app: Option<RdFocusedApp>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_apps: Vec<String>,
+}
+
+impl RdAppAllowlistRefusal {
+    pub fn to_mcp_tool_error(&self) -> McpToolError {
+        McpToolError::invalid_params(self.code.as_str(), self.message.as_str()).with_details(
+            json!({
+                "code": self.code,
+                "allowedApps": self.allowed_apps,
+                "focusedApp": self.focused_app,
+            }),
+        )
+    }
+}
+
+/// Case-insensitive, wildcard-free per-app allowlist for Remote Desktop tools.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppAllowlist {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    allowed_apps: Vec<String>,
+}
+
+impl AppAllowlist {
+    /// Parses, validates, normalizes, and deduplicates app names / bundle IDs.
+    pub fn parse<I, S>(entries: I) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut normalized = Vec::new();
+        for raw in entries {
+            let trimmed = raw.as_ref().trim();
+            if trimmed.is_empty() {
+                return Err("`allowedApps` entries must not be empty".to_owned());
+            }
+            if trimmed.len() > 256 {
+                return Err("`allowedApps` entries must be at most 256 bytes".to_owned());
+            }
+            if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err("`allowedApps` entries must not contain control characters".to_owned());
+            }
+            if trimmed.contains('*') || trimmed.contains('?') {
+                return Err(format!(
+                    "`allowedApps` entry `{trimmed}` must not contain wildcards (`*` or `?`)"
+                ));
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if !normalized.iter().any(|existing| existing == &lower) {
+                normalized.push(lower);
+            }
+        }
+        Ok(Self {
+            allowed_apps: normalized,
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.allowed_apps.is_empty()
+    }
+
+    pub fn entries(&self) -> &[String] {
+        &self.allowed_apps
+    }
+
+    pub fn matches_identifier(&self, candidate: &str) -> bool {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        self.allowed_apps
+            .iter()
+            .any(|allowed| allowed == &lower || strip_ext(allowed) == strip_ext(&lower))
+    }
+
+    pub fn matches_focused_app(&self, focused: &RdFocusedApp) -> bool {
+        focused
+            .identifiers()
+            .any(|ident| self.matches_identifier(ident))
+    }
+
+    /// Checks `focused` against this allowlist, failing closed with [`RD_APP_NOT_ALLOWED_CODE`].
+    pub fn check_focused_app(
+        &self,
+        focused: Option<&RdFocusedApp>,
+    ) -> Result<(), RdAppAllowlistRefusal> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        let Some(app) = focused.filter(|app| app.has_identity()) else {
+            return Err(RdAppAllowlistRefusal {
+                code: RD_APP_NOT_ALLOWED_CODE.to_owned(),
+                message: format!(
+                    "Remote desktop input refused: active focused application is unknown and cannot be verified against allowedApps [{}]",
+                    self.allowed_apps.join(", ")
+                ),
+                focused_app: None,
+                allowed_apps: self.allowed_apps.clone(),
+            });
+        };
+        if self.matches_focused_app(app) {
+            return Ok(());
+        }
+        Err(RdAppAllowlistRefusal {
+            code: RD_APP_NOT_ALLOWED_CODE.to_owned(),
+            message: format!(
+                "Remote desktop input refused: focused application `{}` is not in allowedApps [{}]",
+                app.display_label(),
+                self.allowed_apps.join(", ")
+            ),
+            focused_app: Some(app.clone()),
+            allowed_apps: self.allowed_apps.clone(),
+        })
+    }
+}
+
+fn strip_ext(token: &str) -> &str {
+    for suffix in [".app", ".exe"] {
+        if let Some(stem) = token.strip_suffix(suffix) {
+            if !stem.is_empty() {
+                return stem;
+            }
+        }
+    }
+    token
+}
+
+/// Validates and extracts the optional `allowedApps` string array from RD tool arguments.
+pub fn parse_allowed_apps_arg(args: &Value) -> Result<AppAllowlist, McpToolError> {
+    let Some(raw) = args.get("allowedApps").filter(|v| !v.is_null()) else {
+        return Ok(AppAllowlist::default());
+    };
+    let Some(arr) = raw.as_array() else {
+        return Err(McpToolError::invalid_params(
+            "INVALID_PARAMS",
+            "`allowedApps` must be an array of application names or bundle IDs",
+        ));
+    };
+    let mut items = Vec::with_capacity(arr.len());
+    for entry in arr {
+        let Some(s) = entry.as_str() else {
+            return Err(McpToolError::invalid_params(
+                "INVALID_PARAMS",
+                "each entry in `allowedApps` must be a string",
+            ));
+        };
+        items.push(s);
+    }
+    AppAllowlist::parse(items).map_err(|msg| McpToolError::invalid_params("INVALID_PARAMS", msg))
+}
+
+/// Enforces the server-configured `server_allowlist` for an RD MCP tool call against the
+/// OS-observed `os_focused_app` (never trusting any caller-supplied `focusedApp` or `allowedApps`
+/// inside `args`).
+///
+/// Gates `TOOL_RD_ACT`, `TOOL_RD_CLIPBOARD_WRITE`, `TOOL_RD_CLIPBOARD_READ`, and
+/// `TOOL_RD_SWITCH_DISPLAY`, failing closed when `os_focused_app` is `None` or outside
+/// `server_allowlist`. Permits emergency `release_all` on `TOOL_RD_ACT` and observation /
+/// driver-lease / handoff tools.
+pub fn enforce_rd_tool_app_allowlist(
+    server_allowlist: &AppAllowlist,
+    tool_name: &str,
+    args: &Value,
+    os_focused_app: Option<&RdFocusedApp>,
+) -> Result<(), McpToolError> {
+    if server_allowlist.is_empty() {
+        return Ok(());
+    }
+    match tool_name {
+        TOOL_RD_ACT => {
+            if args
+                .get("action")
+                .and_then(|a| a.get("action"))
+                .and_then(Value::as_str)
+                == Some("release_all")
+            {
+                return Ok(());
+            }
+            server_allowlist
+                .check_focused_app(os_focused_app)
+                .map_err(|refusal| refusal.to_mcp_tool_error())
+        }
+        TOOL_RD_CLIPBOARD_WRITE | TOOL_RD_CLIPBOARD_READ | TOOL_RD_SWITCH_DISPLAY => {
+            server_allowlist
+                .check_focused_app(os_focused_app)
+                .map_err(|refusal| refusal.to_mcp_tool_error())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Enforces `allowlist` on a `ferryx_rd_act` call against the OS-observed `focused_app`.
+///
+/// Permits emergency `release_all` actions so stuck keys/buttons can always be cleared.
+pub fn enforce_rd_act_app_allowlist(
+    allowlist: &AppAllowlist,
+    action_args: &Value,
+    focused_app: Option<&RdFocusedApp>,
+) -> Result<(), McpToolError> {
+    enforce_rd_tool_app_allowlist(allowlist, TOOL_RD_ACT, action_args, focused_app)
+}
 
 pub const TOOL_RD_STATUS: &str = "ferryx_rd_status";
 pub const TOOL_RD_SCREEN_INFO: &str = "ferryx_rd_screen_info";
@@ -52,8 +332,17 @@ pub fn rd_tool_definitions() -> Vec<McpToolDefinition> {
     vec![
         def(
             TOOL_RD_STATUS,
-            "Inspect remote desktop host policy (enabled, allowAgentControl, allowInput, allowClipboard), hostOs, active driver lease, and human handoff state.",
-            with_host(Map::new(), &[]),
+            "Inspect remote desktop host policy (enabled, allowAgentControl, allowInput, allowClipboard, allowedApps), hostOs, active driver lease, and human handoff state.",
+            with_host(
+                obj(json!({
+                    "allowedApps": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional per-app allowlist of application names or bundle IDs (case-insensitive, no wildcards)."
+                    }
+                })),
+                &[],
+            ),
         ),
         def(
             TOOL_RD_SCREEN_INFO,
@@ -208,15 +497,46 @@ fn validate_optional_host(args: &Value) -> Result<(), McpToolError> {
     Ok(())
 }
 
+fn reject_untrusted_focus_or_policy_override(
+    name: &str,
+    args: &Value,
+) -> Result<(), McpToolError> {
+    if args
+        .get("focusedApp")
+        .or_else(|| args.get("focused_app"))
+        .is_some_and(|v| !v.is_null())
+    {
+        return Err(McpToolError::invalid_params(
+            "INVALID_PARAMS",
+            "`focusedApp` is host-observed and cannot be supplied by tool arguments",
+        ));
+    }
+    if matches!(
+        name,
+        TOOL_RD_ACT | TOOL_RD_CLIPBOARD_WRITE | TOOL_RD_CLIPBOARD_READ | TOOL_RD_SWITCH_DISPLAY
+    ) && args.get("allowedApps").is_some_and(|v| !v.is_null())
+    {
+        return Err(McpToolError::invalid_params(
+            "INVALID_PARAMS",
+            "`allowedApps` is a server-configured policy and cannot be overridden via tool arguments",
+        ));
+    }
+    Ok(())
+}
+
 pub fn validate_rd_tool_call(name: &str, args: &Value) -> Option<Result<(), McpToolError>> {
     if !is_rd_tool(name) {
         return None;
     }
     Some((|| {
         validate_optional_host(args)?;
+        reject_untrusted_focus_or_policy_override(name, args)?;
         match name {
-            TOOL_RD_STATUS
-            | TOOL_RD_SCREEN_INFO
+            TOOL_RD_STATUS => {
+                parse_allowed_apps_arg(args)?;
+                Ok(())
+            }
+            TOOL_RD_SCREEN_INFO
             | TOOL_RD_CLIPBOARD_READ
             | TOOL_RD_DRIVER_CLAIM
             | TOOL_RD_DRIVER_RELEASE
@@ -355,5 +675,114 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(ok.error_code, "BACKEND_UNAVAILABLE");
+    }
+
+    #[tokio::test]
+    async fn rd_allowed_apps_validates_wildcards_and_enforces_focused_app() {
+        // Wildcard and empty entries are rejected on both status and act.
+        for bad in [json!(["*"]), json!(["com.apple.*"]), json!([""]), json!(["  "])] {
+            let err = dispatch_tool_call(
+                &UnavailableMcpBackend,
+                TOOL_RD_STATUS,
+                json!({ "allowedApps": bad }),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.error_code, "INVALID_PARAMS");
+        }
+
+        // Valid allowedApps on status reaches backend.
+        let status_ok = dispatch_tool_call(
+            &UnavailableMcpBackend,
+            TOOL_RD_STATUS,
+            json!({ "allowedApps": ["Safari", "com.apple.Terminal"] }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(status_ok.error_code, "BACKEND_UNAVAILABLE");
+
+        // Caller-supplied focusedApp or allowedApps override on gated tools is rejected as
+        // INVALID_PARAMS so untrusted callers can never spoof focus or override server policy.
+        for spoof in [
+            json!({
+                "action": { "action": "click", "x": 0.5, "y": 0.5, "normalized": true },
+                "focusedApp": { "name": "Safari" }
+            }),
+            json!({
+                "action": { "action": "click", "x": 0.5, "y": 0.5, "normalized": true },
+                "allowedApps": ["Safari"]
+            }),
+        ] {
+            let err = dispatch_tool_call(&UnavailableMcpBackend, TOOL_RD_ACT, spoof)
+                .await
+                .unwrap_err();
+            assert_eq!(err.error_code, "INVALID_PARAMS");
+        }
+
+        // Server-side enforcement covers act, clipboard_write, clipboard_read, and switch_display
+        // against OS-observed focus, ignoring any caller-injected focusedApp/allowedApps in args,
+        // and NEVER skips enforcement when os_focused_app is None (fail closed).
+        let server_allowlist = AppAllowlist::parse(["com.apple.Safari"]).unwrap();
+        let safari = RdFocusedApp::from_bundle_id("COM.APPLE.SAFARI");
+        let finder = RdFocusedApp::from_name("Finder");
+
+        let gated_calls = [
+            (
+                TOOL_RD_ACT,
+                json!({
+                    "action": { "action": "click", "x": 0.5, "y": 0.5, "normalized": true },
+                    "focusedApp": { "name": "Safari" },
+                    "allowedApps": []
+                }),
+            ),
+            (TOOL_RD_CLIPBOARD_WRITE, json!({ "text": "secret" })),
+            (TOOL_RD_CLIPBOARD_READ, json!({})),
+            (TOOL_RD_SWITCH_DISPLAY, json!({ "displayIndex": 1 })),
+        ];
+        for (tool, args) in &gated_calls {
+            let none_err = enforce_rd_tool_app_allowlist(&server_allowlist, tool, args, None)
+                .unwrap_err();
+            assert_eq!(none_err.error_code, RD_APP_NOT_ALLOWED_CODE, "{tool}");
+
+            let wrong_err =
+                enforce_rd_tool_app_allowlist(&server_allowlist, tool, args, Some(&finder))
+                    .unwrap_err();
+            assert_eq!(wrong_err.error_code, RD_APP_NOT_ALLOWED_CODE, "{tool}");
+            assert_eq!(
+                wrong_err.details.as_ref().and_then(|d| d["code"].as_str()),
+                Some(RD_APP_NOT_ALLOWED_CODE)
+            );
+
+            assert!(
+                enforce_rd_tool_app_allowlist(&server_allowlist, tool, args, Some(&safari)).is_ok(),
+                "{tool} must allow matching OS-observed focus"
+            );
+        }
+
+        // Emergency release_all and read-only/lease/handoff tools remain allowed even when focus
+        // is unknown or another app is focused.
+        assert!(enforce_rd_tool_app_allowlist(
+            &server_allowlist,
+            TOOL_RD_ACT,
+            &json!({ "action": { "action": "release_all" } }),
+            None,
+        )
+        .is_ok());
+        for exempt_tool in [
+            TOOL_RD_STATUS,
+            TOOL_RD_SCREEN_INFO,
+            TOOL_RD_SCREENSHOT,
+            TOOL_RD_WAIT_CHANGE,
+            TOOL_RD_DRIVER_CLAIM,
+            TOOL_RD_DRIVER_RELEASE,
+            TOOL_RD_REQUEST_HELP,
+            TOOL_RD_HANDOFF_STATUS,
+        ] {
+            assert!(
+                enforce_rd_tool_app_allowlist(&server_allowlist, exempt_tool, &json!({}), None)
+                    .is_ok(),
+                "{exempt_tool} must remain allowed"
+            );
+        }
     }
 }

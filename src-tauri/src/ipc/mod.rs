@@ -26,6 +26,8 @@ pub mod browser_login;
 #[cfg(feature = "desktop")]
 pub mod browser_osr;
 #[cfg(feature = "desktop")]
+pub mod browser_parity;
+#[cfg(feature = "desktop")]
 pub mod browser_registry;
 #[cfg(feature = "desktop")]
 pub mod browser_sync;

@@ -1365,6 +1365,295 @@ impl RdAgentOp {
     }
 }
 
+/// Stable refusal error code returned when an RD input action targets an application outside
+/// the configured per-app allowlist (`--app` / `allowedApps`).
+pub const RD_APP_NOT_ALLOWED_CODE: &str = "RD_APP_NOT_ALLOWED";
+
+/// Environment variable used by `ferryx-cli rd mcp --app ...` to pass the validated per-app
+/// allowlist (serialized JSON string array) to the stdio MCP runtime.
+pub const RD_ALLOWED_APPS_ENV: &str = "FERRYX_RD_ALLOWED_APPS";
+
+/// Identity of the currently focused desktop application on a remote desktop host.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RdFocusedApp {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_title: Option<String>,
+}
+
+impl RdFocusedApp {
+    pub fn from_name(name: impl Into<String>) -> Self {
+        Self {
+            name: Some(name.into()),
+            ..Self::default()
+        }
+    }
+
+    pub fn from_bundle_id(bundle_id: impl Into<String>) -> Self {
+        Self {
+            bundle_id: Some(bundle_id.into()),
+            ..Self::default()
+        }
+    }
+
+    pub fn new(name: Option<String>, bundle_id: Option<String>) -> Self {
+        Self {
+            name,
+            bundle_id,
+            ..Self::default()
+        }
+    }
+
+    /// Returns true if at least one non-empty application identifier is present.
+    pub fn has_identity(&self) -> bool {
+        self.identifiers().next().is_some()
+    }
+
+    /// Iterates non-empty app identifiers (`name`, `bundle_id`, `process_name`).
+    pub fn identifiers(&self) -> impl Iterator<Item = &str> {
+        [
+            self.name.as_deref(),
+            self.bundle_id.as_deref(),
+            self.process_name.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    }
+
+    /// Human-readable summary of the focused app for refusal messages.
+    pub fn display_label(&self) -> String {
+        match (
+            self.name.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            self.bundle_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            (Some(name), Some(bundle)) => format!("{name} ({bundle})"),
+            (Some(name), None) => name.to_owned(),
+            (None, Some(bundle)) => bundle.to_owned(),
+            (None, None) => self
+                .process_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("unknown")
+                .to_owned(),
+        }
+    }
+}
+
+/// Optional per-app scoping policy attached to RD agent sessions / tool calls.
+///
+/// Backwards-compatible: `allowedApps` defaults to empty (unrestricted) and is omitted on the
+/// wire when empty.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RdAgentAppPolicy {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_apps: Vec<String>,
+}
+
+/// Structured refusal returned when a focused application is outside the active [`AppAllowlist`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RdAppAllowlistRefusal {
+    pub code: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_app: Option<RdFocusedApp>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_apps: Vec<String>,
+}
+
+/// Normalized, wildcard-free per-app allowlist for Remote Desktop input gating.
+///
+/// - Normalizes application names and bundle IDs case-insensitively.
+/// - Refuses empty entries, control characters, and any wildcard (`*` or `?`).
+/// - Fails closed when non-empty and the focused application is unknown or not listed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppAllowlist {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    allowed_apps: Vec<String>,
+}
+
+impl AppAllowlist {
+    /// Parses, validates, normalizes (ASCII lowercase), and deduplicates allowlist entries.
+    pub fn parse<I, S>(entries: I) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut normalized = Vec::new();
+        for raw in entries {
+            let token = normalize_app_allowlist_entry(raw.as_ref())?;
+            if !normalized.iter().any(|existing| existing == &token) {
+                normalized.push(token);
+            }
+        }
+        Ok(Self {
+            allowed_apps: normalized,
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.allowed_apps.is_empty()
+    }
+
+    pub fn entries(&self) -> &[String] {
+        &self.allowed_apps
+    }
+
+    pub fn into_entries(self) -> Vec<String> {
+        self.allowed_apps
+    }
+
+    pub fn as_policy(&self) -> RdAgentAppPolicy {
+        RdAgentAppPolicy {
+            allowed_apps: self.allowed_apps.clone(),
+        }
+    }
+
+    /// Returns `true` if `candidate` (app name, bundle ID, or executable name) matches an entry.
+    pub fn matches_identifier(&self, candidate: &str) -> bool {
+        let trimmed = candidate.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        self.allowed_apps
+            .iter()
+            .any(|allowed| app_identifier_matches(allowed, &lower))
+    }
+
+    /// Returns `true` if any identifier on `focused` matches an entry in this allowlist.
+    pub fn matches_focused_app(&self, focused: &RdFocusedApp) -> bool {
+        focused
+            .identifiers()
+            .any(|ident| self.matches_identifier(ident))
+    }
+
+    /// Checks whether input actions may target `focused` under this allowlist.
+    ///
+    /// Empty allowlist permits all apps. Non-empty allowlist fails closed if `focused` is `None`,
+    /// lacks identity, or does not match any allowlisted app name or bundle ID.
+    pub fn check_focused_app(
+        &self,
+        focused: Option<&RdFocusedApp>,
+    ) -> Result<(), RdAppAllowlistRefusal> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        let Some(app) = focused.filter(|app| app.has_identity()) else {
+            return Err(RdAppAllowlistRefusal {
+                code: RD_APP_NOT_ALLOWED_CODE.to_owned(),
+                message: format!(
+                    "Remote desktop input refused: active focused application is unknown and cannot be verified against allowed apps [{}]",
+                    self.allowed_apps.join(", ")
+                ),
+                focused_app: None,
+                allowed_apps: self.allowed_apps.clone(),
+            });
+        };
+        if self.matches_focused_app(app) {
+            return Ok(());
+        }
+        Err(RdAppAllowlistRefusal {
+            code: RD_APP_NOT_ALLOWED_CODE.to_owned(),
+            message: format!(
+                "Remote desktop input refused: focused application `{}` is not in allowed apps [{}]",
+                app.display_label(),
+                self.allowed_apps.join(", ")
+            ),
+            focused_app: Some(app.clone()),
+            allowed_apps: self.allowed_apps.clone(),
+        })
+    }
+
+    /// Returns `true` if `op` must be checked against an active per-app allowlist.
+    ///
+    /// Covers input actions (excluding emergency `ReleaseAll`), batches, clipboard read/write,
+    /// and display switching while keeping observation, driver lease, and handoff ops permitted.
+    pub fn op_requires_allowlist(op: &RdAgentOp) -> bool {
+        match op {
+            RdAgentOp::Action {
+                action: RdAgentInputAction::ReleaseAll,
+                ..
+            }
+            | RdAgentOp::ReleaseAll { .. } => false,
+            RdAgentOp::Action { .. }
+            | RdAgentOp::Batch { .. }
+            | RdAgentOp::ClipboardWrite { .. }
+            | RdAgentOp::ClipboardRead
+            | RdAgentOp::SwitchDisplay { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// Checks whether `op` is permitted for `focused`.
+    ///
+    /// Enforces the allowlist on input, clipboard (`ClipboardRead`, `ClipboardWrite`), and
+    /// `SwitchDisplay` operations while preserving emergency `ReleaseAll` and observation /
+    /// lease / handoff operations (`Status`, `ScreenInfo`, `Screenshot`, `WaitScreenChange`,
+    /// `DriverClaim`, `DriverRelease`, `HandoffStatus`, `RequestHelp`).
+    pub fn check_op(
+        &self,
+        op: &RdAgentOp,
+        focused: Option<&RdFocusedApp>,
+    ) -> Result<(), RdAppAllowlistRefusal> {
+        if self.is_empty() || !Self::op_requires_allowlist(op) {
+            return Ok(());
+        }
+        self.check_focused_app(focused)
+    }
+}
+
+fn normalize_app_allowlist_entry(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("RD --app allowlist entry must not be empty".to_owned());
+    }
+    if trimmed.len() > 256 {
+        return Err("RD --app allowlist entry must be at most 256 bytes".to_owned());
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("RD --app allowlist entry must not contain control characters".to_owned());
+    }
+    if trimmed.contains('*') || trimmed.contains('?') {
+        return Err(format!(
+            "RD --app allowlist entry `{trimmed}` must not contain wildcards (`*` or `?`)"
+        ));
+    }
+    Ok(trimmed.to_ascii_lowercase())
+}
+
+fn strip_app_extension(token: &str) -> &str {
+    for suffix in [".app", ".exe"] {
+        if let Some(stem) = token.strip_suffix(suffix) {
+            if !stem.is_empty() {
+                return stem;
+            }
+        }
+    }
+    token
+}
+
+fn app_identifier_matches(allowed_lower: &str, candidate_lower: &str) -> bool {
+    if allowed_lower == candidate_lower {
+        return true;
+    }
+    strip_app_extension(allowed_lower) == strip_app_extension(candidate_lower)
+}
+
 /// The remote desktop host as the Settings section shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1973,5 +2262,166 @@ mod tests {
 
         // Then: state delivery survives, but the malformed provider reference does not.
         assert_eq!(decoded.provider_session, None);
+    }
+
+    #[test]
+    fn rd_app_allowlist_normalizes_rejects_wildcards_and_enforces_focused_app() {
+        // Rejects empty, whitespace, control characters, and wildcards.
+        for bad in ["", "   ", "*", "com.apple.*", "*Safari*", "App?", "bad\napp"] {
+            assert!(
+                AppAllowlist::parse([bad]).is_err(),
+                "`{bad}` must be rejected"
+            );
+        }
+
+        // Case-insensitive normalization and deduplication preserving order.
+        let allowlist = AppAllowlist::parse([
+            "  Safari ",
+            "com.apple.Safari",
+            "safari",
+            "Visual Studio Code.app",
+            "notepad.exe",
+        ])
+        .unwrap();
+        assert_eq!(
+            allowlist.entries(),
+            &[
+                "safari".to_owned(),
+                "com.apple.safari".to_owned(),
+                "visual studio code.app".to_owned(),
+                "notepad.exe".to_owned(),
+            ]
+        );
+
+        // Matches by name, bundle ID, or process name (including optional .app/.exe suffix).
+        assert!(allowlist
+            .check_focused_app(Some(&RdFocusedApp::from_name("SAFARI")))
+            .is_ok());
+        assert!(allowlist
+            .check_focused_app(Some(&RdFocusedApp::from_bundle_id("COM.APPLE.SAFARI")))
+            .is_ok());
+        assert!(allowlist
+            .check_focused_app(Some(&RdFocusedApp::from_name("Visual Studio Code")))
+            .is_ok());
+        assert!(allowlist
+            .check_focused_app(Some(&RdFocusedApp {
+                process_name: Some("Notepad".to_owned()),
+                ..RdFocusedApp::default()
+            }))
+            .is_ok());
+
+        // Fails closed when focused app is missing or outside allowlist.
+        let missing = allowlist.check_focused_app(None).unwrap_err();
+        assert_eq!(missing.code, RD_APP_NOT_ALLOWED_CODE);
+        assert!(missing.focused_app.is_none());
+
+        let denied = allowlist
+            .check_focused_app(Some(&RdFocusedApp::new(
+                Some("Terminal".to_owned()),
+                Some("com.apple.Terminal".to_owned()),
+            )))
+            .unwrap_err();
+        assert_eq!(denied.code, RD_APP_NOT_ALLOWED_CODE);
+        assert_eq!(
+            denied.focused_app.as_ref().and_then(|a| a.name.as_deref()),
+            Some("Terminal")
+        );
+
+        // Op gating: blocks input, clipboard read/write, and switchDisplay; allows Status,
+        // ScreenInfo, Screenshot, WaitScreenChange, DriverClaim/Release, HandoffStatus,
+        // RequestHelp, and emergency ReleaseAll.
+        let click = RdAgentOp::Action {
+            action: RdAgentInputAction::Click {
+                x: 10.0,
+                y: 20.0,
+                button: RdAgentMouseButton::Left,
+                count: 1,
+                normalized: false,
+            },
+            lease_token: None,
+        };
+        let other_app = RdFocusedApp::from_name("Finder");
+        let allowed_app = RdFocusedApp::from_name("Safari");
+        for gated in [
+            click,
+            RdAgentOp::ClipboardRead,
+            RdAgentOp::ClipboardWrite {
+                text: "hello".into(),
+                lease_token: None,
+            },
+            RdAgentOp::SwitchDisplay {
+                display_index: 1,
+                lease_token: None,
+            },
+        ] {
+            assert_eq!(
+                allowlist.check_op(&gated, Some(&other_app)).unwrap_err().code,
+                RD_APP_NOT_ALLOWED_CODE,
+                "gated op {:?} must deny non-allowlisted app",
+                gated.name()
+            );
+            assert_eq!(
+                allowlist.check_op(&gated, None).unwrap_err().code,
+                RD_APP_NOT_ALLOWED_CODE,
+                "gated op {:?} must fail closed when focused app is unknown",
+                gated.name()
+            );
+            assert!(
+                allowlist.check_op(&gated, Some(&allowed_app)).is_ok(),
+                "gated op {:?} must allow allowlisted app",
+                gated.name()
+            );
+        }
+        for exempted in [
+            RdAgentOp::Status,
+            RdAgentOp::ScreenInfo,
+            RdAgentOp::Screenshot {
+                format: RdAgentScreenshotFormat::Jpeg,
+                quality: None,
+                max_edge: None,
+                crop: None,
+                include_cursor: true,
+            },
+            RdAgentOp::WaitScreenChange {
+                last_frame_id: None,
+                timeout_ms: None,
+            },
+            RdAgentOp::DriverClaim { ttl_secs: None },
+            RdAgentOp::DriverRelease {
+                lease_token: "tok".into(),
+            },
+            RdAgentOp::HandoffStatus,
+            RdAgentOp::RequestHelp {
+                reason: "2FA".into(),
+                lease_token: None,
+            },
+            RdAgentOp::ReleaseAll { lease_token: None },
+            RdAgentOp::Action {
+                action: RdAgentInputAction::ReleaseAll,
+                lease_token: None,
+            },
+        ] {
+            assert!(
+                allowlist.check_op(&exempted, Some(&other_app)).is_ok(),
+                "exempt op {:?} must remain allowed",
+                exempted.name()
+            );
+            assert!(
+                allowlist.check_op(&exempted, None).is_ok(),
+                "exempt op {:?} must remain allowed when focus unknown",
+                exempted.name()
+            );
+        }
+
+        // Backwards-compatible serde defaults: empty object deserializes with empty allowedApps
+        // and omits allowedApps when empty.
+        let empty_policy: RdAgentAppPolicy = serde_json::from_str("{}").unwrap();
+        assert!(empty_policy.allowed_apps.is_empty());
+        assert_eq!(serde_json::to_string(&empty_policy).unwrap(), "{}");
+
+        let populated_json = serde_json::to_string(&allowlist.as_policy()).unwrap();
+        assert!(populated_json.contains("allowedApps"));
+        let round_trip: RdAgentAppPolicy = serde_json::from_str(&populated_json).unwrap();
+        assert_eq!(round_trip.allowed_apps, allowlist.entries());
     }
 }

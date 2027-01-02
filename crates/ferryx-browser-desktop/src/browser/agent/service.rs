@@ -208,6 +208,27 @@ fn fill_chromium(_browser_id: &str, _script: String) -> Result<(), IpcError> {
     ))
 }
 
+fn parse_totp_fill_outcome(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let decoded =
+        serde_json::from_str::<String>(trimmed).unwrap_or_else(|_| trimmed.to_string());
+    decoded.trim() == "filled"
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+async fn fill_totp_chromium(browser_id: &str, script: &str) -> Result<bool, IpcError> {
+    let outcome = super::cef_backend::eval_isolated(browser_id, script).await?;
+    Ok(parse_totp_fill_outcome(&outcome))
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+async fn fill_totp_chromium(_browser_id: &str, _script: &str) -> Result<bool, IpcError> {
+    Err(IpcError::new(
+        IpcErrorCode::UnsupportedCapability,
+        "the Chromium engine is not available here",
+    ))
+}
+
 /// Runs only inside the admitted controller's task-local lease fence.
 pub async fn execute_vault<R: tauri::Runtime>(
     app: &AppHandle<R>,
@@ -374,10 +395,145 @@ pub async fn execute_vault<R: tauri::Runtime>(
                 status: VaultFillStatus::Dispatched,
             })
         }
-        A::Totp { .. } => Err(IpcError::new(
-            IpcErrorCode::UnsupportedCapability,
-            "this vault stores no one-time-code secret",
-        )),
+        A::Totp { handle, grant } => {
+            let generation = manager.get_state(browser_id)?.generation;
+            let binding = credential_binding(browser_id, &handle, generation)?;
+            let (item_id, lease_id) = CREDENTIAL_GRANTS
+                .take_leased(&grant, &binding, VaultAction::Totp, &origin)
+                .or_else(|| {
+                    CREDENTIAL_GRANTS.take_leased(&grant, &binding, VaultAction::Fill, &origin)
+                })
+                .ok_or_else(refused)?;
+            if lease_id.trim().is_empty() {
+                return Err(refused());
+            }
+            let captured = CREDENTIAL_GRANTS.generation();
+            let url = state.url.clone();
+            // Redeem and consume the single-use broker lease so expiry, revocation, and origin
+            // binding are enforced cleanly; immediately drop the password without formatting it.
+            let redeem_item = item_id.clone();
+            let redeem_lease = lease_id.clone();
+            let redeem_origin = origin.as_str().to_owned();
+            let redeem_url = url.clone();
+            crate::ipc_browser_vault::with_store(app, move |store, _| {
+                let credential =
+                    store.leased_credential(&redeem_item, &redeem_lease, &redeem_origin)?;
+                if !crate::browser::vault::credential_origin_matches(
+                    credential.origin.as_str(),
+                    &redeem_url,
+                ) {
+                    return Err(crate::browser::vault::VaultError::InvalidArgument(
+                        "credential origin changed".into(),
+                    ));
+                }
+                drop(credential);
+                Ok(())
+            })
+            .await?;
+            let data_dir = crate::browser::data_paths::app_data_root(app)
+                .map_err(|error| IpcError::new(IpcErrorCode::IoError, error))?;
+            let (script, code) = ferryx_foundation::blocking::run_blocking(move || {
+                let vault_dir = data_dir.join(crate::browser::vault::VAULT_DIR);
+                let keystore = crate::browser::vault::keystore::platform(&vault_dir);
+                let store = crate::browser::vault::TotpStore::open_in_data_dir(
+                    &data_dir,
+                    keystore.as_ref(),
+                )
+                .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))?;
+                let code = store
+                    .generate_current_code(&item_id, &url)
+                    .map_err(|error| match error {
+                        crate::browser::vault::TotpError::NotFound => IpcError::new(
+                            IpcErrorCode::Custom("BROWSER_VAULT_NO_TOTP".into()),
+                            "no one-time-code secret is stored for this login",
+                        ),
+                        other => IpcError::new(IpcErrorCode::IoError, other.to_string()),
+                    })?;
+                let script = crate::browser::vault::fill_totp_for_page(&code, &url)
+                    .map_err(|error| IpcError::new(IpcErrorCode::IoError, error.to_string()))?;
+                Ok((script, code))
+            })
+            .await?;
+            recheck_act(browser_id)?;
+            let current = manager.get_state(browser_id)?;
+            if origin_of_page(&current.url).ok().as_ref() != Some(&origin) {
+                return Err(refused());
+            }
+            if !CREDENTIAL_GRANTS.still_current(captured) {
+                return Err(refused());
+            }
+            let filled = match current.engine {
+                crate::browser::BrowserEngine::Chromium => {
+                    fill_totp_chromium(browser_id, script.as_str())
+                        .await
+                        .map_err(|err| {
+                            IpcError::new(
+                                err.code,
+                                ferryx_browser_host::browser::agent::secrets::scrub_secret(
+                                    &err.message,
+                                    code.as_str(),
+                                ),
+                            )
+                        })?
+                }
+                crate::browser::BrowserEngine::System => {
+                    if current.trusted_bridge != crate::browser::TrustedBridgeKind::Isolated {
+                        return Err(IpcError::new(
+                            IpcErrorCode::UnsupportedCapability,
+                            "this tab has no isolated script world, so a one-time code cannot be filled safely",
+                        ));
+                    }
+                    let webview = app.get_webview(&current.webview_label).ok_or_else(|| {
+                        BrowserError::WebviewNotFound(current.webview_label.clone())
+                    })?;
+                    let outcome =
+                        crate::browser::bridge::eval_in_world(webview, script.to_string())
+                            .await
+                            .map_err(|err| {
+                                IpcError::new(
+                                    IpcErrorCode::BrowserAutomationFailed,
+                                    ferryx_browser_host::browser::agent::secrets::scrub_secret(
+                                        &err.to_string(),
+                                        code.as_str(),
+                                    ),
+                                )
+                            })?;
+                    parse_totp_fill_outcome(&outcome)
+                }
+            };
+            tracing::info!(%browser_id, filled, "vault totp fill completed");
+            Ok(Reply::Totp {
+                filled,
+                code_never_returned: true,
+            })
+        }
+        A::GeneratePassword {
+            length,
+            mode,
+            include_lowercase,
+            include_uppercase,
+            include_digits,
+            include_symbols,
+            avoid_ambiguous,
+            word_count,
+            separator,
+            capitalize,
+            include_number,
+            store_as,
+        } => super::runtime::generate_vault_password_reply(
+            length,
+            mode,
+            include_lowercase,
+            include_uppercase,
+            include_digits,
+            include_symbols,
+            avoid_ambiguous,
+            word_count,
+            separator,
+            capitalize,
+            include_number,
+            store_as,
+        ),
     }
 }
 
@@ -559,11 +715,12 @@ pub fn execute_tab_lease(
     }
 }
 
-/// Forgets a closed tab's lease and reclaim mark.
+/// Forgets a closed tab's lease, reclaim mark, upload staging, and cached snapshot baseline.
 pub fn tab_closed(browser_id: &str) {
     SERVICE.lock().state.release_tab(browser_id);
     CREDENTIAL_GRANTS.bump_generation();
     super::page::cleanup_upload_staging(browser_id);
+    super::runtime::forget_tab_snapshots(browser_id);
 }
 
 pub fn desktop_only<R: tauri::Runtime>(webview: &tauri::Webview<R>) -> Result<(), IpcError> {
@@ -643,6 +800,8 @@ pub async fn agent_revoke<R: tauri::Runtime>(
         (changed, leased_tabs)
     };
     if origin.is_none() {
+        ferryx_browser_host::browser::agent::secrets::SECRET_STORE
+            .clear(&controller.to_string(), None);
         for browser_id in &leased_tabs {
             super::page::cleanup_upload_staging(browser_id);
         }
@@ -823,6 +982,7 @@ mod tests {
                     Some(TabFacts {
                         browser_id: "granted",
                         url: GRANTED,
+                        is_private: false,
                     }),
                     now,
                 )
@@ -1040,6 +1200,9 @@ mod tests {
         let request = BrowserCliRequest::Screenshot {
             browser_id: "granted".into(),
             out_path: PATH.into(),
+            full_page: false,
+            reference: None,
+            annotated: false,
         };
         let classification = classify_cli(&request).expect("screenshot classifies");
         let authorization = {
@@ -1057,6 +1220,7 @@ mod tests {
                 Some(TabFacts {
                     browser_id: "granted",
                     url: GRANTED,
+                    is_private: false,
                 }),
                 now,
             )
@@ -1266,6 +1430,7 @@ mod tests {
                 Some(TabFacts {
                     browser_id: "granted",
                     url: GRANTED,
+                    is_private: false,
                 }),
                 now,
             )
@@ -1298,6 +1463,10 @@ mod tests {
         // Read-only tools take no lease and get no fence.
         let snapshot = classify_cli(&BrowserCliRequest::Snapshot {
             browser_id: "granted".into(),
+            diff: false,
+            selector: None,
+            reference: None,
+            show_hidden: false,
         })
         .unwrap();
         let (state, id) = granted_state(now);
@@ -1500,6 +1669,7 @@ mod tests {
                     Some(TabFacts {
                         browser_id: "b1",
                         url,
+                        is_private: false,
                     }),
                     now,
                 )
@@ -1606,5 +1776,52 @@ mod tests {
                 .expect_err("a post-admission navigation to another origin is refused");
             assert_eq!(error.code(), BROWSER_FORBIDDEN);
         }
+    }
+
+    #[test]
+    fn parse_totp_fill_outcome_maps_closed_script_tokens() {
+        assert!(parse_totp_fill_outcome("filled"));
+        assert!(parse_totp_fill_outcome(r#""filled""#));
+        assert!(parse_totp_fill_outcome("  \"filled\"  "));
+        assert!(!parse_totp_fill_outcome(r#""no-fields""#));
+        assert!(!parse_totp_fill_outcome("no-fields"));
+        assert!(!parse_totp_fill_outcome(r#""not-top""#));
+        assert!(!parse_totp_fill_outcome(r#""origin-mismatch""#));
+        assert!(!parse_totp_fill_outcome(""));
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn fill_totp_chromium_reports_real_isolated_world_outcome() {
+        use super::super::fake_cdp::{world, FakeCdp, Reply};
+        use serde_json::json;
+
+        let token = Arc::new(parking_lot::Mutex::new("no-fields".to_string()));
+        let token_ref = Arc::clone(&token);
+        let cdp = FakeCdp::start("totp-honest-outcome", move |method, params| {
+            world(method, 19).unwrap_or_else(|| {
+                if method == "Runtime.evaluate" {
+                    assert_eq!(params["contextId"], 19);
+                    let current = token_ref.lock().clone();
+                    Reply::Ok(json!({ "result": { "type": "string", "value": current } }))
+                } else {
+                    Reply::Ok(json!({}))
+                }
+            })
+        });
+
+        assert!(
+            !fill_totp_chromium(&cdp.tab, "(() => 'no-fields')()")
+                .await
+                .expect("eval no-fields"),
+            "Chromium TOTP must report filled=false when script returns no-fields"
+        );
+        *token.lock() = "filled".to_string();
+        assert!(
+            fill_totp_chromium(&cdp.tab, "(() => 'filled')()")
+                .await
+                .expect("eval filled"),
+            "Chromium TOTP must report filled=true when script returns filled"
+        );
     }
 }

@@ -18,11 +18,21 @@ pub const FEATURE_CDP_EVENTS: &str = "cdp-events";
 /// [`Event::Features`]: the engine renders page views without Chromium's own top toolbar
 /// (`ChromeToolbarType::NONE`), leaving navigation, address bar, and profile UI to Ferryx.
 pub const FEATURE_NO_CHROME_TOOLBAR: &str = "no-chrome-toolbar";
+/// [`Event::Features`]: the engine isolates `Command::Open { sub_profile: Some(..), .. }` tabs in
+/// per-partition in-memory `RequestContext` cookie jars.
+pub const FEATURE_SUB_PROFILES: &str = "sub-profiles";
+/// [`Event::Features`]: the engine runs [`Command::PrintPdfWithOptions`] (`printpdf-opts`).
+pub const FEATURE_PRINT_PDF_OPTIONS: &str = "printpdf-opts";
+/// [`Event::Features`]: the engine runs [`Command::AdblockConfig`] (`adblock-config`).
+pub const FEATURE_ADBLOCK: &str = "adblock";
 /// Every feature this protocol version defines, in the order an engine announces them.
 pub const ENGINE_FEATURES: &[&str] = &[
     FEATURE_CDP_SESSIONS,
     FEATURE_CDP_EVENTS,
     FEATURE_NO_CHROME_TOOLBAR,
+    FEATURE_SUB_PROFILES,
+    FEATURE_PRINT_PDF_OPTIONS,
+    FEATURE_ADBLOCK,
 ];
 
 /// The CDP events the engine forwards: child-session attach and detach (frames in other
@@ -253,15 +263,43 @@ pub struct Rect {
     pub height: i32,
 }
 
+/// Page layout options for PDF export ([`Command::PrintPdfWithOptions`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrintPdfOptions {
+    /// Named paper format (`A4`, `Letter`, `Legal`, `Tabloid`, `A3`, `A5`, `A6`), or `None`
+    /// for Chromium's default paper size.
+    pub format: Option<String>,
+    /// Landscape page orientation (`false` = portrait).
+    pub landscape: bool,
+    /// Whether CSS backgrounds are printed (`true` by default).
+    pub print_background: bool,
+}
+
+impl Default for PrintPdfOptions {
+    fn default() -> Self {
+        Self {
+            format: None,
+            landscape: false,
+            print_background: true,
+        }
+    }
+}
+
+/// Marks the optional isolated sub-profile partition token of an `open` line; `=` cannot start
+/// a URL scheme, so an old `open` line (URL right after `visible`) never carries it.
+const OPEN_SUB_PROFILE_PREFIX: &str = "subprofile=";
+
 /// Ferryx to engine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    /// Opens a tab's browser window at `rect`, shown or hidden.
+    /// Opens a tab's browser window at `rect`, shown or hidden, optionally isolated in an
+    /// ephemeral in-memory `sub_profile` cookie/storage partition.
     Open {
         tab: String,
         rect: Rect,
         visible: bool,
         url: String,
+        sub_profile: Option<String>,
     },
     /// Makes a window the engine opened on its own (see [`Event::Popup`]) the window of `tab`.
     Adopt {
@@ -328,6 +366,13 @@ pub enum Command {
     PrintPdf {
         tab: String,
         path: String,
+    },
+    /// Saves the page as a PDF file with explicit page options; the engine answers with
+    /// [`Event::PdfDone`].
+    PrintPdfWithOptions {
+        tab: String,
+        path: String,
+        options: PrintPdfOptions,
     },
     /// Answers [`Event::DownloadBegin`]: where to save it, or an empty path to cancel it.
     DownloadPath {
@@ -471,6 +516,13 @@ pub enum Command {
         tab: String,
         request_id: u64,
         command_id: Option<i32>,
+    },
+    /// Updates the engine's native ad/tracker blocker configuration for this profile.
+    AdblockConfig {
+        enabled: bool,
+        blocked_domains: Vec<String>,
+        allowed_hosts: Vec<String>,
+        exception_domains: Vec<String>,
     },
 }
 
@@ -811,6 +863,12 @@ pub enum Event {
         y: i32,
         payload_json: String,
     },
+    /// The engine's native adblocker cancelled a sub-resource request in `tab`.
+    AdblockBlocked {
+        tab: String,
+        count: u64,
+        domain: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1124,6 +1182,50 @@ fn parse_exact_field(field: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// Encodes a list of strings as a single comma-separated space-free wire field (`-` when empty).
+fn csv_exact_field(items: &[String]) -> String {
+    let encoded: Vec<String> = items
+        .iter()
+        .filter(|item| !item.is_empty())
+        .map(|item| {
+            let mut out = String::with_capacity(item.len());
+            for ch in item.chars() {
+                match ch {
+                    '%' | ',' | ' ' | '\t' | '\r' | '\n' => {
+                        out.push_str(&format!("%{:02X}", ch as u32));
+                    }
+                    ch => out.push(ch),
+                }
+            }
+            if out == "-" {
+                "%2D".to_string()
+            } else {
+                out
+            }
+        })
+        .collect();
+    if encoded.is_empty() {
+        "-".to_string()
+    } else {
+        encoded.join(",")
+    }
+}
+
+/// Reverses [`csv_exact_field`].
+fn parse_csv_exact_field(field: &str) -> Option<Vec<String>> {
+    if field == "-" {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    for item in field.split(',') {
+        if item.is_empty() || item == "-" {
+            return None;
+        }
+        out.push(parse_exact_field(item)?);
+    }
+    Some(out)
+}
+
 fn one_line(text: &str) -> String {
     text.replace(['\r', '\n'], " ")
 }
@@ -1183,14 +1285,22 @@ impl Command {
                 rect,
                 visible,
                 url,
-            } => {
-                format!(
+                sub_profile,
+            } => match sub_profile.as_deref().filter(|sp| !sp.is_empty()) {
+                Some(sp) => format!(
+                    "open {tab} {} {} {OPEN_SUB_PROFILE_PREFIX}{} {}",
+                    rect_fields(rect),
+                    flag(*visible),
+                    exact_field(sp),
+                    one_line(url)
+                ),
+                None => format!(
                     "open {tab} {} {} {}",
                     rect_fields(rect),
                     flag(*visible),
                     one_line(url)
-                )
-            }
+                ),
+            },
             Self::Adopt { tab, popup } => format!("adopt {tab} {popup}"),
             Self::Bounds { tab, rect } => format!("bounds {tab} {}", rect_fields(rect)),
             Self::Show { tab } => format!("show {tab}"),
@@ -1222,6 +1332,13 @@ impl Command {
             Self::Zoom { tab, percent } => format!("zoom {tab} {percent}"),
             Self::Print { tab } => format!("print {tab}"),
             Self::PrintPdf { tab, path } => format!("printpdf {tab} {}", one_line(path)),
+            Self::PrintPdfWithOptions { tab, path, options } => format!(
+                "printpdf-opts {tab} {} {} {} {}",
+                exact_field(options.format.as_deref().unwrap_or_default()),
+                flag(options.landscape),
+                flag(options.print_background),
+                one_line(path)
+            ),
             Self::DownloadPath { download, path } => {
                 format!("dlpath {download} {}", one_line(path))
             }
@@ -1348,6 +1465,29 @@ impl Command {
                 Some(id) => format!("osr-context-menu-select {tab} {request_id} {id}"),
                 None => format!("osr-context-menu-select {tab} {request_id} cancel"),
             },
+            Self::AdblockConfig {
+                enabled,
+                blocked_domains,
+                allowed_hosts,
+                exception_domains,
+            } => {
+                if exception_domains.is_empty() {
+                    format!(
+                        "adblock-config {} {} {}",
+                        flag(*enabled),
+                        csv_exact_field(blocked_domains),
+                        csv_exact_field(allowed_hosts)
+                    )
+                } else {
+                    format!(
+                        "adblock-config {} {} {} {}",
+                        flag(*enabled),
+                        csv_exact_field(blocked_domains),
+                        csv_exact_field(allowed_hosts),
+                        csv_exact_field(exception_domains)
+                    )
+                }
+            }
         }
     }
 
@@ -1359,12 +1499,24 @@ impl Command {
         let tab_only = |rest: &str| fields(rest, 1).map(|(parts, _)| parts[0].to_string());
         match verb {
             "open" => {
-                let (parts, url) = fields(rest, 6)?;
+                let (parts, tail) = fields(rest, 6)?;
+                let (sub_profile, url) = match tail.strip_prefix(OPEN_SUB_PROFILE_PREFIX) {
+                    Some(tagged) => {
+                        let (token, url) = tagged.split_once(' ').unwrap_or((tagged, ""));
+                        let sp = parse_exact_field(token)?;
+                        if sp.is_empty() {
+                            return None;
+                        }
+                        (Some(sp), url)
+                    }
+                    None => (None, tail),
+                };
                 Some(Self::Open {
                     tab: parts[0].to_string(),
                     rect: parse_rect(&parts[1..5])?,
                     visible: parse_flag(parts[5])?,
                     url: url.to_string(),
+                    sub_profile,
                 })
             }
             "adopt" => {
@@ -1453,6 +1605,22 @@ impl Command {
                 Some(Self::PrintPdf {
                     tab: parts[0].to_string(),
                     path: path.to_string(),
+                })
+            }
+            "printpdf-opts" => {
+                let (parts, path) = fields(rest, 4)?;
+                if path.is_empty() {
+                    return None;
+                }
+                let format = parse_exact_field(parts[1])?;
+                Some(Self::PrintPdfWithOptions {
+                    tab: parts[0].to_string(),
+                    path: path.to_string(),
+                    options: PrintPdfOptions {
+                        format: (!format.is_empty()).then_some(format),
+                        landscape: parse_flag(parts[2])?,
+                        print_background: parse_flag(parts[3])?,
+                    },
                 })
             }
             "dlpath" => {
@@ -1689,6 +1857,22 @@ impl Command {
                     command_id,
                 })
             }
+            "adblock-config" => {
+                let (parts, tail) = fields(rest, 3)?;
+                let exception_domains = if tail.is_empty() {
+                    Vec::new()
+                } else {
+                    let (extra, trailing) = fields(tail, 1)?;
+                    trailing.is_empty().then_some(())?;
+                    parse_csv_exact_field(extra[0])?
+                };
+                Some(Self::AdblockConfig {
+                    enabled: parse_flag(parts[0])?,
+                    blocked_domains: parse_csv_exact_field(parts[1])?,
+                    allowed_hosts: parse_csv_exact_field(parts[2])?,
+                    exception_domains,
+                })
+            }
             _ => None,
         }
     }
@@ -1904,6 +2088,9 @@ impl Event {
                 "osr-context-menu {tab} {request_id} {x} {y} {}",
                 exact_field(payload_json)
             ),
+            Self::AdblockBlocked { tab, count, domain } => {
+                format!("adblock-blocked {tab} {count} {}", exact_field(domain))
+            }
         };
         format!("{EVENT_PREFIX}{body}")
     }
@@ -2228,6 +2415,15 @@ impl Event {
                     payload_json: parse_exact_field(parts[4])?,
                 })
             }
+            "adblock-blocked" => {
+                let (parts, tail) = fields(rest, 3)?;
+                tail.is_empty().then_some(())?;
+                Some(Self::AdblockBlocked {
+                    tab: parts[0].to_string(),
+                    count: parts[1].parse().ok()?,
+                    domain: parse_exact_field(parts[2])?,
+                })
+            }
             _ => None,
         }
     }
@@ -2264,6 +2460,14 @@ mod tests {
                 rect: rect(),
                 visible: true,
                 url: "https://example.com/a b?q=1".into(),
+                sub_profile: None,
+            },
+            Command::Open {
+                tab: tab.clone(),
+                rect: rect(),
+                visible: false,
+                url: "https://example.com/isolated".into(),
+                sub_profile: Some("subprofile:default:qa-1".into()),
             },
             Command::Adopt {
                 tab: tab.clone(),
@@ -2767,6 +2971,20 @@ mod tests {
             Command::PrintPdf {
                 tab: tab.clone(),
                 path: "/Users/me/My Docs/page.pdf".into(),
+            },
+            Command::PrintPdfWithOptions {
+                tab: tab.clone(),
+                path: "/Users/me/My Docs/landscape.pdf".into(),
+                options: PrintPdfOptions {
+                    format: Some("A4".into()),
+                    landscape: true,
+                    print_background: false,
+                },
+            },
+            Command::PrintPdfWithOptions {
+                tab: tab.clone(),
+                path: "/tmp/default.pdf".into(),
+                options: PrintPdfOptions::default(),
             },
             Command::DownloadPath {
                 download: 4,
@@ -3339,5 +3557,99 @@ mod tests {
             "a".repeat(128 * 1024 + 1)
         );
         assert_eq!(Event::parse(&huge), None);
+    }
+
+    #[test]
+    fn adblock_sub_profile_and_pdf_options_round_trip_and_stay_backwards_compatible() {
+        // Legacy `open` wire format without `subprofile=` stays byte-identical.
+        let legacy_open = Command::Open {
+            tab: "b1".into(),
+            rect: rect(),
+            visible: true,
+            url: "https://example.com/".into(),
+            sub_profile: None,
+        };
+        assert_eq!(
+            legacy_open.to_line(),
+            "open b1 -4 20 800 600 1 https://example.com/"
+        );
+        assert_eq!(Command::parse(&legacy_open.to_line()), Some(legacy_open));
+
+        // Sub-profile open carries `subprofile=<token>` before URL.
+        let isolated = Command::Open {
+            tab: "b2".into(),
+            rect: rect(),
+            visible: false,
+            url: "https://example.com/a b".into(),
+            sub_profile: Some("subprofile:default:work-1".into()),
+        };
+        let isolated_line = isolated.to_line();
+        assert!(isolated_line.contains("subprofile=subprofile:default:work-1 "));
+        assert_eq!(Command::parse(&isolated_line), Some(isolated));
+        assert_eq!(Command::parse("open b2 0 0 100 100 1 subprofile=- https://a.test/"), None);
+
+        // AdblockConfig command round-trips with populated, exception, and empty lists.
+        for cfg in [
+            Command::AdblockConfig {
+                enabled: true,
+                blocked_domains: vec!["doubleclick.net".into(), "taboola.com".into()],
+                allowed_hosts: vec!["trusted.example.com".into()],
+                exception_domains: Vec::new(),
+            },
+            Command::AdblockConfig {
+                enabled: true,
+                blocked_domains: vec!["doubleclick.net".into()],
+                allowed_hosts: vec!["trusted.example.com".into()],
+                exception_domains: vec!["allowed.doubleclick.net".into()],
+            },
+            Command::AdblockConfig {
+                enabled: false,
+                blocked_domains: Vec::new(),
+                allowed_hosts: Vec::new(),
+                exception_domains: Vec::new(),
+            },
+        ] {
+            let line = cfg.to_line();
+            assert!(!line.contains('\n'));
+            assert_eq!(Command::parse(&line), Some(cfg));
+        }
+        // Legacy 3-field adblock-config line without exception_domains parses cleanly.
+        assert_eq!(
+            Command::parse("adblock-config 1 doubleclick.net trusted.example.com"),
+            Some(Command::AdblockConfig {
+                enabled: true,
+                blocked_domains: vec!["doubleclick.net".into()],
+                allowed_hosts: vec!["trusted.example.com".into()],
+                exception_domains: Vec::new(),
+            })
+        );
+        assert_eq!(Command::parse("adblock-config 2 - -"), None);
+        assert_eq!(Command::parse("adblock-config 1 -"), None);
+        assert_eq!(Command::parse("adblock-config 1 a,,b -"), None);
+        assert_eq!(Command::parse("adblock-config 1 - - a,,b"), None);
+        assert_eq!(Command::parse("adblock-config 1 - - ok extra"), None);
+
+        // Protocol feature list includes sub-profiles, printpdf-opts, and adblock.
+        assert!(ENGINE_FEATURES.contains(&FEATURE_SUB_PROFILES));
+        assert!(ENGINE_FEATURES.contains(&FEATURE_PRINT_PDF_OPTIONS));
+        assert!(ENGINE_FEATURES.contains(&FEATURE_ADBLOCK));
+
+        // AdblockBlocked event round-trips and refuses malformed lines.
+        let blocked = Event::AdblockBlocked {
+            tab: "b1".into(),
+            count: 7,
+            domain: "doubleclick.net".into(),
+        };
+        assert_eq!(
+            blocked.to_line(),
+            "@ferryx adblock-blocked b1 7 doubleclick.net"
+        );
+        assert_eq!(Event::parse(&blocked.to_line()), Some(blocked));
+        assert_eq!(Event::parse("@ferryx adblock-blocked b1 nope a.test"), None);
+        assert_eq!(Event::parse("@ferryx adblock-blocked b1 1 a.test extra"), None);
+
+        // PrintPdfWithOptions malformed lines are refused.
+        assert_eq!(Command::parse("printpdf-opts b1 A4 1 1"), None);
+        assert_eq!(Command::parse("printpdf-opts b1 A4 2 1 /tmp/a.pdf"), None);
     }
 }

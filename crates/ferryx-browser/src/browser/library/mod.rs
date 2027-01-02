@@ -2,6 +2,7 @@
 //! Stores live under `<data>/browser/`; see each module for the bulk-insert API importers use.
 
 pub mod bookmarks;
+pub mod context_awareness;
 pub mod history;
 pub mod recorder;
 pub mod suggest;
@@ -12,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use bookmarks::{BookmarkError, BookmarkStore, LoadOutcome};
+use context_awareness::{ContextAwarenessError, ContextAwarenessStore};
 use history::{HistoryError, HistoryStore};
 
 /// Lazily opened stores for one data dir. Every method does blocking I/O.
@@ -19,6 +21,7 @@ pub struct BrowserLibrary {
     data_dir: PathBuf,
     bookmarks: Mutex<Option<BookmarkStore>>,
     history: Mutex<Option<HistoryStore>>,
+    context_awareness: Mutex<Option<ContextAwarenessStore>>,
     recovered: Mutex<Option<LoadOutcome>>,
 }
 
@@ -28,6 +31,7 @@ impl BrowserLibrary {
             data_dir: data_dir.into(),
             bookmarks: Mutex::new(None),
             history: Mutex::new(None),
+            context_awareness: Mutex::new(None),
             recovered: Mutex::new(None),
         }
     }
@@ -89,9 +93,27 @@ impl BrowserLibrary {
         f(store)
     }
 
-    /// Closes any cached bookmark and history handles so another process (for example an older
-    /// desktop app that does not speak `browserSyncV1`) has uncontended disk access. The next
-    /// `with_bookmarks` or `with_history` call reloads fresh state from disk.
+    /// Runs `f` on the context awareness store, opening it on first use.
+    pub fn with_context_awareness<T>(
+        &self,
+        f: impl FnOnce(&mut ContextAwarenessStore) -> Result<T, ContextAwarenessError>,
+    ) -> Result<T, ContextAwarenessError> {
+        let mut guard = self
+            .context_awareness
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let store = match guard.as_mut() {
+            Some(store) => store,
+            None => guard.insert(ContextAwarenessStore::open(
+                &ContextAwarenessStore::default_path(&self.data_dir),
+            )?),
+        };
+        f(store)
+    }
+
+    /// Closes any cached bookmark, history, and context awareness handles so another process
+    /// (for example an older desktop app that does not speak `browserSyncV1`) has uncontended
+    /// disk access. The next `with_*` call reloads fresh state from disk.
     pub fn close(&self) {
         *self
             .bookmarks
@@ -99,12 +121,16 @@ impl BrowserLibrary {
             .unwrap_or_else(PoisonError::into_inner) = None;
         *self.history.lock().unwrap_or_else(PoisonError::into_inner) = None;
         *self
+            .context_awareness
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+        *self
             .recovered
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    /// Whether either the bookmark store or history store is currently open in memory.
+    /// Whether any library store is currently open in memory.
     #[must_use]
     pub fn is_open(&self) -> bool {
         let bookmarks_open = self
@@ -117,7 +143,12 @@ impl BrowserLibrary {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .is_some();
-        bookmarks_open || history_open
+        let context_open = self
+            .context_awareness
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some();
+        bookmarks_open || history_open || context_open
     }
 }
 

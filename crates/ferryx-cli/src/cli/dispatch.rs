@@ -8,12 +8,15 @@
 
 use super::{
     host_ref, parse_browser_adapter_cli_with_host, parse_browser_cli,
-    parse_browser_controllers_cli, parse_browser_driver_cli, parse_browser_login_cli,
-    parse_browser_sync_cli, parse_direct_trust_cli, parse_handover_from, parse_launch_mode,
-    parse_open_cli, parse_pair_cli, parse_remote_cli, print_browser_cli_error,
-    run_browser_adapter_cli_with_host, run_browser_cli, run_browser_cli_headless_local,
-    run_browser_cli_on_host, run_browser_controllers_cli, run_browser_driver_on_host,
-    run_browser_login_cli, run_browser_sync_cli, run_daemon_crash_supervisor, run_daemon_headless,
+    parse_browser_controllers_cli, parse_browser_driver_cli, parse_browser_exec_cli,
+    parse_browser_history_cli, parse_browser_login_cli, parse_browser_memory_cli,
+    parse_browser_session_cli, parse_browser_skills_cli, parse_browser_sync_cli,
+    parse_direct_trust_cli, parse_handover_from, parse_launch_mode, parse_open_cli, parse_pair_cli,
+    parse_remote_cli, print_browser_cli_error, run_browser_adapter_cli_with_host, run_browser_cli,
+    run_browser_cli_headless_local, run_browser_cli_on_host, run_browser_controllers_cli,
+    run_browser_driver_on_host, run_browser_exec_cli_with_exit, run_browser_history_cli,
+    run_browser_login_cli, run_browser_memory_cli, run_browser_session_cli_with_exit,
+    run_browser_skills_cli, run_browser_sync_cli, run_daemon_crash_supervisor, run_daemon_headless,
     run_daemon_supervisor, run_direct_trust_cli, run_open_cli, run_pair_list_cli,
     run_rd_bridge_cli, LaunchMode,
 };
@@ -194,6 +197,13 @@ fn run_browser(args: &[String]) -> i32 {
             }
         };
     }
+    // `browser exec` and `browser session` handle `--host <id>` directly (both leading and trailing).
+    if parse_browser_exec_cli(args).is_some() {
+        return run_browser_exec_cli_with_exit(args);
+    }
+    if parse_browser_session_cli(args).is_some() {
+        return run_browser_session_cli_with_exit(args);
+    }
     // `ferryx-cli <host> browser ...` arrives here with `--host <id>` right after `browser`.
     // A browser command on a host goes through the daemon, not the local browser socket.
     let mut browser_args = args.to_vec();
@@ -202,6 +212,13 @@ fn run_browser(args: &[String]) -> i32 {
             code: "BROWSER_CLI_INVALID",
             message,
         };
+        if let Some(sub) = browser_args.get(2).map(String::as_str) {
+            if is_local_only_browser_subcommand(sub) {
+                return refusal_exit(Err(invalid(format!(
+                    "`browser {sub}` runs locally and does not accept --host"
+                ))));
+            }
+        }
         return refusal_exit(match parse_browser_driver_cli(&browser_args) {
             Some(parsed) => parsed
                 .map_err(invalid)
@@ -215,6 +232,12 @@ fn run_browser(args: &[String]) -> i32 {
         parsed.and_then(run_browser_login_cli)
     } else if let Some(parsed) = parse_browser_sync_cli(args) {
         parsed.and_then(run_browser_sync_cli)
+    } else if let Some(parsed) = parse_browser_skills_cli(args) {
+        parsed.and_then(run_browser_skills_cli)
+    } else if let Some(parsed) = parse_browser_history_cli(args) {
+        parsed.and_then(run_browser_history_cli)
+    } else if let Some(parsed) = parse_browser_memory_cli(args) {
+        parsed.and_then(run_browser_memory_cli)
     } else if let Some(parsed) = parse_browser_controllers_cli(args) {
         parsed.and_then(run_browser_controllers_cli)
     } else {
@@ -235,6 +258,13 @@ fn run_browser(args: &[String]) -> i32 {
             2
         }
     }
+}
+
+fn is_local_only_browser_subcommand(sub: &str) -> bool {
+    matches!(
+        sub,
+        "skills" | "history" | "memory" | "login" | "sync" | "controllers"
+    )
 }
 
 fn refusal_exit(outcome: Result<(), host_ref::HostRefusal>) -> i32 {
@@ -268,5 +298,26 @@ pub fn run_launch_mode(args: &[String]) -> Option<i32> {
         }
         LaunchMode::DaemonSupervisor => Some(run_daemon_supervisor(args)),
         LaunchMode::DaemonCrashSupervisor => Some(run_daemon_crash_supervisor(args)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_only_browser_subcommands_are_rejected_with_host_without_leaking_route_sentinels() {
+        for sub in ["skills", "history", "memory", "login", "sync", "controllers"] {
+            assert!(
+                is_local_only_browser_subcommand(sub),
+                "`{sub}` must be treated as local-only"
+            );
+        }
+        for remote_ok in ["list", "open", "navigate", "snapshot", "exec", "session"] {
+            assert!(
+                !is_local_only_browser_subcommand(remote_ok),
+                "`{remote_ok}` must remain allowed with --host"
+            );
+        }
     }
 }

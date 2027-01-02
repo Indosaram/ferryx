@@ -42,6 +42,7 @@ pub struct HttpState {
     pub web_root: PathBuf,
     pub webhook_key: Arc<WebhookKey>,
     pub cron_deliverer: Option<Arc<dyn CronDeliverer>>,
+    pub browser_exec: Arc<crate::browser_exec::BrowserExecEngine>,
 }
 
 impl HttpState {
@@ -52,6 +53,7 @@ impl HttpState {
             web_root,
             webhook_key: Arc::new(crate::webhooks::load_default_key()),
             cron_deliverer: None,
+            browser_exec: crate::browser_exec_api::default_engine(),
         }
     }
 }
@@ -84,6 +86,7 @@ pub fn router_with_cron_deliverer(
         web_root,
         Arc::new(crate::webhooks::load_default_key()),
         Some(cron_deliverer),
+        crate::browser_exec_api::default_engine(),
     )
 }
 
@@ -93,7 +96,30 @@ pub fn router_with_webhook_key(
     web_root: PathBuf,
     webhook_key: Arc<WebhookKey>,
 ) -> Router {
-    router_with_options(pool, memory, web_root, webhook_key, None)
+    router_with_options(
+        pool,
+        memory,
+        web_root,
+        webhook_key,
+        None,
+        crate::browser_exec_api::default_engine(),
+    )
+}
+
+pub fn router_with_browser_exec(
+    pool: SqlitePool,
+    memory: crate::sync::MemoryStore,
+    web_root: PathBuf,
+    browser_exec: Arc<crate::browser_exec::BrowserExecEngine>,
+) -> Router {
+    router_with_options(
+        pool,
+        memory,
+        web_root,
+        Arc::new(crate::webhooks::load_default_key()),
+        None,
+        browser_exec,
+    )
 }
 
 fn router_with_options(
@@ -102,6 +128,7 @@ fn router_with_options(
     web_root: PathBuf,
     webhook_key: Arc<WebhookKey>,
     cron_deliverer: Option<Arc<dyn CronDeliverer>>,
+    browser_exec: Arc<crate::browser_exec::BrowserExecEngine>,
 ) -> Router {
     api::mark_started();
     let protected = Router::new()
@@ -175,6 +202,7 @@ fn router_with_options(
         .route("/api/logs", get(logs))
         .route("/api/logs/ws", get(logs_ws))
         .nest("/api/agent", crate::agent_api::router(pool.clone()))
+        .nest("/api/browser", crate::browser_exec_api::router())
         // The server-owned sidebar order and its lifecycle writes (T5). Nested with no pool of its
         // own: its handlers take `State<HttpState>`, the state this router already carries, exactly
         // as every other surface mounted here does.
@@ -190,6 +218,7 @@ fn router_with_options(
             web_root,
             webhook_key: Arc::clone(&webhook_key),
             cron_deliverer,
+            browser_exec,
         });
 
     // External HMAC-signed webhook ingress: mounted on a disjoint path and merged AFTER

@@ -14,7 +14,7 @@
 
 pub mod agent_fill;
 pub use ferryx_browser::browser::vault::{
-    autofill, crypto, generator, grants, keystore, origin, reauth, store,
+    autofill, crypto, generator, grants, keystore, origin, passkey, reauth, store, totp,
 };
 pub mod migrate;
 pub mod owner_client;
@@ -29,11 +29,16 @@ pub use agent_fill::{
     browser_fill_login, AgentFillContext, AgentFillError, LeaseVerification, VerifiedLease,
 };
 pub use autofill::{
-    fill_for_page, fill_script, is_capture_envelope, parse_submission, PendingPrompts,
-    SubmittedLogin, VaultSavePrompt, BROWSER_VAULT_SAVE_PROMPT_EVENT,
+    fill_for_page, fill_script, fill_totp_for_page, fill_totp_script, is_capture_envelope,
+    parse_submission, PendingPrompts, SubmittedLogin, VaultSavePrompt,
+    BROWSER_VAULT_SAVE_PROMPT_EVENT,
 };
 pub use migrate::{open_or_migrate, MigrationOutcome, MigrationStatus, MIGRATION_FAILED};
 pub use origin::{credential_origin_matches, origin_of_page, CredentialOrigin};
+pub use passkey::{
+    PasskeyAlgorithm, PasskeyAssertion, PasskeyError, PasskeyRecord, PasskeyStore, PasskeySummary,
+};
 pub use store::{NewLogin, VaultError, VaultItemSummary, VaultStore};
+pub use totp::{TotpAlgorithm, TotpError, TotpStore, TotpSummary, TotpUri};
 
 pub use ferryx_browser::browser::vault::VAULT_DIR;

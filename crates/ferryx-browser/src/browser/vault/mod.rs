@@ -22,19 +22,24 @@ pub mod legacy_io;
 pub mod migrate;
 pub mod origin;
 pub mod owner_client;
+pub mod passkey;
 pub mod reauth;
 pub mod store;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_broker;
+pub mod totp;
 pub mod unified;
 
 pub use autofill::{
-    fill_for_page, fill_script, is_capture_envelope, parse_submission, PendingPrompts,
-    SubmittedLogin, VaultSavePrompt, BROWSER_VAULT_SAVE_PROMPT_EVENT,
+    fill_for_page, fill_script, fill_totp_for_page, fill_totp_script, is_capture_envelope,
+    parse_submission, PendingPrompts, SubmittedLogin, VaultSavePrompt,
+    BROWSER_VAULT_SAVE_PROMPT_EVENT,
 };
 pub use migrate::{MigrationOutcome, MigrationStatus, MIGRATION_FAILED};
 pub use origin::{credential_origin_matches, origin_of_page, CredentialOrigin};
+pub use passkey::{PasskeyAssertion, PasskeyError, PasskeyStore, PasskeySummary};
 pub use store::{NewLogin, VaultError, VaultItemSummary, VaultStore};
+pub use totp::{TotpAlgorithm, TotpError, TotpStore, TotpSummary, TotpUri};
 
 /// The vault's directory under the app data dir.
 pub const VAULT_DIR: &str = "browser-vault";

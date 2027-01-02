@@ -5,7 +5,12 @@ pub mod accounts_quota;
 pub mod agent_hook;
 pub mod api_catalog;
 pub mod ask;
+pub mod browser_exec;
+pub mod browser_history;
 pub mod browser_login;
+pub mod browser_memory;
+pub mod browser_session;
+pub mod browser_skills;
 pub mod browser_sync;
 pub mod crash_report;
 pub mod dispatch;
@@ -78,8 +83,28 @@ pub fn run_mcp_cli(args: &[String]) -> i32 {
 }
 
 pub use billing::AccountCliError;
+pub use browser_exec::{
+    parse_browser_exec_cli, run_browser_exec_cli, run_browser_exec_cli_with_exit,
+    BrowserExecCliCommand, BROWSER_EXEC_CLI_USAGE,
+};
+pub use browser_history::{
+    parse_browser_history_cli, run_browser_history_cli, BrowserHistoryCliCommand,
+    BROWSER_HISTORY_CLI_USAGE,
+};
 pub use browser_login::{
     parse_browser_login_cli, run_browser_login_cli, BrowserLoginCliCommand, BROWSER_LOGIN_CLI_USAGE,
+};
+pub use browser_memory::{
+    parse_browser_memory_cli, run_browser_memory_cli, BrowserMemoryCliCommand,
+    BROWSER_MEMORY_CLI_USAGE,
+};
+pub use browser_session::{
+    parse_browser_session_cli, run_browser_session_cli, run_browser_session_cli_with_exit,
+    BrowserSessionCliCommand, BROWSER_SESSION_CLI_USAGE,
+};
+pub use browser_skills::{
+    parse_browser_skills_cli, run_browser_skills_cli, BrowserSkillsCliCommand,
+    BROWSER_SKILLS_CLI_USAGE,
 };
 pub use browser_sync::{
     parse_browser_sync_cli, run_browser_sync_cli, BrowserSyncCliCommand, BROWSER_SYNC_CLI_USAGE,
@@ -115,10 +140,13 @@ pub enum BrowserCliCommand {
         action: crate::ipc::browser_cli::BrowserVaultCliAction,
     },
     List,
+    Profiles,
     Open {
         url: String,
         workspace_id: Option<String>,
         worktree_path: Option<String>,
+        profile: Option<String>,
+        incognito: bool,
     },
     Navigate {
         browser_id: String,
@@ -145,11 +173,19 @@ pub enum BrowserCliCommand {
     },
     Snapshot {
         browser_id: String,
+        diff: bool,
+        selector: Option<String>,
+        reference: Option<String>,
+        show_hidden: bool,
     },
     /// `snapshot --mode text [--max-chars <n>]`: the page as reading-order text with refs.
     SnapshotText {
         browser_id: String,
         max_chars: Option<u32>,
+        diff: bool,
+        selector: Option<String>,
+        reference: Option<String>,
+        show_hidden: bool,
     },
     Click {
         browser_id: String,
@@ -235,6 +271,47 @@ pub enum BrowserCliCommand {
         /// `None`: a fresh file in the controller's agent screenshot directory, which the app
         /// admits without an approval.
         out_path: Option<String>,
+        full_page: bool,
+        reference: Option<String>,
+        annotated: bool,
+    },
+    Pdf {
+        browser_id: String,
+        out_path: Option<String>,
+        format: Option<String>,
+        landscape: bool,
+        print_background: bool,
+    },
+    EmulateMedia {
+        browser_id: String,
+        media: Option<String>,
+        color_scheme: Option<String>,
+        reduced_motion: Option<String>,
+        reset: bool,
+    },
+    CheckLayout {
+        browser_id: String,
+    },
+    Batch {
+        browser_id: String,
+        steps: Vec<crate::ipc::browser_cli::BatchStep>,
+        stop_on_error: bool,
+    },
+    SecretSet {
+        name: String,
+        value: crate::ipc::browser_cli::RedactedSecret,
+        read_stdin: bool,
+    },
+    SecretList,
+    SecretClear {
+        name: Option<String>,
+    },
+    SecretFill {
+        browser_id: String,
+        generation: u64,
+        reference: Option<String>,
+        secret_name: String,
+        mode: crate::ipc::browser_cli::SecretFillMode,
     },
     Console {
         browser_id: String,
@@ -410,6 +487,8 @@ pub enum TabCliAction {
         url: Option<String>,
         workspace_id: Option<String>,
         worktree_path: Option<String>,
+        profile: Option<String>,
+        incognito: bool,
     },
     Switch {
         target: String,
@@ -569,6 +648,21 @@ where
     if args.get(2).is_some_and(|arg| arg == "login") {
         return Err(browser_login::BROWSER_LOGIN_ROUTE.into());
     }
+    if args.get(2).is_some_and(|arg| arg == "exec") {
+        return Err(browser_exec::BROWSER_EXEC_ROUTE.into());
+    }
+    if args.get(2).is_some_and(|arg| arg == "session") {
+        return Err(browser_session::BROWSER_SESSION_ROUTE.into());
+    }
+    if args.get(2).is_some_and(|arg| arg == "skills") {
+        return Err(browser_skills::BROWSER_SKILLS_ROUTE.into());
+    }
+    if args.get(2).is_some_and(|arg| arg == "history") {
+        return Err(browser_history::BROWSER_HISTORY_ROUTE.into());
+    }
+    if args.get(2).is_some_and(|arg| arg == "memory") {
+        return Err(browser_memory::BROWSER_MEMORY_ROUTE.into());
+    }
     if args
         .get(2)
         .is_some_and(|arg| matches!(arg.as_str(), "pipe" | "repl" | "mcp"))
@@ -587,11 +681,40 @@ where
                 Some("request-use") => A::RequestUse { handle: required_option(&args, "--handle")? },
                 Some("fill") => A::Fill { handle: required_option(&args, "--handle")?, grant: required_option(&args, "--grant")? },
                 Some("totp") => A::Totp { handle: required_option(&args, "--handle")?, grant: required_option(&args, "--grant")? },
-                _ => return Err("usage: ferryx browser vault <list-for-page|request-use|fill|totp> --browser-id <id> [--handle <handle>] [--grant <grant>]".into()),
+                Some("generate-password") => {
+                    let length = optional_option(&args, "--length")?
+                        .map(|v| v.parse::<u32>().map_err(|_| "--length must be an unsigned integer".to_string()))
+                        .transpose()?;
+                    let word_count = optional_option(&args, "--word-count")?
+                        .map(|v| v.parse::<u32>().map_err(|_| "--word-count must be an unsigned integer".to_string()))
+                        .transpose()?;
+                    let mode = optional_option(&args, "--mode")?;
+                    if let Some(m) = mode.as_deref() {
+                        if !matches!(m.to_ascii_lowercase().as_str(), "password" | "passphrase") {
+                            return Err(format!("unknown vault generate-password --mode `{m}`: use password or passphrase"));
+                        }
+                    }
+                    A::GeneratePassword {
+                        length,
+                        mode,
+                        include_lowercase: args.iter().any(|a| a == "--no-lowercase").then_some(false),
+                        include_uppercase: args.iter().any(|a| a == "--no-uppercase").then_some(false),
+                        include_digits: args.iter().any(|a| a == "--no-digits").then_some(false),
+                        include_symbols: args.iter().any(|a| a == "--no-symbols").then_some(false),
+                        avoid_ambiguous: args.iter().any(|a| a == "--avoid-ambiguous").then_some(true),
+                        word_count,
+                        separator: optional_option(&args, "--separator")?,
+                        capitalize: args.iter().any(|a| a == "--capitalize").then_some(true),
+                        include_number: args.iter().any(|a| a == "--include-number").then_some(true),
+                        store_as: optional_option(&args, "--store-as")?,
+                    }
+                }
+                _ => return Err("usage: ferryx browser vault <list-for-page|request-use|fill|totp|generate-password> --browser-id <id> [--handle <handle>] [--grant <grant>]".into()),
             };
             Ok(BrowserCliCommand::Vault { browser_id, action })
         }
         Some("list") => Ok(BrowserCliCommand::List),
+        Some("profiles") => Ok(BrowserCliCommand::Profiles),
         Some("open") => {
             let url = required_option(&args, "--url")?;
             let workspace_id = optional_option(&args, "--workspace")?.or_else(|| {
@@ -604,10 +727,14 @@ where
                     .ok()
                     .filter(|v| !v.trim().is_empty())
             });
+            let profile = optional_option(&args, "--profile")?;
+            let incognito = args.iter().any(|arg| arg == "--incognito");
             Ok(BrowserCliCommand::Open {
                 url,
                 workspace_id,
                 worktree_path,
+                profile,
+                incognito,
             })
         }
         Some("navigate") | Some("goto") => {
@@ -642,8 +769,18 @@ where
         }
         Some("snapshot") => {
             let browser_id = required_option(&args, "--browser-id")?;
+            let diff = args.iter().any(|arg| arg == "--diff");
+            let selector = optional_option(&args, "--selector")?;
+            let reference = optional_option(&args, "--ref")?;
+            let show_hidden = args.iter().any(|arg| arg == "--show-hidden");
             match optional_option(&args, "--mode")?.as_deref() {
-                None | Some("elements") => Ok(BrowserCliCommand::Snapshot { browser_id }),
+                None | Some("elements") => Ok(BrowserCliCommand::Snapshot {
+                    browser_id,
+                    diff,
+                    selector,
+                    reference,
+                    show_hidden,
+                }),
                 Some("text") => Ok(BrowserCliCommand::SnapshotText {
                     browser_id,
                     max_chars: optional_option(&args, "--max-chars")?
@@ -653,6 +790,10 @@ where
                                 .map_err(|_| "--max-chars must be an unsigned integer")
                         })
                         .transpose()?,
+                    diff,
+                    selector,
+                    reference,
+                    show_hidden,
                 }),
                 Some(other) => Err(format!(
                     "unknown snapshot --mode {other:?}: use elements or text"
@@ -671,14 +812,30 @@ where
         }
         Some("fill") => {
             let browser_id = required_option(&args, "--browser-id")?;
-            Ok(BrowserCliCommand::Fill {
-                browser_id,
-                generation: required_option(&args, "--generation")?
-                    .parse()
-                    .map_err(|_| "--generation must be an unsigned integer")?,
-                reference: required_option(&args, "--ref")?,
-                value: required_option(&args, "--value")?,
-            })
+            let generation = required_option(&args, "--generation")?
+                .parse()
+                .map_err(|_| "--generation must be an unsigned integer")?;
+            let reference = required_option(&args, "--ref")?;
+            match (
+                optional_option(&args, "--value")?,
+                optional_option(&args, "--secret")?,
+            ) {
+                (Some(_), Some(_)) => Err("pass either --value or --secret, not both".into()),
+                (Some(value), None) => Ok(BrowserCliCommand::Fill {
+                    browser_id,
+                    generation,
+                    reference,
+                    value,
+                }),
+                (None, Some(secret_name)) => Ok(BrowserCliCommand::SecretFill {
+                    browser_id,
+                    generation,
+                    reference: Some(reference),
+                    secret_name,
+                    mode: crate::ipc::browser_cli::SecretFillMode::Fill,
+                }),
+                (None, None) => Err("missing required option --value (or --secret)".into()),
+            }
         }
         Some("keypress") => {
             let browser_id = required_option(&args, "--browser-id")?;
@@ -741,12 +898,28 @@ where
         }
         Some("type") => {
             let browser_id = required_option(&args, "--browser-id")?;
-            Ok(BrowserCliCommand::Type {
-                browser_id,
-                generation: parse_required_generation(&args)?,
-                reference: optional_option(&args, "--ref")?,
-                text: required_option(&args, "--text")?,
-            })
+            let generation = parse_required_generation(&args)?;
+            let reference = optional_option(&args, "--ref")?;
+            match (
+                optional_option(&args, "--text")?,
+                optional_option(&args, "--secret")?,
+            ) {
+                (Some(_), Some(_)) => Err("pass either --text or --secret, not both".into()),
+                (Some(text), None) => Ok(BrowserCliCommand::Type {
+                    browser_id,
+                    generation,
+                    reference,
+                    text,
+                }),
+                (None, Some(secret_name)) => Ok(BrowserCliCommand::SecretFill {
+                    browser_id,
+                    generation,
+                    reference,
+                    secret_name,
+                    mode: crate::ipc::browser_cli::SecretFillMode::Type,
+                }),
+                (None, None) => Err("missing required option --text (or --secret)".into()),
+            }
         }
         Some("scroll") => {
             let browser_id = required_option(&args, "--browser-id")?;
@@ -825,14 +998,42 @@ where
                         reference: required_option(&args, "--ref")?,
                         value: required_option(&args, "--value")?,
                     },
-                    "fill" => BrowserAutomationAction::Fill {
-                        reference: required_option(&args, "--ref")?,
-                        value: required_option(&args, "--value")?,
-                    },
-                    "type" => BrowserAutomationAction::Type {
-                        reference: optional_option(&args, "--ref")?,
-                        text: required_option(&args, "--text")?,
-                    },
+                    "fill" => {
+                        if let Some(secret_name) = optional_option(&args, "--secret")? {
+                            if optional_option(&args, "--value")?.is_some() {
+                                return Err("pass either --value or --secret, not both".into());
+                            }
+                            return Ok(BrowserCliCommand::SecretFill {
+                                browser_id,
+                                generation,
+                                reference: Some(required_option(&args, "--ref")?),
+                                secret_name,
+                                mode: crate::ipc::browser_cli::SecretFillMode::Fill,
+                            });
+                        }
+                        BrowserAutomationAction::Fill {
+                            reference: required_option(&args, "--ref")?,
+                            value: required_option(&args, "--value")?,
+                        }
+                    }
+                    "type" => {
+                        if let Some(secret_name) = optional_option(&args, "--secret")? {
+                            if optional_option(&args, "--text")?.is_some() {
+                                return Err("pass either --text or --secret, not both".into());
+                            }
+                            return Ok(BrowserCliCommand::SecretFill {
+                                browser_id,
+                                generation,
+                                reference: optional_option(&args, "--ref")?,
+                                secret_name,
+                                mode: crate::ipc::browser_cli::SecretFillMode::Type,
+                            });
+                        }
+                        BrowserAutomationAction::Type {
+                            reference: optional_option(&args, "--ref")?,
+                            text: required_option(&args, "--text")?,
+                        }
+                    }
                     "keypress" => BrowserAutomationAction::Keypress {
                         key: required_option(&args, "--key")?,
                     },
@@ -884,11 +1085,102 @@ where
         Some("screenshot") => {
             let browser_id = required_option(&args, "--browser-id")?;
             let out_path = optional_option(&args, "--out")?;
+            let full_page = args.iter().any(|arg| arg == "--full-page");
+            let reference = optional_option(&args, "--ref")?;
+            let annotated = args.iter().any(|arg| arg == "--annotated");
             Ok(BrowserCliCommand::Screenshot {
                 browser_id,
                 out_path,
+                full_page,
+                reference,
+                annotated,
             })
         }
+        Some("pdf") => {
+            let browser_id = required_option(&args, "--browser-id")?;
+            let out_path = optional_option(&args, "--out")?;
+            let format = optional_option(&args, "--format")?;
+            let landscape = args.iter().any(|arg| arg == "--landscape");
+            let print_background = !args.iter().any(|arg| arg == "--no-background");
+            Ok(BrowserCliCommand::Pdf {
+                browser_id,
+                out_path,
+                format,
+                landscape,
+                print_background,
+            })
+        }
+        Some("emulate-media") => {
+            let browser_id = required_option(&args, "--browser-id")?;
+            let media = optional_option(&args, "--media")?;
+            let color_scheme = optional_option(&args, "--color-scheme")?;
+            let reduced_motion = optional_option(&args, "--reduced-motion")?;
+            let reset = args.iter().any(|arg| arg == "--reset");
+            if !reset && media.is_none() && color_scheme.is_none() && reduced_motion.is_none() {
+                return Err(
+                    "emulate-media requires --reset or at least one of --media, --color-scheme, --reduced-motion"
+                        .into(),
+                );
+            }
+            Ok(BrowserCliCommand::EmulateMedia {
+                browser_id,
+                media,
+                color_scheme,
+                reduced_motion,
+                reset,
+            })
+        }
+        Some("check-layout") => {
+            let browser_id = required_option(&args, "--browser-id")?;
+            Ok(BrowserCliCommand::CheckLayout { browser_id })
+        }
+        Some("batch") => {
+            let browser_id = required_option(&args, "--browser-id")?;
+            let raw = required_option(&args, "--steps")?;
+            let raw_steps = serde_json::from_str::<Vec<serde_json::Value>>(&raw)
+                .map_err(|error| format!("invalid --steps JSON array: {error}"))?;
+            let steps = crate::browser::agent::pipe::parse_batch_steps(&raw_steps)
+                .map_err(|error| error.message)?;
+            let stop_on_error = !args.iter().any(|arg| arg == "--continue-on-error");
+            Ok(BrowserCliCommand::Batch {
+                browser_id,
+                steps,
+                stop_on_error,
+            })
+        }
+        Some("secret") => match args.get(3).map(String::as_str) {
+            Some("set") => {
+                let name = required_option(&args, "--name")?;
+                let from_stdin = args.iter().any(|arg| arg == "--stdin");
+                let from_value = optional_option(&args, "--value")?;
+                let (value, read_stdin) = match (from_value, from_stdin) {
+                    (Some(_), true) => {
+                        return Err("pass either --value or --stdin, not both".into());
+                    }
+                    (Some(value), false) => (value, false),
+                    (None, true) => (String::new(), true),
+                    (None, false) => {
+                        return Err(
+                            "usage: ferryx browser secret set --name <name> (--value <value> | --stdin)"
+                                .into(),
+                        );
+                    }
+                };
+                Ok(BrowserCliCommand::SecretSet {
+                    name,
+                    value: crate::ipc::browser_cli::RedactedSecret::new(value),
+                    read_stdin,
+                })
+            }
+            Some("list") => Ok(BrowserCliCommand::SecretList),
+            Some("clear") => Ok(BrowserCliCommand::SecretClear {
+                name: optional_option(&args, "--name")?,
+            }),
+            _ => Err(
+                "usage: ferryx browser secret <set|list|clear> [--name <name>] [--value <value> | --stdin]"
+                    .into(),
+            ),
+        },
         Some("console") => {
             let browser_id = required_option(&args, "--browser-id")?;
             let errors_only = args.iter().any(|arg| arg == "--errors");
@@ -1559,6 +1851,7 @@ where
                 if arg == "--url"
                     || arg == "--workspace"
                     || arg == "--worktree-path"
+                    || arg == "--profile"
                     || arg == "--browser-id"
                     || arg == "--index"
                     || arg == "--target"
@@ -1589,10 +1882,14 @@ where
                             .ok()
                             .filter(|v| !v.trim().is_empty())
                     });
+                    let profile = optional_option(&args, "--profile")?;
+                    let incognito = args.iter().any(|arg| arg == "--incognito");
                     TabCliAction::New {
                         url,
                         workspace_id,
                         worktree_path,
+                        profile,
+                        incognito,
                     }
                 }
                 Some("switch") => {
@@ -2294,6 +2591,7 @@ fn browser_cli_verb(command: &BrowserCliCommand) -> &'static str {
     match command {
         BrowserCliCommand::Vault { .. } => "vault",
         BrowserCliCommand::List => "list",
+        BrowserCliCommand::Profiles => "profiles",
         BrowserCliCommand::Open { .. } => "open",
         BrowserCliCommand::Navigate { .. } => "navigate",
         BrowserCliCommand::Back { .. } => "back",
@@ -2320,6 +2618,14 @@ fn browser_cli_verb(command: &BrowserCliCommand) -> &'static str {
         BrowserCliCommand::Act { .. } => "act",
         BrowserCliCommand::Wait { .. } => "wait",
         BrowserCliCommand::Screenshot { .. } => "screenshot",
+        BrowserCliCommand::Pdf { .. } => "pdf",
+        BrowserCliCommand::EmulateMedia { .. } => "emulate-media",
+        BrowserCliCommand::CheckLayout { .. } => "check-layout",
+        BrowserCliCommand::Batch { .. } => "batch",
+        BrowserCliCommand::SecretSet { .. }
+        | BrowserCliCommand::SecretList
+        | BrowserCliCommand::SecretClear { .. } => "secret",
+        BrowserCliCommand::SecretFill { .. } => "fill",
         BrowserCliCommand::Console { .. } => "console",
         BrowserCliCommand::Errors { .. } => "errors",
         BrowserCliCommand::Focus { .. } => "focus",
@@ -2348,14 +2654,19 @@ fn browser_cli_request(command: BrowserCliCommand) -> BrowserCliRequest {
             BrowserCliRequest::Vault { browser_id, action }
         }
         BrowserCliCommand::List => BrowserCliRequest::List,
+        BrowserCliCommand::Profiles => BrowserCliRequest::ProfilesList,
         BrowserCliCommand::Open {
             url,
             workspace_id,
             worktree_path,
+            profile,
+            incognito,
         } => BrowserCliRequest::Open {
             url,
             workspace_id,
             worktree_path,
+            profile,
+            incognito,
         },
         BrowserCliCommand::Navigate { browser_id, url } => {
             BrowserCliRequest::Navigate { browser_id, url }
@@ -2365,15 +2676,47 @@ fn browser_cli_request(command: BrowserCliCommand) -> BrowserCliRequest {
         BrowserCliCommand::Reload { browser_id } => BrowserCliRequest::Reload { browser_id },
         BrowserCliCommand::Close { browser_id } => BrowserCliRequest::Close { browser_id },
         BrowserCliCommand::Identify => BrowserCliRequest::Identify,
-        BrowserCliCommand::Url { browser_id } => BrowserCliRequest::Snapshot { browser_id },
-        BrowserCliCommand::Title { browser_id } => BrowserCliRequest::Snapshot { browser_id },
-        BrowserCliCommand::Snapshot { browser_id } => BrowserCliRequest::Snapshot { browser_id },
+        BrowserCliCommand::Url { browser_id } => BrowserCliRequest::Snapshot {
+            browser_id,
+            diff: false,
+            selector: None,
+            reference: None,
+            show_hidden: false,
+        },
+        BrowserCliCommand::Title { browser_id } => BrowserCliRequest::Snapshot {
+            browser_id,
+            diff: false,
+            selector: None,
+            reference: None,
+            show_hidden: false,
+        },
+        BrowserCliCommand::Snapshot {
+            browser_id,
+            diff,
+            selector,
+            reference,
+            show_hidden,
+        } => BrowserCliRequest::Snapshot {
+            browser_id,
+            diff,
+            selector,
+            reference,
+            show_hidden,
+        },
         BrowserCliCommand::SnapshotText {
             browser_id,
             max_chars,
+            diff,
+            selector,
+            reference,
+            show_hidden,
         } => BrowserCliRequest::SnapshotText {
             browser_id,
             max_chars,
+            diff,
+            selector,
+            reference,
+            show_hidden,
         },
         BrowserCliCommand::Click {
             browser_id,
@@ -2556,10 +2899,75 @@ fn browser_cli_request(command: BrowserCliCommand) -> BrowserCliRequest {
         BrowserCliCommand::Screenshot {
             browser_id,
             out_path,
+            full_page,
+            reference,
+            annotated,
         } => BrowserCliRequest::Screenshot {
             browser_id,
             // `run_browser_cli` names the agent-directory file first; an empty path is refused.
             out_path: out_path.unwrap_or_default(),
+            full_page,
+            reference,
+            annotated,
+        },
+        BrowserCliCommand::Pdf {
+            browser_id,
+            out_path,
+            format,
+            landscape,
+            print_background,
+        } => BrowserCliRequest::Pdf {
+            browser_id,
+            out_path,
+            format,
+            landscape,
+            print_background,
+        },
+        BrowserCliCommand::EmulateMedia {
+            browser_id,
+            media,
+            color_scheme,
+            reduced_motion,
+            reset,
+        } => BrowserCliRequest::EmulateMedia {
+            browser_id,
+            media,
+            color_scheme,
+            reduced_motion,
+            reset,
+        },
+        BrowserCliCommand::CheckLayout { browser_id } => {
+            BrowserCliRequest::CheckLayout { browser_id }
+        }
+        BrowserCliCommand::Batch {
+            browser_id,
+            steps,
+            stop_on_error,
+        } => BrowserCliRequest::Batch {
+            browser_id,
+            steps,
+            stop_on_error,
+        },
+        BrowserCliCommand::SecretSet {
+            name,
+            value,
+            read_stdin: _,
+        } => BrowserCliRequest::SecretSet { name, value },
+        BrowserCliCommand::SecretList => BrowserCliRequest::SecretList,
+        BrowserCliCommand::SecretClear { name } => BrowserCliRequest::SecretClear { name },
+        BrowserCliCommand::SecretFill {
+            browser_id,
+            generation,
+            reference,
+            secret_name,
+            mode,
+        } => BrowserCliRequest::SecretFill {
+            browser_id,
+            generation,
+            reference,
+            secret_name,
+            mode,
+            postcondition: None,
         },
         BrowserCliCommand::Console {
             browser_id,
@@ -2697,10 +3105,14 @@ fn browser_cli_request(command: BrowserCliCommand) -> BrowserCliRequest {
                 url,
                 workspace_id,
                 worktree_path,
+                profile,
+                incognito,
             } => BrowserCliRequest::TabNew {
                 url,
                 workspace_id,
                 worktree_path,
+                profile,
+                incognito,
             },
             TabCliAction::Switch { target } => {
                 if let Ok(idx) = target.parse::<usize>() {
@@ -6150,11 +6562,17 @@ fn format_browser_cli_response(
         BrowserCliResponse::List { sessions } => {
             serde_json::to_string(&sessions).map_err(|error| error.to_string())
         }
+        BrowserCliResponse::Profiles { profiles } => {
+            serde_json::to_string(&profiles).map_err(|error| error.to_string())
+        }
         BrowserCliResponse::Snapshot { snapshot } => match command {
             BrowserCliCommand::Url { .. } => Ok(snapshot.url),
             BrowserCliCommand::Title { .. } => Ok(snapshot.title),
             _ => serde_json::to_string(&snapshot).map_err(|error| error.to_string()),
         },
+        response @ BrowserCliResponse::SnapshotDiff { .. } => {
+            serde_json::to_string(&response).map_err(|error| error.to_string())
+        }
         response @ BrowserCliResponse::SnapshotText { .. } => {
             // JSON, so the generation an act on these refs needs travels with the text.
             serde_json::to_string(&response).map_err(|error| error.to_string())
@@ -6203,6 +6621,12 @@ fn format_browser_cli_response(
         BrowserCliResponse::Waited => Ok("waited".into()),
         BrowserCliResponse::Focused => Ok("focused".into()),
         BrowserCliResponse::ScreenshotSaved { path } => Ok(path),
+        BrowserCliResponse::PdfSaved { path, bytes } => serde_json::to_string(&serde_json::json!({
+            "type": "pdfSaved",
+            "path": path,
+            "bytes": bytes
+        }))
+        .map_err(|error| error.to_string()),
         BrowserCliResponse::ConsoleEntries { entries } => {
             serde_json::to_string(&entries).map_err(|error| error.to_string())
         }
@@ -6290,6 +6714,26 @@ fn format_browser_cli_response(
         BrowserCliResponse::NetworkBody { body } => Ok(body.to_string()),
         BrowserCliResponse::ViewportChanged { reset } => {
             Ok(serde_json::json!({ "type": "viewportChanged", "reset": reset }).to_string())
+        }
+        BrowserCliResponse::MediaEmulated { reset } => {
+            Ok(serde_json::json!({ "type": "mediaEmulated", "reset": reset }).to_string())
+        }
+        BrowserCliResponse::LayoutChecked { report } => {
+            serde_json::to_string(&report).map_err(|error| error.to_string())
+        }
+        response @ BrowserCliResponse::BatchCompleted { .. } => {
+            serde_json::to_string(&response).map_err(|error| error.to_string())
+        }
+        BrowserCliResponse::SecretStored { secret } => serde_json::to_string(&serde_json::json!({
+            "type": "secretStored",
+            "secret": secret
+        }))
+        .map_err(|error| error.to_string()),
+        BrowserCliResponse::SecretList { secrets } => {
+            serde_json::to_string(&secrets).map_err(|error| error.to_string())
+        }
+        BrowserCliResponse::SecretCleared { cleared } => {
+            Ok(serde_json::json!({ "type": "secretCleared", "cleared": cleared }).to_string())
         }
         BrowserCliResponse::TabLeaseAcquired {
             browser_id,
@@ -6486,6 +6930,21 @@ fn with_cli_postcondition(request: BrowserCliRequest) -> Result<BrowserCliReques
             request.postcondition = Some(condition);
             Ok(BrowserCliRequest::Act { request })
         }
+        BrowserCliRequest::SecretFill {
+            browser_id,
+            generation,
+            reference,
+            secret_name,
+            mode,
+            postcondition: _,
+        } => Ok(BrowserCliRequest::SecretFill {
+            browser_id,
+            generation,
+            reference,
+            secret_name,
+            mode,
+            postcondition: Some(condition),
+        }),
         _ => Err("--expect-* options apply to act commands only".into()),
     }
 }
@@ -6561,15 +7020,18 @@ pub enum BrowserAdapter {
     /// Interactive debugging REPL; every tab command needs an explicit `lease <id>` first.
     Repl,
     Mcp,
+    /// Read-only memory and history MCP server (`ferryx browser mcp --memory`).
+    MemoryMcp,
     McpAdmin(crate::browser::agent::mcp_registration::McpAdminCommand),
 }
 
-/// Parsed invocation of `ferryx browser pipe|repl|mcp [--host <id>] [--controller <uuid>]`.
+/// Parsed invocation of `ferryx browser pipe|repl|mcp [--host <id>] [--controller <uuid>] [--compact]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserAdapterInvocation {
     pub adapter: BrowserAdapter,
     pub controller: Option<String>,
     pub host: Option<String>,
+    pub compact: bool,
 }
 
 fn take_host_option(args: &mut Vec<String>) -> Result<Option<String>, String> {
@@ -6586,7 +7048,16 @@ fn take_host_option(args: &mut Vec<String>) -> Result<Option<String>, String> {
     Ok(Some(value))
 }
 
-/// Parses `ferryx browser pipe|repl|mcp [--host <id>] [--controller <uuid>]` (and the
+fn take_bool_flag(args: &mut Vec<String>, flag: &str) -> bool {
+    if let Some(index) = args.iter().position(|arg| arg == flag) {
+        args.remove(index);
+        true
+    } else {
+        false
+    }
+}
+
+/// Parses `ferryx browser pipe|repl|mcp [--host <id>] [--controller <uuid>] [--compact]` (and the
 /// prefix-rewritten form `ferryx browser --host <id> pipe|repl|mcp [--controller <uuid>]`);
 /// returns `None` for other command lines.
 pub fn parse_browser_adapter_cli_with_host<I, T>(
@@ -6632,20 +7103,61 @@ where
                 adapter: BrowserAdapter::McpAdmin(command),
                 controller: None,
                 host: None,
+                compact: false,
             }));
         }
+    }
+    let memory_only = if adapter == BrowserAdapter::Mcp {
+        take_bool_flag(&mut args, "--memory")
+    } else {
+        false
+    };
+    let compact = if adapter == BrowserAdapter::Mcp {
+        take_bool_flag(&mut args, "--compact")
+    } else {
+        false
+    };
+    if memory_only {
+        if host.is_some() {
+            return Some(Err(
+                "`ferryx browser mcp --memory` reads local memory and history only and does not take --host"
+                    .to_string(),
+            ));
+        }
+        if compact {
+            return Some(Err(
+                "`ferryx browser mcp --memory` cannot be combined with --compact".to_string(),
+            ));
+        }
+        if args.len() > 3 {
+            return Some(Err(
+                "`ferryx browser mcp --memory` takes no other arguments".to_string(),
+            ));
+        }
+        return Some(Ok(BrowserAdapterInvocation {
+            adapter: BrowserAdapter::MemoryMcp,
+            controller: None,
+            host: None,
+            compact: false,
+        }));
     }
     Some(
         crate::browser::agent::client::take_controller_option(&mut args).and_then(|controller| {
             if args.len() > 3 {
+                let extra_hint = if adapter == BrowserAdapter::Mcp {
+                    " --host <id>, --controller <uuid>, --compact, and --memory"
+                } else {
+                    " --host <id> and --controller <uuid>"
+                };
                 return Err(format!(
-                    "`ferryx browser {name}` takes no arguments besides --host <id> and --controller <uuid>"
+                    "`ferryx browser {name}` takes no arguments besides{extra_hint}"
                 ));
             }
             Ok(BrowserAdapterInvocation {
                 adapter,
                 controller,
                 host,
+                compact,
             })
         }),
     )
@@ -6672,6 +7184,7 @@ pub fn run_browser_adapter_cli(
         adapter,
         controller,
         host: None,
+        compact: false,
     })
 }
 
@@ -6693,10 +7206,16 @@ pub fn run_browser_adapter_cli_with_host(
             invocation.controller,
             invocation.host,
         )),
-        BrowserAdapter::Mcp => runtime.block_on(crate::browser::agent::mcp::run_stdio_with_host(
-            invocation.controller,
-            invocation.host,
-        )),
+        BrowserAdapter::Mcp => {
+            runtime.block_on(crate::browser::agent::mcp::run_stdio_with_options(
+                invocation.controller,
+                invocation.host,
+                crate::browser::agent::mcp::McpServerOptions {
+                    compact: invocation.compact,
+                },
+            ))
+        }
+        BrowserAdapter::MemoryMcp => runtime.block_on(crate::browser_mcp::memory_mcp::run_stdio()),
         BrowserAdapter::McpAdmin(command) => crate::browser::agent::mcp_registration::run_admin(
             command,
             None,
@@ -6731,11 +7250,39 @@ pub fn forward_inbound_url(url: String) -> Result<(), String> {
     }
 }
 
+fn resolve_secret_set_from_reader(
+    command: BrowserCliCommand,
+    mut reader: impl std::io::Read,
+) -> Result<BrowserCliCommand, String> {
+    let BrowserCliCommand::SecretSet {
+        name,
+        read_stdin: true,
+        ..
+    } = command
+    else {
+        return Ok(command);
+    };
+    let mut buf = String::new();
+    reader
+        .read_to_string(&mut buf)
+        .map_err(|error| format!("failed to read secret from stdin: {error}"))?;
+    let trimmed = buf.trim_end_matches(&['\r', '\n'][..]).to_string();
+    if trimmed.is_empty() {
+        return Err("secret value read from --stdin cannot be empty".into());
+    }
+    Ok(BrowserCliCommand::SecretSet {
+        name,
+        value: crate::ipc::browser_cli::RedactedSecret::new(trimmed),
+        read_stdin: false,
+    })
+}
+
 pub fn run_browser_cli(command: BrowserCliCommand) -> Result<(), String> {
     let runtime = browser_cli_runtime()?;
     let cwd = std::env::current_dir()
         .map_err(|error| format!("failed to read current directory: {error}"))?;
     let home = cli_home_dir();
+    let command = resolve_secret_set_from_reader(command, std::io::stdin())?;
     let command = with_default_screenshot_path(command)?;
     let request = absolutize_browser_cli_paths(
         with_cli_postcondition(browser_cli_request(command.clone()))?,
@@ -6756,6 +7303,9 @@ fn with_default_screenshot_path(command: BrowserCliCommand) -> Result<BrowserCli
     let BrowserCliCommand::Screenshot {
         browser_id,
         out_path: None,
+        full_page,
+        reference,
+        annotated,
     } = command
     else {
         return Ok(command);
@@ -6773,6 +7323,9 @@ fn with_default_screenshot_path(command: BrowserCliCommand) -> Result<BrowserCli
     Ok(BrowserCliCommand::Screenshot {
         browser_id,
         out_path: Some(out_path),
+        full_page,
+        reference,
+        annotated,
     })
 }
 
@@ -6786,7 +7339,7 @@ fn browser_command_id(command: &BrowserCliCommand) -> Option<&str> {
         | BrowserCliCommand::Close { browser_id }
         | BrowserCliCommand::Url { browser_id }
         | BrowserCliCommand::Title { browser_id }
-        | BrowserCliCommand::Snapshot { browser_id }
+        | BrowserCliCommand::Snapshot { browser_id, .. }
         | BrowserCliCommand::SnapshotText { browser_id, .. }
         | BrowserCliCommand::Click { browser_id, .. }
         | BrowserCliCommand::Fill { browser_id, .. }
@@ -6804,6 +7357,11 @@ fn browser_command_id(command: &BrowserCliCommand) -> Option<&str> {
         | BrowserCliCommand::Act { browser_id, .. }
         | BrowserCliCommand::Wait { browser_id, .. }
         | BrowserCliCommand::Screenshot { browser_id, .. }
+        | BrowserCliCommand::Pdf { browser_id, .. }
+        | BrowserCliCommand::EmulateMedia { browser_id, .. }
+        | BrowserCliCommand::CheckLayout { browser_id }
+        | BrowserCliCommand::Batch { browser_id, .. }
+        | BrowserCliCommand::SecretFill { browser_id, .. }
         | BrowserCliCommand::Console { browser_id, .. }
         | BrowserCliCommand::Errors { browser_id, .. }
         | BrowserCliCommand::Focus { browser_id, .. }
@@ -6822,11 +7380,15 @@ fn browser_command_id(command: &BrowserCliCommand) -> Option<&str> {
         | BrowserCliCommand::State { browser_id, .. } => Some(browser_id),
         BrowserCliCommand::Vault { browser_id, .. } => Some(browser_id),
         BrowserCliCommand::List
+        | BrowserCliCommand::Profiles
         | BrowserCliCommand::Open { .. }
         | BrowserCliCommand::Identify
         | BrowserCliCommand::Download { .. }
         | BrowserCliCommand::Extensions { .. }
-        | BrowserCliCommand::Tab { .. } => None,
+        | BrowserCliCommand::Tab { .. }
+        | BrowserCliCommand::SecretSet { .. }
+        | BrowserCliCommand::SecretList
+        | BrowserCliCommand::SecretClear { .. } => None,
     }
 }
 
@@ -6903,6 +7465,12 @@ fn leak_error_code(code: String) -> &'static str {
         "BROWSER_EVAL_REQUIRES_LOCAL_APPROVAL" => "BROWSER_EVAL_REQUIRES_LOCAL_APPROVAL",
         "APPROVAL_NEEDS_APP" => "APPROVAL_NEEDS_APP",
         "OPERATION_OUTCOME_UNKNOWN" => "OPERATION_OUTCOME_UNKNOWN",
+        "BROWSER_SECRET_NOT_FOUND" => "BROWSER_SECRET_NOT_FOUND",
+        "BROWSER_SECRET_INVALID" => "BROWSER_SECRET_INVALID",
+        "BROWSER_STALE_REF" => "BROWSER_STALE_REF",
+        "BROWSER_STALE_GENERATION" => "BROWSER_STALE_GENERATION",
+        "BROWSER_CREDENTIAL_BLOCKED" => "BROWSER_CREDENTIAL_BLOCKED",
+        "BROWSER_CLI_REQUEST_INVALID" => "BROWSER_CLI_REQUEST_INVALID",
         _ => "BROWSER_CLI_INVALID_OR_UNAVAILABLE",
     }
 }
@@ -6937,6 +7505,12 @@ pub fn run_browser_cli_on_daemon(command: BrowserCliCommand) -> Result<(), HostR
 /// falls back cleanly to the legacy `browserRemoteV1` subset when the target lacks
 /// `browserAgentV1`. Never retries a lost answer (`OPERATION_OUTCOME_UNKNOWN`).
 pub fn run_browser_cli_on_host(host: &str, command: BrowserCliCommand) -> Result<(), HostRefusal> {
+    let command = resolve_secret_set_from_reader(command, std::io::stdin()).map_err(|message| {
+        HostRefusal {
+            code: "BROWSER_CLI_INVALID",
+            message,
+        }
+    })?;
     let request =
         with_cli_postcondition(browser_cli_request(command.clone())).map_err(|message| {
             HostRefusal {
@@ -7292,6 +7866,8 @@ fn daemon_refusal(answer: String) -> HostRefusal {
         "BROWSER_EVAL_REQUIRES_LOCAL_APPROVAL" => "BROWSER_EVAL_REQUIRES_LOCAL_APPROVAL",
         "BROWSER_STALE_LEASE" => "BROWSER_STALE_LEASE",
         "BROWSER_CREDENTIAL_BLOCKED" => "BROWSER_CREDENTIAL_BLOCKED",
+        "BROWSER_SECRET_NOT_FOUND" => "BROWSER_SECRET_NOT_FOUND",
+        "BROWSER_SECRET_INVALID" => "BROWSER_SECRET_INVALID",
         "BROWSER_INVALID_REQUEST" => "BROWSER_INVALID_REQUEST",
         "BROWSER_CLI_REQUEST_INVALID" => "BROWSER_CLI_REQUEST_INVALID",
         "BROWSER_WAIT_TIMEOUT" => "BROWSER_WAIT_TIMEOUT",
@@ -7348,9 +7924,53 @@ fn absolutize_browser_cli_paths(
         BrowserCliRequest::Screenshot {
             browser_id,
             out_path,
+            full_page,
+            reference,
+            annotated,
         } => BrowserCliRequest::Screenshot {
             browser_id,
             out_path: anchor(out_path),
+            full_page,
+            reference,
+            annotated,
+        },
+        BrowserCliRequest::Pdf {
+            browser_id,
+            out_path,
+            format,
+            landscape,
+            print_background,
+        } => BrowserCliRequest::Pdf {
+            browser_id,
+            out_path: out_path.map(anchor),
+            format,
+            landscape,
+            print_background,
+        },
+        BrowserCliRequest::Batch {
+            browser_id,
+            steps,
+            stop_on_error,
+        } => BrowserCliRequest::Batch {
+            browser_id,
+            steps: steps
+                .into_iter()
+                .map(|step| match step {
+                    crate::ipc::browser_cli::BatchStep::Screenshot {
+                        out_path,
+                        full_page,
+                        reference,
+                        annotated,
+                    } => crate::ipc::browser_cli::BatchStep::Screenshot {
+                        out_path: out_path.map(anchor),
+                        full_page,
+                        reference,
+                        annotated,
+                    },
+                    other => other,
+                })
+                .collect(),
+            stop_on_error,
         },
         BrowserCliRequest::StateSave {
             browser_id,
@@ -8014,6 +8634,10 @@ mod tests {
             },
             BrowserCliCommand::Snapshot {
                 browser_id: "b1".into(),
+                diff: false,
+                selector: None,
+                reference: None,
+                show_hidden: false,
             },
         ] {
             assert!(browser_remote_command(&command).is_ok(), "{command:?}");
@@ -9949,6 +10573,8 @@ mod tests {
                 url: "https://example.com".into(),
                 workspace_id: None,
                 worktree_path: None,
+                profile: None,
+                incognito: false,
             }
         );
 
@@ -9958,6 +10584,8 @@ mod tests {
                 url: "https://example.com".into(),
                 workspace_id: Some("ws-123".into()),
                 worktree_path: Some("/path/to/worktree".into()),
+                profile: None,
+                incognito: false,
             }
         );
     }
@@ -10193,10 +10821,16 @@ mod tests {
             browser_cli_request(BrowserCliCommand::Screenshot {
                 browser_id: "b-1".into(),
                 out_path: Some("/tmp/shot.png".into()),
+                full_page: false,
+                reference: None,
+                annotated: false,
             }),
             BrowserCliRequest::Screenshot {
                 browser_id: "b-1".into(),
                 out_path: "/tmp/shot.png".into(),
+                full_page: false,
+                reference: None,
+                annotated: false,
             }
         );
 
@@ -10408,11 +11042,15 @@ mod tests {
                 url: "https://example.com".into(),
                 workspace_id: Some("ws-1".into()),
                 worktree_path: Some("/tree".into()),
+                profile: None,
+                incognito: false,
             }),
             BrowserCliRequest::Open {
                 url: "https://example.com".into(),
                 workspace_id: Some("ws-1".into()),
                 worktree_path: Some("/tree".into()),
+                profile: None,
+                incognito: false,
             }
         );
 
@@ -10474,6 +11112,10 @@ mod tests {
             }),
             BrowserCliRequest::Snapshot {
                 browser_id: "b-1".into(),
+                diff: false,
+                selector: None,
+                reference: None,
+                show_hidden: false,
             }
         );
 
@@ -10483,15 +11125,27 @@ mod tests {
             }),
             BrowserCliRequest::Snapshot {
                 browser_id: "b-1".into(),
+                diff: false,
+                selector: None,
+                reference: None,
+                show_hidden: false,
             }
         );
 
         assert_eq!(
             browser_cli_request(BrowserCliCommand::Snapshot {
                 browser_id: "b-1".into(),
+                diff: false,
+                selector: None,
+                reference: None,
+                show_hidden: false,
             }),
             BrowserCliRequest::Snapshot {
                 browser_id: "b-1".into(),
+                diff: false,
+                selector: None,
+                reference: None,
+                show_hidden: false,
             }
         );
 
@@ -10806,6 +11460,10 @@ mod tests {
         let snapshot_output = format_browser_cli_response(
             &BrowserCliCommand::Snapshot {
                 browser_id: "b-1".into(),
+                diff: false,
+                selector: None,
+                reference: None,
+                show_hidden: false,
             },
             response,
         )
@@ -10949,13 +11607,21 @@ mod tests {
             snapshot(&["--mode", "text", "--max-chars", "900"]).unwrap(),
             BrowserCliCommand::SnapshotText {
                 browser_id: "b1".into(),
-                max_chars: Some(900)
+                max_chars: Some(900),
+                diff: false,
+                selector: None,
+                reference: None,
+                show_hidden: false,
             }
         );
         assert_eq!(
             snapshot(&[]).unwrap(),
             BrowserCliCommand::Snapshot {
-                browser_id: "b1".into()
+                browser_id: "b1".into(),
+                diff: false,
+                selector: None,
+                reference: None,
+                show_hidden: false,
             }
         );
         assert!(snapshot(&["--mode", "pixels"]).is_err());
@@ -10963,11 +11629,19 @@ mod tests {
         assert_eq!(
             browser_cli_request(BrowserCliCommand::SnapshotText {
                 browser_id: "b1".into(),
-                max_chars: None
+                max_chars: None,
+                diff: false,
+                selector: None,
+                reference: None,
+                show_hidden: false,
             }),
             BrowserCliRequest::SnapshotText {
                 browser_id: "b1".into(),
-                max_chars: None
+                max_chars: None,
+                diff: false,
+                selector: None,
+                reference: None,
+                show_hidden: false,
             }
         );
 
@@ -11024,6 +11698,9 @@ mod tests {
             BrowserCliCommand::Screenshot {
                 browser_id: "b-1".into(),
                 out_path: Some("/tmp/shot.png".into()),
+                full_page: false,
+                reference: None,
+                annotated: false,
             }
         );
         assert_eq!(
@@ -11031,7 +11708,10 @@ mod tests {
                 .expect("--out is optional"),
             BrowserCliCommand::Screenshot {
                 browser_id: "b-1".into(),
-                out_path: None
+                out_path: None,
+                full_page: false,
+                reference: None,
+                annotated: false,
             }
         );
     }
@@ -12254,6 +12934,8 @@ mod tests {
                     url: Some("https://example.com/app".into()),
                     workspace_id: None,
                     worktree_path: None,
+                    profile: None,
+                    incognito: false,
                 }
             }
         );
@@ -12265,6 +12947,8 @@ mod tests {
                     url: Some("https://example.com".into()),
                     workspace_id: Some("ws-1".into()),
                     worktree_path: Some("/wt/path".into()),
+                    profile: None,
+                    incognito: false,
                 }
             }
         );
@@ -12575,10 +13259,16 @@ mod tests {
             map(BrowserCliRequest::Screenshot {
                 browser_id: "b-1".into(),
                 out_path: "shots/rel.png".into(),
+                full_page: false,
+                reference: None,
+                annotated: false,
             }),
             BrowserCliRequest::Screenshot {
                 browser_id: "b-1".into(),
                 out_path: abs("shots/rel.png"),
+                full_page: false,
+                reference: None,
+                annotated: false,
             }
         );
         assert_eq!(
@@ -12623,10 +13313,16 @@ mod tests {
             map(BrowserCliRequest::Screenshot {
                 browser_id: "b-1".into(),
                 out_path: "~/shot.png".into(),
+                full_page: false,
+                reference: None,
+                annotated: false,
             }),
             BrowserCliRequest::Screenshot {
                 browser_id: "b-1".into(),
                 out_path: home.join("shot.png").to_string_lossy().into_owned(),
+                full_page: false,
+                reference: None,
+                annotated: false,
             }
         );
 
@@ -12638,6 +13334,9 @@ mod tests {
         let unchanged = BrowserCliRequest::Screenshot {
             browser_id: "b-1".into(),
             out_path: absolute,
+            full_page: false,
+            reference: None,
+            annotated: false,
         };
         assert_eq!(map(unchanged.clone()), unchanged);
         assert_eq!(map(BrowserCliRequest::List), BrowserCliRequest::List);
@@ -12734,6 +13433,10 @@ mod tests {
         let (command, params) = browser_remote_command(&BrowserCliCommand::SnapshotText {
             browser_id: "b1".into(),
             max_chars: Some(900),
+            diff: false,
+            selector: None,
+            reference: None,
+            show_hidden: false,
         })
         .unwrap();
         assert_eq!(command, "snapshot");
@@ -12945,6 +13648,8 @@ mod tests {
                 url: "https://example.com".into(),
                 workspace_id: Some("ws-from-env".into()),
                 worktree_path: Some("/path/from/env".into()),
+                profile: None,
+                incognito: false,
             }
         );
     }
@@ -14799,6 +15504,7 @@ mod act_postcondition_cli_tests {
                     adapter: expected,
                     controller: None,
                     host: Some("omarchy".into()),
+                    compact: false,
                 }
             );
 
@@ -14819,6 +15525,7 @@ mod act_postcondition_cli_tests {
                     adapter: expected,
                     controller: Some(controller_id.into()),
                     host: Some("maho-mac".into()),
+                    compact: false,
                 }
             );
 
@@ -15423,5 +16130,388 @@ mod daemon_restart_tolerance_cli_tests {
             .expect("session list should recover after daemon restart");
         server.await.unwrap();
         assert!(output.contains("s-cli-recovered"));
+    }
+
+    #[test]
+    fn phase1_aside_parity_cli_commands_parse_map_and_anchor_paths() {
+        use crate::ipc::browser_cli::{
+            BatchStep, BrowserVaultCliAction as VA, RedactedSecret, SecretFillMode,
+        };
+
+        assert_eq!(
+            parse_browser_cli(["ferryx", "browser", "profiles"]).unwrap(),
+            BrowserCliCommand::Profiles
+        );
+        assert_eq!(
+            browser_cli_request(BrowserCliCommand::Profiles),
+            BrowserCliRequest::ProfilesList
+        );
+
+        let opened = parse_browser_cli([
+            "ferryx",
+            "browser",
+            "open",
+            "--url",
+            "https://example.test/",
+            "--workspace",
+            "ws-p1",
+            "--worktree-path",
+            "/wt/p1",
+            "--profile",
+            "work",
+            "--incognito",
+        ])
+        .unwrap();
+        assert_eq!(
+            browser_cli_request(opened),
+            BrowserCliRequest::Open {
+                url: "https://example.test/".into(),
+                workspace_id: Some("ws-p1".into()),
+                worktree_path: Some("/wt/p1".into()),
+                profile: Some("work".into()),
+                incognito: true,
+            }
+        );
+
+        let tab_new = parse_browser_cli([
+            "ferryx",
+            "browser",
+            "tab",
+            "new",
+            "https://example.test/",
+            "--workspace",
+            "ws-p1",
+            "--worktree-path",
+            "/wt/p1",
+            "--profile",
+            "work",
+            "--incognito",
+        ])
+        .unwrap();
+        assert_eq!(
+            browser_cli_request(tab_new),
+            BrowserCliRequest::TabNew {
+                url: Some("https://example.test/".into()),
+                workspace_id: Some("ws-p1".into()),
+                worktree_path: Some("/wt/p1".into()),
+                profile: Some("work".into()),
+                incognito: true,
+            }
+        );
+
+        let snap = parse_browser_cli([
+            "ferryx",
+            "browser",
+            "snapshot",
+            "--browser-id",
+            "b1",
+            "--diff",
+            "--selector",
+            "main",
+            "--ref",
+            "e2",
+            "--show-hidden",
+        ])
+        .unwrap();
+        assert_eq!(
+            browser_cli_request(snap),
+            BrowserCliRequest::Snapshot {
+                browser_id: "b1".into(),
+                diff: true,
+                selector: Some("main".into()),
+                reference: Some("e2".into()),
+                show_hidden: true,
+            }
+        );
+
+        let shot = parse_browser_cli([
+            "ferryx",
+            "browser",
+            "screenshot",
+            "--browser-id",
+            "b1",
+            "--out",
+            "shots/page.png",
+            "--full-page",
+            "--ref",
+            "e5",
+            "--annotated",
+        ])
+        .unwrap();
+        assert_eq!(
+            browser_cli_request(shot),
+            BrowserCliRequest::Screenshot {
+                browser_id: "b1".into(),
+                out_path: "shots/page.png".into(),
+                full_page: true,
+                reference: Some("e5".into()),
+                annotated: true,
+            }
+        );
+
+        let pdf = parse_browser_cli([
+            "ferryx",
+            "browser",
+            "pdf",
+            "--browser-id",
+            "b1",
+            "--out",
+            "docs/out.pdf",
+            "--format",
+            "A4",
+            "--landscape",
+            "--no-background",
+        ])
+        .unwrap();
+        let pdf_req = browser_cli_request(pdf);
+        assert_eq!(
+            pdf_req,
+            BrowserCliRequest::Pdf {
+                browser_id: "b1".into(),
+                out_path: Some("docs/out.pdf".into()),
+                format: Some("A4".into()),
+                landscape: true,
+                print_background: false,
+            }
+        );
+        let cwd = std::env::temp_dir().join("ferryx-p1-cwd");
+        assert_eq!(
+            absolutize_browser_cli_paths(pdf_req, &cwd, None),
+            BrowserCliRequest::Pdf {
+                browser_id: "b1".into(),
+                out_path: Some(cwd.join("docs/out.pdf").to_string_lossy().into_owned()),
+                format: Some("A4".into()),
+                landscape: true,
+                print_background: false,
+            }
+        );
+
+        let media = parse_browser_cli([
+            "ferryx",
+            "browser",
+            "emulate-media",
+            "--browser-id",
+            "b1",
+            "--media",
+            "print",
+            "--color-scheme",
+            "dark",
+            "--reduced-motion",
+            "reduce",
+        ])
+        .unwrap();
+        assert_eq!(
+            browser_cli_request(media),
+            BrowserCliRequest::EmulateMedia {
+                browser_id: "b1".into(),
+                media: Some("print".into()),
+                color_scheme: Some("dark".into()),
+                reduced_motion: Some("reduce".into()),
+                reset: false,
+            }
+        );
+        assert!(parse_browser_cli(["ferryx", "browser", "emulate-media", "--browser-id", "b1"]).is_err());
+
+        let layout = parse_browser_cli(["ferryx", "browser", "check-layout", "--browser-id", "b1"]).unwrap();
+        assert_eq!(
+            browser_cli_request(layout),
+            BrowserCliRequest::CheckLayout {
+                browser_id: "b1".into(),
+            }
+        );
+
+        let batch = parse_browser_cli([
+            "ferryx",
+            "browser",
+            "batch",
+            "--browser-id",
+            "b1",
+            "--steps",
+            r#"[{"op":"observe","diff":true},{"op":"check_layout"}]"#,
+            "--continue-on-error",
+        ])
+        .unwrap();
+        assert_eq!(
+            browser_cli_request(batch),
+            BrowserCliRequest::Batch {
+                browser_id: "b1".into(),
+                steps: vec![
+                    BatchStep::Observe {
+                        mode: None,
+                        max_chars: None,
+                        diff: true,
+                        selector: None,
+                        reference: None,
+                        show_hidden: false,
+                    },
+                    BatchStep::CheckLayout,
+                ],
+                stop_on_error: false,
+            }
+        );
+
+        let gen_pw = parse_browser_cli([
+            "ferryx",
+            "browser",
+            "vault",
+            "generate-password",
+            "--browser-id",
+            "b1",
+            "--length",
+            "24",
+            "--mode",
+            "password",
+            "--no-symbols",
+            "--store-as",
+            "signup_pw",
+        ])
+        .unwrap();
+        assert_eq!(
+            browser_cli_request(gen_pw),
+            BrowserCliRequest::Vault {
+                browser_id: "b1".into(),
+                action: VA::GeneratePassword {
+                    length: Some(24),
+                    mode: Some("password".into()),
+                    include_lowercase: None,
+                    include_uppercase: None,
+                    include_digits: None,
+                    include_symbols: Some(false),
+                    avoid_ambiguous: None,
+                    word_count: None,
+                    separator: None,
+                    capitalize: None,
+                    include_number: None,
+                    store_as: Some("signup_pw".into()),
+                },
+            }
+        );
+
+        let secret_set = parse_browser_cli([
+            "ferryx",
+            "browser",
+            "secret",
+            "set",
+            "--name",
+            "api_key",
+            "--value",
+            "s3cr3t",
+        ])
+        .unwrap();
+        assert_eq!(
+            browser_cli_request(secret_set),
+            BrowserCliRequest::SecretSet {
+                name: "api_key".into(),
+                value: RedactedSecret::new("s3cr3t".into()),
+            }
+        );
+        // Parsing `--stdin` stays pure and non-blocking; stdin is read only at execution time.
+        let secret_stdin = parse_browser_cli([
+            "ferryx",
+            "browser",
+            "secret",
+            "set",
+            "--name",
+            "stdin_key",
+            "--stdin",
+        ])
+        .unwrap();
+        assert!(matches!(
+            secret_stdin,
+            BrowserCliCommand::SecretSet {
+                ref name,
+                read_stdin: true,
+                ..
+            } if name == "stdin_key"
+        ));
+        let resolved_stdin =
+            resolve_secret_set_from_reader(secret_stdin.clone(), std::io::Cursor::new(b"top-secret\r\n"))
+                .unwrap();
+        assert_eq!(
+            browser_cli_request(resolved_stdin),
+            BrowserCliRequest::SecretSet {
+                name: "stdin_key".into(),
+                value: RedactedSecret::new("top-secret".into()),
+            }
+        );
+        assert!(
+            resolve_secret_set_from_reader(secret_stdin, std::io::Cursor::new(b"\n")).is_err()
+        );
+        assert_eq!(
+            browser_cli_request(parse_browser_cli(["ferryx", "browser", "secret", "list"]).unwrap()),
+            BrowserCliRequest::SecretList
+        );
+        assert_eq!(
+            browser_cli_request(
+                parse_browser_cli(["ferryx", "browser", "secret", "clear", "--name", "api_key"])
+                    .unwrap()
+            ),
+            BrowserCliRequest::SecretClear {
+                name: Some("api_key".into()),
+            }
+        );
+
+        let secret_fill = parse_browser_cli([
+            "ferryx",
+            "browser",
+            "fill",
+            "--browser-id",
+            "b1",
+            "--generation",
+            "3",
+            "--ref",
+            "e1",
+            "--secret",
+            "api_key",
+        ])
+        .unwrap();
+        assert_eq!(
+            browser_cli_request(secret_fill),
+            BrowserCliRequest::SecretFill {
+                browser_id: "b1".into(),
+                generation: 3,
+                reference: Some("e1".into()),
+                secret_name: "api_key".into(),
+                mode: SecretFillMode::Fill,
+                postcondition: None,
+            }
+        );
+        assert!(parse_browser_cli([
+            "ferryx",
+            "browser",
+            "fill",
+            "--browser-id",
+            "b1",
+            "--generation",
+            "3",
+            "--ref",
+            "e1",
+            "--value",
+            "plain",
+            "--secret",
+            "api_key",
+        ])
+        .is_err());
+
+        let compact_mcp = parse_browser_adapter_cli_with_host([
+            "ferryx",
+            "browser",
+            "mcp",
+            "--compact",
+        ])
+        .expect("recognized")
+        .expect("valid");
+        assert_eq!(
+            compact_mcp,
+            BrowserAdapterInvocation {
+                adapter: BrowserAdapter::Mcp,
+                controller: None,
+                host: None,
+                compact: true,
+            }
+        );
+        assert!(parse_browser_adapter_cli_with_host(["ferryx", "browser", "pipe", "--compact"])
+            .expect("recognized")
+            .is_err());
     }
 }

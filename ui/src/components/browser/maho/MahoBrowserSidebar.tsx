@@ -78,6 +78,12 @@ export type MahoBrowserSidebarProps = {
   libraryContent?: ReactNode;
   libraryOpen?: boolean;
   onToggleLibrary?: () => void;
+  /** Optional compact tools strip (Adblock, Sub-profiles, Lasso, Autocomplete, drawer switches). */
+  sidebarToolsSlot?: ReactNode;
+  /** Optional alternate sidebar panel ("tabs" shows the regular tab tree). */
+  activeDrawerPanel?: "tabs" | "routines" | "channels";
+  routinesContent?: ReactNode;
+  channelsContent?: ReactNode;
   agentPanelOpen?: boolean;
   onToggleAgentPanel?: () => void;
   /** Optional sync status override (defaults to live daemon sync status in Tauri). */
@@ -120,6 +126,10 @@ export function MahoBrowserSidebar({
   libraryContent,
   libraryOpen = false,
   onToggleLibrary,
+  sidebarToolsSlot,
+  activeDrawerPanel = "tabs",
+  routinesContent,
+  channelsContent,
   agentPanelOpen = false,
   onToggleAgentPanel,
   syncStatus,
@@ -205,8 +215,24 @@ export function MahoBrowserSidebar({
           agentPanelOpen={agentPanelOpen}
           onToggleAgentPanel={onToggleAgentPanel}
         />
+        {sidebarToolsSlot ? (
+          <div
+            className="flex flex-wrap items-center gap-1 px-2 py-1"
+            data-testid="maho-sidebar-tools-slot"
+          >
+            {sidebarToolsSlot}
+          </div>
+        ) : null}
         {libraryOpen && libraryContent ? (
           <div className="maho-sidebar__library">{libraryContent}</div>
+        ) : activeDrawerPanel === "routines" && routinesContent ? (
+          <div className="maho-sidebar__library" data-testid="maho-sidebar-routines-slot">
+            {routinesContent}
+          </div>
+        ) : activeDrawerPanel === "channels" && channelsContent ? (
+          <div className="maho-sidebar__library" data-testid="maho-sidebar-channels-slot">
+            {channelsContent}
+          </div>
         ) : (
           <>
             <MahoFavoritesGrid

@@ -603,12 +603,25 @@ impl BrowserBridgeClient {
             let reported_url = extract_response_url(&resp);
             (id, reported_url, resp, false)
         } else {
-            let resp = self
-                .send_command(json!({
-                    "command": "open",
-                    "url": validated_url,
-                }))
-                .await?;
+            let incognito = args
+                .get("incognito")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut open_cmd = json!({
+                "command": "open",
+                "url": validated_url,
+            });
+            if incognito {
+                open_cmd["incognito"] = Value::Bool(true);
+            } else if let Some(profile) = args
+                .get("profile")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            {
+                open_cmd["profile"] = Value::String(profile.to_owned());
+            }
+            let resp = self.send_command(open_cmd).await?;
             let id = resp
                 .get("browser")
                 .and_then(|b| b.get("id"))
@@ -1293,14 +1306,44 @@ mod tests {
             )]),
         });
 
-        // 1. Allowlisted loopback navigation succeeds.
+        // 1. Allowlisted loopback navigation succeeds and forwards profile / incognito options.
         let nav = client
-            .execute(&json!({"action": "navigate", "url": "http://localhost:3000/app"}))
+            .execute(&json!({
+                "action": "navigate",
+                "url": "http://localhost:3000/app",
+                "profile": "work"
+            }))
             .await
             .unwrap();
         assert_eq!(nav["status"], "navigated");
         assert_eq!(nav["browser_id"], "tab-42");
         assert_eq!(nav["url"], "http://localhost:3000/app");
+        {
+            let log = recorded.lock().unwrap();
+            let last_open = log.last().unwrap();
+            assert_eq!(last_open["command"], "open");
+            assert_eq!(last_open["profile"], "work");
+            assert!(last_open.get("incognito").is_none());
+        }
+
+        // Incognito open forwards incognito=true and strips any profile field.
+        let incog_nav = client
+            .execute(&json!({
+                "action": "navigate",
+                "url": "http://localhost:3000/app",
+                "profile": "work",
+                "incognito": true
+            }))
+            .await
+            .unwrap();
+        assert_eq!(incog_nav["status"], "navigated");
+        {
+            let log = recorded.lock().unwrap();
+            let last_open = log.last().unwrap();
+            assert_eq!(last_open["command"], "open");
+            assert_eq!(last_open["incognito"], true);
+            assert!(last_open.get("profile").is_none());
+        }
 
         // 2. Non-allowlisted loopback / CGNAT / metadata / v4-mapped v6 are rejected before socket.
         for blocked in [

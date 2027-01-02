@@ -1596,6 +1596,35 @@ where
     acquired
 }
 
+fn requests_private_profile(profile: Option<&str>, incognito: bool) -> bool {
+    if incognito {
+        return true;
+    }
+    if let Ok(Some(resolved)) = resolve_requested_profile(profile, incognito) {
+        if resolved.is_private() {
+            return true;
+        }
+    }
+    profile
+        .map(str::trim)
+        .is_some_and(|raw| raw.eq_ignore_ascii_case("private"))
+}
+
+fn parse_batch_live_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "null" || trimmed == "undefined" {
+        return None;
+    }
+    let decoded =
+        serde_json::from_str::<String>(trimmed).unwrap_or_else(|_| trimmed.to_string());
+    let url = decoded.trim();
+    if url.is_empty() || url == "null" || url == "undefined" {
+        None
+    } else {
+        Some(url.to_string())
+    }
+}
+
 pub async fn execute_desktop_request<R: tauri::Runtime>(
     app: &AppHandle<R>,
     manager: &Arc<BrowserManager>,
@@ -1707,8 +1736,9 @@ async fn execute_request<R: tauri::Runtime>(
             }
         }
         BrowserCliRequest::DaemonAgentForward { request } => {
-            // Re-enforce private-tab exclusion on desktop tabs before executing the forwarded
-            // `/api/v1/browser/agent` command.
+            // Re-enforce private-tab exclusion, local-only secret isolation, and no raw index
+            // targeting on desktop tabs before executing the forwarded `/api/v1/browser/agent`
+            // command.
             let inner = *request;
             if is_daemon_internal(&inner) {
                 return BrowserCliResponse::Error {
@@ -1717,19 +1747,61 @@ async fn execute_request<R: tauri::Runtime>(
                     message: "nested daemon-internal browser request is not permitted".into(),
                 };
             }
+            if matches!(
+                inner,
+                BrowserCliRequest::SecretSet { .. }
+                    | BrowserCliRequest::SecretList
+                    | BrowserCliRequest::SecretClear { .. }
+                    | BrowserCliRequest::SecretFill { .. }
+            ) {
+                return BrowserCliResponse::Error {
+                    code: crate::browser::agent::BROWSER_FORBIDDEN.into(),
+                    details: None,
+                    message: "RAM-only secrets are strictly local-machine only".into(),
+                };
+            }
+            if let BrowserCliRequest::Open {
+                profile, incognito, ..
+            }
+            | BrowserCliRequest::TabNew {
+                profile, incognito, ..
+            } = &inner
+            {
+                if requests_private_profile(profile.as_deref(), *incognito) {
+                    return BrowserCliResponse::Error {
+                        code: crate::browser::agent::BROWSER_FORBIDDEN.into(),
+                        details: None,
+                        message: "private tabs are never accessible to remote browser agents"
+                            .into(),
+                    };
+                }
+            }
             if let Ok(classification) = crate::browser::agent::classify_cli(&inner) {
-                if let crate::browser::agent::Target::Browser(ref id) = classification.target {
-                    if manager
-                        .get_state(id)
-                        .is_ok_and(|state| state.profile_id.is_private())
-                    {
+                match classification.target {
+                    crate::browser::agent::Target::Browser(ref id) => {
+                        if manager
+                            .get_state(id)
+                            .is_ok_and(|state| state.profile_id.is_private())
+                        {
+                            return BrowserCliResponse::Error {
+                                code: crate::browser::agent::BROWSER_FORBIDDEN.into(),
+                                details: None,
+                                message:
+                                    "private tabs are never accessible to remote browser agents"
+                                        .into(),
+                            };
+                        }
+                    }
+                    crate::browser::agent::Target::TabIndex(_) => {
                         return BrowserCliResponse::Error {
                             code: crate::browser::agent::BROWSER_FORBIDDEN.into(),
                             details: None,
-                            message: "private tabs are never accessible to remote browser agents"
-                                .into(),
+                            message:
+                                "index-addressed tab operations are not permitted over DaemonAgentForward"
+                                    .into(),
                         };
                     }
+                    _ => {}
                 }
             }
             if matches!(
@@ -1750,7 +1822,9 @@ async fn execute_request<R: tauri::Runtime>(
                     }
                 }
             }
-            let response = Box::pin(execute_request(app, manager, inner)).await;
+            let response = crate::browser::agent::runtime::REMOTE_FORWARDED_REQUEST
+                .scope(true, Box::pin(execute_request(app, manager, inner)))
+                .await;
             match response {
                 BrowserCliResponse::Identified {
                     browser: Some(ref session),
@@ -1762,6 +1836,9 @@ async fn execute_request<R: tauri::Runtime>(
                         .into_iter()
                         .filter(|s| !s.profile_id.is_private())
                         .collect(),
+                },
+                BrowserCliResponse::Profiles { profiles } => BrowserCliResponse::Profiles {
+                    profiles: profiles.into_iter().filter(|p| !p.is_private).collect(),
                 },
                 other => other,
             }
@@ -1801,16 +1878,70 @@ async fn execute_request<R: tauri::Runtime>(
         BrowserCliRequest::List => BrowserCliResponse::List {
             sessions: crate::ipc_browser::list_tabs(app, manager).await,
         },
-        BrowserCliRequest::Snapshot { browser_id } => {
-            match browser_automation_snapshot(app.clone(), manager, browser_id).await {
-                Ok(snapshot) => BrowserCliResponse::Snapshot { snapshot },
-                Err(error) => error_response(error),
+        BrowserCliRequest::ProfilesList => list_desktop_profiles(app, manager).await,
+        BrowserCliRequest::Snapshot {
+            browser_id,
+            diff,
+            selector,
+            reference,
+            show_hidden,
+        } => {
+            if !diff && selector.is_none() && reference.is_none() && !show_hidden {
+                match browser_automation_snapshot(app.clone(), manager, browser_id.clone()).await {
+                    Ok(snapshot) => {
+                        if let Err(error) =
+                            crate::browser::agent::runtime::recheck_read_grant(&snapshot.url)
+                        {
+                            return error_response(error);
+                        }
+                        crate::browser::agent::runtime::record_snapshot_baseline(
+                            &browser_id,
+                            snapshot.generation,
+                            &snapshot.url,
+                            &snapshot.title,
+                            &snapshot.elements,
+                            None,
+                        );
+                        BrowserCliResponse::Snapshot { snapshot }
+                    }
+                    Err(error) => error_response(error),
+                }
+            } else {
+                match crate::browser::agent::page::browser_elements_snapshot_with_options(
+                    app,
+                    manager,
+                    browser_id,
+                    diff,
+                    selector,
+                    reference,
+                    show_hidden,
+                )
+                .await
+                {
+                    Ok(response) => response,
+                    Err(error) => error_response(error),
+                }
             }
         }
         BrowserCliRequest::SnapshotText {
             browser_id,
             max_chars,
-        } => match browser_text_snapshot(app, manager, browser_id, max_chars).await {
+            diff,
+            selector,
+            reference,
+            show_hidden,
+        } => match crate::browser::agent::page::browser_text_snapshot_with_options(
+            app,
+            manager,
+            browser_id,
+            max_chars,
+            diff,
+            selector,
+            reference,
+            show_hidden,
+        )
+        .await
+        {
             Ok(response) => response,
             Err(error) => error_response(error),
         },
@@ -1822,21 +1953,59 @@ async fn execute_request<R: tauri::Runtime>(
                 Err(error) => error_response(error),
             }
         }
+        BrowserCliRequest::SecretFill {
+            browser_id,
+            generation,
+            reference,
+            secret_name,
+            mode,
+            postcondition,
+        } => match crate::browser::agent::page::secret_fill(
+            app,
+            manager,
+            &browser_id,
+            generation,
+            reference,
+            &secret_name,
+            mode,
+            postcondition.map(clamp_cli_wait_condition),
+        )
+        .await
+        {
+            Ok(outcome) => BrowserCliResponse::Acted { outcome },
+            Err(error) => error_response(error),
+        },
+        req @ (BrowserCliRequest::SecretSet { .. }
+        | BrowserCliRequest::SecretList
+        | BrowserCliRequest::SecretClear { .. }) => {
+            match crate::browser::agent::runtime::execute_secret_management(req) {
+                Ok(resp) => resp,
+                Err(_) => unreachable!("matched only secret management variants"),
+            }
+        }
         BrowserCliRequest::Open {
             url,
             workspace_id,
             worktree_path,
+            profile,
+            incognito,
         } => {
             if let Err(browser_error) = crate::browser::validate_url(&url) {
                 let ipc_error = IpcError::from(browser_error);
                 return error_response(ipc_error);
             }
+            let resolved_profile = match resolve_requested_profile(profile.as_deref(), incognito) {
+                Ok(p) => p,
+                Err(message) => {
+                    return error_response(IpcError::new(IpcErrorCode::InvalidArgument, message));
+                }
+            };
             let create_req = CreateBrowserRequest {
                 browser_id: None,
                 workspace_id: workspace_id.clone(),
                 worktree_path,
                 url,
-                profile: None,
+                profile: resolved_profile,
                 zoom_factor: None,
                 bounds: None,
                 visible: Some(true),
@@ -1979,16 +2148,43 @@ async fn execute_request<R: tauri::Runtime>(
         BrowserCliRequest::Screenshot {
             browser_id,
             out_path,
+            full_page,
+            reference,
+            annotated,
         } => {
-            match crate::ipc_browser::screenshot_browser_session(
+            match crate::browser::agent::page::screenshot_with_options(
                 app,
                 manager,
                 &browser_id,
                 &out_path,
+                full_page,
+                reference,
+                annotated,
             )
             .await
             {
                 Ok(path) => BrowserCliResponse::ScreenshotSaved { path },
+                Err(error) => error_response(error),
+            }
+        }
+        BrowserCliRequest::Pdf {
+            browser_id,
+            out_path,
+            format,
+            landscape,
+            print_background,
+        } => {
+            match crate::browser::agent::page::print_to_pdf_file(
+                manager,
+                &browser_id,
+                out_path.as_deref(),
+                format.as_deref(),
+                landscape,
+                print_background,
+            )
+            .await
+            {
+                Ok((path, bytes)) => BrowserCliResponse::PdfSaved { path, bytes },
                 Err(error) => error_response(error),
             }
         }
@@ -2055,18 +2251,26 @@ async fn execute_request<R: tauri::Runtime>(
             url,
             workspace_id,
             worktree_path,
+            profile,
+            incognito,
         } => {
             let target_url = url.unwrap_or_else(|| "http://localhost:3000".to_string());
             if let Err(browser_error) = crate::browser::validate_url(&target_url) {
                 let ipc_error = IpcError::from(browser_error);
                 return error_response(ipc_error);
             }
+            let resolved_profile = match resolve_requested_profile(profile.as_deref(), incognito) {
+                Ok(p) => p,
+                Err(message) => {
+                    return error_response(IpcError::new(IpcErrorCode::InvalidArgument, message));
+                }
+            };
             let create_req = CreateBrowserRequest {
                 browser_id: None,
                 workspace_id: workspace_id.clone(),
                 worktree_path,
                 url: target_url,
-                profile: None,
+                profile: resolved_profile,
                 zoom_factor: None,
                 bounds: None,
                 visible: Some(true),
@@ -2490,6 +2694,40 @@ async fn execute_request<R: tauri::Runtime>(
                 Err(error) => error_response(error.into()),
             }
         }
+        BrowserCliRequest::EmulateMedia {
+            browser_id,
+            media,
+            color_scheme,
+            reduced_motion,
+            reset,
+        } => {
+            if let Err(error) = manager.get_state(&browser_id) {
+                return error_response(error.into());
+            }
+            match crate::browser::agent::page::emulate_media(
+                &browser_id,
+                media.as_deref(),
+                color_scheme.as_deref(),
+                reduced_motion.as_deref(),
+                reset,
+            )
+            .await
+            {
+                Ok(()) => BrowserCliResponse::MediaEmulated { reset },
+                Err(error) => error_response(error.into()),
+            }
+        }
+        BrowserCliRequest::CheckLayout { browser_id } => {
+            match crate::browser::agent::page::check_layout(app, manager, &browser_id).await {
+                Ok(report) => BrowserCliResponse::LayoutChecked { report },
+                Err(error) => error_response(error),
+            }
+        }
+        BrowserCliRequest::Batch {
+            browser_id,
+            steps,
+            stop_on_error,
+        } => execute_desktop_batch(app, manager, &browser_id, steps, stop_on_error).await,
         BrowserCliRequest::OpenInboundUrl { url } => {
             if crate::ipc_default_browser::deliver_inbound_url(app, &url) {
                 BrowserCliResponse::InboundUrlOpened
@@ -2673,6 +2911,363 @@ fn emit_to_focused_window<R: tauri::Runtime>(
         let _ = window.set_focus();
     }
     Ok(())
+}
+
+async fn list_desktop_profiles<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &Arc<BrowserManager>,
+) -> BrowserCliResponse {
+    use std::collections::{HashMap, HashSet};
+
+    let sessions = crate::ipc_browser::list_tabs(app, manager).await;
+    let mut tab_counts: HashMap<String, usize> = HashMap::new();
+    for session in &sessions {
+        if session.profile_id.is_private() {
+            continue;
+        }
+        *tab_counts
+            .entry(session.profile_id.as_str().to_string())
+            .or_insert(0) += 1;
+    }
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut profiles: Vec<BrowserProfileInfo> = Vec::new();
+    let mut push_profile = |id: String, name: String, is_private: bool| {
+        if is_private || id.eq_ignore_ascii_case("private") {
+            return;
+        }
+        if seen.insert(id.clone()) {
+            let active_tab_count = tab_counts.get(&id).copied().unwrap_or(0);
+            profiles.push(BrowserProfileInfo {
+                id,
+                name,
+                is_private: false,
+                active_tab_count,
+            });
+        }
+    };
+
+    push_profile("default".into(), "Default".into(), false);
+
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if let Some(daemon) = crate::hooks::daemon_client(app) {
+        if let Ok(snapshot) = daemon.browser_registry_get(None).await {
+            for profile_id in snapshot.profile_dirs.keys() {
+                let is_private = profile_id.eq_ignore_ascii_case("private");
+                push_profile(profile_id.clone(), profile_id.clone(), is_private);
+            }
+        }
+    }
+
+    if let Ok(root) = crate::ipc_browser::engine_data_dir(app) {
+        if let Ok(scanned) = ferryx_foundation::blocking::run_blocking(move || {
+            Ok(crate::browser::agent::runtime::scan_profile_dir_names(&root))
+        })
+        .await
+        {
+            for id in scanned {
+                let is_private = id.eq_ignore_ascii_case("private");
+                push_profile(id.clone(), id, is_private);
+            }
+        }
+    }
+
+    for session in sessions {
+        let id = session.profile_id.as_str().to_string();
+        let is_private = session.profile_id.is_private();
+        push_profile(id.clone(), id, is_private);
+    }
+
+    BrowserCliResponse::Profiles { profiles }
+}
+
+async fn execute_desktop_batch<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    manager: &Arc<BrowserManager>,
+    browser_id: &str,
+    steps: Vec<BatchStep>,
+    stop_on_error: bool,
+) -> BrowserCliResponse {
+    if steps.is_empty() {
+        return error_response(IpcError::new(
+            IpcErrorCode::InvalidArgument,
+            "batch requires at least one step",
+        ));
+    }
+    if steps.len() > MAX_BATCH_STEPS {
+        return error_response(IpcError::new(
+            IpcErrorCode::InvalidArgument,
+            format!("batch exceeds maximum of {MAX_BATCH_STEPS} steps"),
+        ));
+    }
+
+    let host = crate::browser::agent::DesktopBrowserAgentHost::new(app.clone(), Arc::clone(manager));
+    let total = steps.len();
+    let mut results: Vec<BatchStepOutcome> = Vec::with_capacity(total);
+    let mut stopped_early = false;
+    let mut last_observed_generation: Option<u64> = None;
+    let mut live_url: Option<String> = None;
+    let has_controller = crate::browser::agent::runtime::ADMITTED_CONTROLLER
+        .try_with(|_| ())
+        .is_ok()
+        || crate::browser::agent::runtime::ACT_FENCE
+            .try_with(|_| ())
+            .is_ok();
+
+    for (index, step) in steps.into_iter().enumerate() {
+        let op_name = step.op_name().to_string();
+        let is_navigate = matches!(step, BatchStep::Navigate { .. });
+        let sub_request = match step {
+            BatchStep::Act {
+                generation,
+                action,
+                postcondition,
+            } => {
+                let effective_gen = if generation == 0 {
+                    last_observed_generation.unwrap_or(0)
+                } else {
+                    generation
+                };
+                BrowserCliRequest::Act {
+                    request: crate::browser::BrowserAutomationRequest {
+                        browser_id: browser_id.to_string(),
+                        generation: effective_gen,
+                        action,
+                        postcondition,
+                    },
+                }
+            }
+            BatchStep::Wait { condition } => BrowserCliRequest::Wait {
+                browser_id: browser_id.to_string(),
+                condition,
+            },
+            BatchStep::Observe {
+                mode,
+                max_chars,
+                diff,
+                selector,
+                reference,
+                show_hidden,
+            } => match mode.as_deref() {
+                Some("text") => BrowserCliRequest::SnapshotText {
+                    browser_id: browser_id.to_string(),
+                    max_chars,
+                    diff,
+                    selector,
+                    reference,
+                    show_hidden,
+                },
+                _ => BrowserCliRequest::Snapshot {
+                    browser_id: browser_id.to_string(),
+                    diff,
+                    selector,
+                    reference,
+                    show_hidden,
+                },
+            },
+            BatchStep::Navigate { url } => BrowserCliRequest::Navigate {
+                browser_id: browser_id.to_string(),
+                url,
+            },
+            BatchStep::EmulateMedia {
+                media,
+                color_scheme,
+                reduced_motion,
+                reset,
+            } => BrowserCliRequest::EmulateMedia {
+                browser_id: browser_id.to_string(),
+                media,
+                color_scheme,
+                reduced_motion,
+                reset,
+            },
+            BatchStep::CheckLayout => BrowserCliRequest::CheckLayout {
+                browser_id: browser_id.to_string(),
+            },
+            BatchStep::Screenshot {
+                out_path,
+                full_page,
+                reference,
+                annotated,
+            } => {
+                let resolved_path = match out_path {
+                    Some(p) if !p.trim().is_empty() => p,
+                    _ => {
+                        let controller = crate::browser::agent::runtime::ADMITTED_CONTROLLER
+                            .try_with(|id| id.to_string())
+                            .ok();
+                        match crate::browser::agent::authority::new_agent_screenshot_path(
+                            controller.as_deref(),
+                        ) {
+                            Ok(p) => p,
+                            Err(message) => {
+                                results.push(BatchStepOutcome {
+                                    index,
+                                    op: op_name,
+                                    ok: false,
+                                    result: None,
+                                    error: Some(serde_json::json!({
+                                        "code": "IO_ERROR",
+                                        "message": message,
+                                    })),
+                                });
+                                if stop_on_error {
+                                    stopped_early = true;
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                };
+                BrowserCliRequest::Screenshot {
+                    browser_id: browser_id.to_string(),
+                    out_path: resolved_path,
+                    full_page,
+                    reference,
+                    annotated,
+                }
+            }
+        };
+
+        if has_controller {
+            if let Ok(state) = manager.get_state(browser_id) {
+                let queried = crate::browser::agent::page::eval_agent(
+                    app,
+                    manager,
+                    browser_id,
+                    "location.href".into(),
+                )
+                .await
+                .ok()
+                .and_then(|raw| parse_batch_live_url(&raw))
+                .unwrap_or(state.url);
+                live_url = Some(queried);
+            }
+        }
+
+        let spent = match crate::browser::agent::runtime::authorize_batch_step_with_url(
+            &host,
+            browser_id,
+            &sub_request,
+            live_url.as_deref(),
+        ) {
+            Ok(spent) => spent,
+            Err(error) => {
+                results.push(BatchStepOutcome {
+                    index,
+                    op: op_name,
+                    ok: false,
+                    result: None,
+                    error: Some(serde_json::json!({
+                        "code": error.code.to_string(),
+                        "message": error.message,
+                        "details": error.details,
+                    })),
+                });
+                if stop_on_error {
+                    stopped_early = true;
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let response = Box::pin(execute_request(app, manager, sub_request)).await;
+        crate::browser::agent::runtime::settle_spent_capability(spent, &response);
+
+        if is_navigate && !matches!(response, BrowserCliResponse::Error { .. }) {
+            if let Ok(state) = manager.get_state(browser_id) {
+                let landed = if has_controller {
+                    crate::browser::agent::page::eval_agent(
+                        app,
+                        manager,
+                        browser_id,
+                        "location.href".into(),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|raw| parse_batch_live_url(&raw))
+                    .unwrap_or(state.url)
+                } else {
+                    state.url
+                };
+                if let Err(error) = crate::browser::agent::runtime::recheck_origin_grant(
+                    &landed,
+                    crate::browser::agent::GrantScope::Interact,
+                    crate::browser::agent::ToolId::Navigate,
+                ) {
+                    results.push(BatchStepOutcome {
+                        index,
+                        op: op_name,
+                        ok: false,
+                        result: None,
+                        error: Some(serde_json::json!({
+                            "code": error.code.to_string(),
+                            "message": error.message,
+                            "details": error.details,
+                        })),
+                    });
+                    stopped_early = true;
+                    break;
+                }
+                live_url = Some(landed);
+            }
+        }
+
+        match &response {
+            BrowserCliResponse::Snapshot { snapshot } => {
+                last_observed_generation = Some(snapshot.generation);
+            }
+            BrowserCliResponse::SnapshotText { generation, .. }
+            | BrowserCliResponse::SnapshotDiff { generation, .. } => {
+                last_observed_generation = Some(*generation);
+            }
+            _ => {}
+        }
+
+        match response {
+            BrowserCliResponse::Error {
+                code,
+                message,
+                details,
+            } => {
+                results.push(BatchStepOutcome {
+                    index,
+                    op: op_name,
+                    ok: false,
+                    result: None,
+                    error: Some(serde_json::json!({
+                        "code": code,
+                        "message": message,
+                        "details": details,
+                    })),
+                });
+                if stop_on_error {
+                    stopped_early = true;
+                    break;
+                }
+            }
+            other => {
+                results.push(BatchStepOutcome {
+                    index,
+                    op: op_name,
+                    ok: true,
+                    result: serde_json::to_value(other).ok(),
+                    error: None,
+                });
+            }
+        }
+    }
+
+    let completed = results.iter().filter(|r| r.ok).count();
+    BrowserCliResponse::BatchCompleted {
+        browser_id: browser_id.to_string(),
+        completed,
+        total,
+        stopped_early,
+        results,
+    }
 }
 
 /// Daemon-broker fill execution in the GUI process. The broker has already performed policy,
@@ -3042,6 +3637,10 @@ mod tests {
             &manager,
             BrowserCliRequest::Snapshot {
                 browser_id: "missing-browser".into(),
+                diff: false,
+                selector: None,
+                reference: None,
+                show_hidden: false,
             },
         )
         .await;
@@ -6076,5 +6675,130 @@ mod tests {
         until_live(&auth, true).await;
         holder.abort();
         let _ = holder.await;
+    }
+
+    #[tokio::test]
+    async fn daemon_agent_forward_refuses_private_open_tab_index_and_secrets() {
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let manager = Arc::new(BrowserManager::new());
+
+        let blocked_requests = [
+            BrowserCliRequest::Open {
+                url: "https://example.com".into(),
+                workspace_id: None,
+                worktree_path: None,
+                profile: None,
+                incognito: true,
+            },
+            BrowserCliRequest::Open {
+                url: "https://example.com".into(),
+                workspace_id: None,
+                worktree_path: None,
+                profile: Some("private".into()),
+                incognito: false,
+            },
+            BrowserCliRequest::TabNew {
+                url: Some("https://example.com".into()),
+                workspace_id: None,
+                worktree_path: None,
+                profile: Some("PRIVATE".into()),
+                incognito: false,
+            },
+            BrowserCliRequest::TabSwitch {
+                browser_id: None,
+                index: Some(1),
+            },
+            BrowserCliRequest::TabClose {
+                browser_id: None,
+                index: Some(1),
+            },
+            BrowserCliRequest::SecretSet {
+                name: "k".into(),
+                value: RedactedSecret::new("v".into()),
+            },
+            BrowserCliRequest::SecretList,
+            BrowserCliRequest::SecretClear { name: None },
+            BrowserCliRequest::SecretFill {
+                browser_id: "b1".into(),
+                generation: 1,
+                reference: None,
+                secret_name: "k".into(),
+                mode: SecretFillMode::Type,
+                postcondition: None,
+            },
+        ];
+
+        for inner in blocked_requests {
+            let response = execute_desktop_request(
+                app.handle(),
+                &manager,
+                BrowserCliRequest::DaemonAgentForward {
+                    request: Box::new(inner.clone()),
+                },
+            )
+            .await;
+            match response {
+                BrowserCliResponse::Error { code, .. } => {
+                    assert_eq!(
+                        code,
+                        crate::browser::agent::BROWSER_FORBIDDEN,
+                        "expected BROWSER_FORBIDDEN for {inner:?}"
+                    );
+                }
+                other => panic!("expected refusal for {inner:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn list_desktop_profiles_omits_private_profile_and_tab_counts() {
+        let app = tauri::test::mock_builder()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("mock app");
+        let manager = Arc::new(BrowserManager::new());
+
+        let _ = manager
+            .register_session(CreateBrowserRequest {
+                browser_id: Some("prof-pub".into()),
+                workspace_id: None,
+                worktree_path: None,
+                url: "https://example.com".into(),
+                profile: None,
+                zoom_factor: None,
+                bounds: None,
+                visible: Some(true),
+            })
+            .expect("register default");
+        let _ = manager
+            .register_session(CreateBrowserRequest {
+                browser_id: Some("prof-priv".into()),
+                workspace_id: None,
+                worktree_path: None,
+                url: "https://secret.example".into(),
+                profile: Some(crate::browser::BrowserProfileId::Private),
+                zoom_factor: None,
+                bounds: None,
+                visible: Some(true),
+            })
+            .expect("register private");
+
+        let BrowserCliResponse::Profiles { profiles } =
+            list_desktop_profiles(app.handle(), &manager).await
+        else {
+            panic!("expected Profiles response");
+        };
+        assert!(
+            profiles
+                .iter()
+                .all(|p| !p.is_private && !p.id.eq_ignore_ascii_case("private")),
+            "private profiles must be omitted: {profiles:?}"
+        );
+        let default = profiles
+            .iter()
+            .find(|p| p.id == "default")
+            .expect("default profile present");
+        assert_eq!(default.active_tab_count, 1);
     }
 }

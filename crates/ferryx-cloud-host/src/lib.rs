@@ -3,6 +3,7 @@
 //! command wrappers stay in `ferryx`, which re-exports these modules as `ferryx_lib::cloud_host`.
 
 pub mod bootstrap;
+pub mod browser_preset;
 pub mod catalog;
 pub mod cli;
 pub mod credential_proxy;
@@ -23,6 +24,9 @@ pub use ferryx_foundation::cloud_secrets as secrets;
 #[cfg(all(test, target_os = "macos"))]
 mod launchd_acceptance;
 
+pub use browser_preset::{
+    BrowserCloudProfileConfig, BrowserIdleKeepAlivePolicy, CloudBrowserPreset,
+};
 pub use provider::{
     Capabilities, CreateSandbox, ErrorKind, ExecResult, ListedSandbox, SandboxError, SandboxInfo,
     SandboxProvider, SandboxState, SshIdentity, SshTarget, Transport,

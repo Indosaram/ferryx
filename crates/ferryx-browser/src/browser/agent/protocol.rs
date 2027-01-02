@@ -48,6 +48,66 @@ pub enum VaultAction {
     RequestUse,
     Fill,
     Totp,
+    GeneratePassword,
+}
+
+/// One element whose properties changed between two snapshots of the same tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotElementChange {
+    pub reference: String,
+    pub before: crate::browser::model::BrowserAutomationElement,
+    pub after: crate::browser::model::BrowserAutomationElement,
+}
+
+/// Compact delta between the previous snapshot for `(controller, browser_id)` and the current one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotDiff {
+    pub baseline_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_url: Option<String>,
+    pub url_changed: bool,
+    pub title_changed: bool,
+    pub added: Vec<crate::browser::model::BrowserAutomationElement>,
+    pub removed: Vec<crate::browser::model::BrowserAutomationElement>,
+    pub changed: Vec<SnapshotElementChange>,
+    pub unchanged_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added_lines: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_lines: Option<Vec<String>>,
+}
+
+/// One container element whose content horizontally overflows its box.
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutOverflowContainer {
+    pub selector: String,
+    pub scroll_width: f64,
+    pub client_width: f64,
+    pub overflow_px: f64,
+}
+
+/// One `<svg>` element that appears empty or collapsed to zero area.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutEmptySvg {
+    pub selector: String,
+    pub width: i64,
+    pub height: i64,
+}
+
+/// Result of `browser.check_layout` (bounded to 5,000 elements / 10 entries per list).
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LayoutCheckReport {
+    pub overflow_x: bool,
+    pub overflowing_containers: Vec<LayoutOverflowContainer>,
+    pub empty_svgs: Vec<LayoutEmptySvg>,
+    pub truncated: bool,
 }
 
 /// Exact command named by pairing errors and help text.

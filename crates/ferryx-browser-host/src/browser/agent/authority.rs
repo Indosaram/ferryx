@@ -33,6 +33,58 @@ pub fn agent_screenshot_root() -> Option<PathBuf> {
         .map(|dir| dir.join("agent-screenshots"))
 }
 
+/// `<data>/agent-pdfs` for this environment (`FERRYX_DATA_DIR` keeps QA isolated).
+pub fn agent_pdf_root() -> Option<PathBuf> {
+    ferryx_foundation::worktree_naming::data_dir_with_env(|key| std::env::var_os(key))
+        .map(|dir| dir.join("agent-pdfs"))
+}
+
+/// The directory one controller's path-free PDFs are written to; `local` for a token-only
+/// caller (pairing switched off), which has no controller id.
+pub fn agent_pdf_dir(root: &Path, controller: Option<&ControllerId>) -> PathBuf {
+    root.join(controller.map_or_else(|| "local".to_string(), ToString::to_string))
+}
+
+/// Creates (owner-only) the calling controller's PDF directory and names a fresh `.pdf` file
+/// in it.
+pub fn new_agent_pdf_path(controller: Option<&str>) -> Result<String, String> {
+    let root = agent_pdf_root().ok_or("no Ferryx data directory for agent PDFs")?;
+    let controller = controller
+        .map(ControllerId::parse)
+        .transpose()
+        .map_err(|error| error.to_string())?;
+    let dir = agent_pdf_dir(&root, controller.as_ref());
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(&dir)
+        .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+    Ok(dir
+        .join(format!("{}.pdf", uuid::Uuid::new_v4()))
+        .to_string_lossy()
+        .into_owned())
+}
+
+/// Whether `path` names a `.pdf` directly inside the controller's agent-pdfs directory.
+fn is_agent_pdf_path(root: &Path, controller: &ControllerId, path: &str) -> bool {
+    let path = Path::new(path);
+    let mut rest = match path.strip_prefix(agent_pdf_dir(root, Some(controller))) {
+        Ok(rest) => rest.components(),
+        Err(_) => return false,
+    };
+    path.is_absolute()
+        && matches!(
+            (rest.next(), rest.next()),
+            (Some(Component::Normal(_)), None)
+        )
+        && path.extension().is_some_and(|extension| extension == "pdf")
+}
+
 /// The directory one controller's path-free screenshots are written to; `local` for a
 /// token-only caller (pairing switched off), which has no controller id.
 pub fn agent_screenshot_dir(root: &Path, controller: Option<&ControllerId>) -> PathBuf {
@@ -219,6 +271,7 @@ pub struct PersistedRegistry {
 pub struct TabFacts<'a> {
     pub browser_id: &'a str,
     pub url: &'a str,
+    pub is_private: bool,
 }
 
 #[derive(Debug, Default)]
@@ -233,6 +286,9 @@ pub struct AuthorityState {
     /// Where path-free agent screenshots go (`<data>/agent-screenshots`); `None` uses the
     /// data directory of this environment.
     screenshot_root: Option<PathBuf>,
+    /// Where path-free agent PDFs go (`<data>/agent-pdfs`); `None` uses the data directory of
+    /// this environment.
+    pdf_root: Option<PathBuf>,
     pending: HashMap<ApprovalId, Pending>,
     leases: HashMap<String, Lease>,
     /// Tabs the desktop user took back; an agent cannot lease them until the user resumes.
@@ -1169,6 +1225,12 @@ impl AuthorityState {
             ControllerStanding::Unpaired => return Err(AuthorityError::PairingRequired),
         }
         let tool = authorization.tool;
+        if tab.is_some_and(|t| t.is_private) {
+            return Err(AuthorityError::Forbidden {
+                tool: Some(tool),
+                reason: "private tabs are never accessible to browser agents",
+            });
+        }
         let missing = |reason: &'static str| AuthorityError::Forbidden {
             tool: Some(tool),
             reason,
@@ -1207,6 +1269,13 @@ impl AuthorityState {
                     let root = self.screenshot_root.clone().or_else(agent_screenshot_root);
                     if tool == ToolId::Screenshot
                         && root.is_some_and(|root| is_agent_screenshot_path(&root, id, path))
+                    {
+                        continue;
+                    }
+                    // A PDF into the controller's own agent-pdfs directory needs no approval.
+                    let pdf_root = self.pdf_root.clone().or_else(agent_pdf_root);
+                    if tool == ToolId::Pdf
+                        && pdf_root.is_some_and(|root| is_agent_pdf_path(&root, id, path))
                     {
                         continue;
                     }
@@ -1277,6 +1346,8 @@ impl AuthorityState {
     }
 
     /// Whether a controller may see a tab in listings (granted origin, blank, or its lease).
+    /// Callers that have tab privacy facts should call [`Self::may_list_tab`] so private tabs
+    /// are unconditionally excluded.
     pub fn may_list(&self, controller: &ControllerId, browser_id: &str, url: &str) -> bool {
         is_blank(url)
             || self.has_grant(controller, url, GrantScope::Read)
@@ -1284,6 +1355,15 @@ impl AuthorityState {
                 .leases
                 .get(browser_id)
                 .is_some_and(|lease| lease.controller == *controller)
+    }
+
+    /// Whether a controller may see `tab` in listings. Private tabs are NEVER listed to local
+    /// browser agents even when the controller holds an origin grant or the URL is `about:blank`.
+    pub fn may_list_tab(&self, controller: &ControllerId, tab: TabFacts<'_>) -> bool {
+        if tab.is_private {
+            return false;
+        }
+        self.may_list(controller, tab.browser_id, tab.url)
     }
 
     /// Test seam: where path-free agent screenshots are admitted.
@@ -1385,6 +1465,7 @@ mod tests {
                 Some(TabFacts {
                     browser_id: "b1",
                     url,
+                    is_private: false,
                 }),
                 now,
             )
@@ -1600,6 +1681,9 @@ mod tests {
         let request = BrowserCliRequest::Screenshot {
             browser_id: "b1".into(),
             out_path: "/tmp/refund.png".into(),
+            full_page: false,
+            reference: None,
+            annotated: false,
         };
         let authorization = {
             let ctx = PolicyContext {
@@ -1611,6 +1695,7 @@ mod tests {
         let tab = Some(TabFacts {
             browser_id: "b1",
             url: ORIGIN,
+            is_private: false,
         });
         let approve = |state: &mut AuthorityState| {
             let approval = state
@@ -1660,6 +1745,9 @@ mod tests {
         let request = BrowserCliRequest::Screenshot {
             browser_id: "b1".into(),
             out_path: "/tmp/x.png".into(),
+            full_page: false,
+            reference: None,
+            annotated: false,
         };
         let authorization = {
             let ctx = PolicyContext {
@@ -1671,6 +1759,7 @@ mod tests {
         let tab = Some(TabFacts {
             browser_id: "b1",
             url: ORIGIN,
+            is_private: false,
         });
         assert!(state.enforce(&principal, &authorization, tab, now).is_err());
         let approval = state
@@ -1698,10 +1787,14 @@ mod tests {
         let tab = Some(TabFacts {
             browser_id: "b1",
             url: ORIGIN,
+            is_private: false,
         });
         let shot = |path: &str| BrowserCliRequest::Screenshot {
             browser_id: "b1".into(),
             out_path: path.into(),
+            full_page: false,
+            reference: None,
+            annotated: false,
         };
         let authorize = |state: &AuthorityState, request: &BrowserCliRequest| {
             let ctx = PolicyContext {
@@ -1760,11 +1853,15 @@ mod tests {
         let tab = Some(TabFacts {
             browser_id: "b1",
             url: ORIGIN,
+            is_private: false,
         });
         let enforce = |state: &mut AuthorityState, path: &str| {
             let request = BrowserCliRequest::Screenshot {
                 browser_id: "b1".into(),
                 out_path: path.into(),
+                full_page: false,
+                reference: None,
+                annotated: false,
             };
             let authorization = {
                 let ctx = PolicyContext {
@@ -1839,6 +1936,7 @@ mod tests {
                 Some(TabFacts {
                     browser_id: "b1",
                     url: ORIGIN,
+                    is_private: false,
                 }),
                 now,
             )
@@ -2106,6 +2204,7 @@ mod tests {
                 Some(TabFacts {
                     browser_id: "b1",
                     url,
+                    is_private: false,
                 }),
                 now,
             )
@@ -2766,5 +2865,125 @@ mod tests {
             busy,
             AuthorityError::TabLeaseBusy { lease_epoch } if lease_epoch == b1_epoch
         ));
+    }
+
+    #[test]
+    fn pdf_in_controllers_agent_pdf_folder_needs_no_approval_while_other_paths_do() {
+        let now = Instant::now();
+        let mut state = AuthorityState::default();
+        let pdf_root = std::env::temp_dir().join("ferryx-agent-pdfs-test");
+        state.pdf_root = Some(pdf_root.clone());
+
+        let (id, principal) = paired(&mut state, now);
+        let (other, _) = paired(&mut state, now);
+        grant(&mut state, id, &[GrantScope::Read], now);
+        let tab = Some(TabFacts {
+            browser_id: "b1",
+            url: ORIGIN,
+            is_private: false,
+        });
+        let enforce = |state: &mut AuthorityState, out_path: Option<String>| {
+            let request = BrowserCliRequest::Pdf {
+                browser_id: "b1".into(),
+                out_path,
+                format: Some("A4".into()),
+                landscape: false,
+                print_background: true,
+            };
+            let authorization = {
+                let ctx = PolicyContext {
+                    controllers: &*state,
+                    platform: Platform::MacOs,
+                };
+                authorize_cli(&Caller::Principal(principal.clone()), &request, &ctx).unwrap()
+            };
+            state.enforce(&principal, &authorization, tab, now)
+        };
+
+        // Path-free PDF (server resolves inside agent-pdfs) needs no file capability approval.
+        assert_eq!(enforce(&mut state, None), Ok(None));
+
+        // Explicit path inside this controller's own agent-pdfs folder needs no approval.
+        let own_pdf = agent_pdf_dir(&pdf_root, Some(&id)).join("report.pdf");
+        assert_eq!(
+            enforce(&mut state, Some(own_pdf.to_string_lossy().into_owned())),
+            Ok(None)
+        );
+
+        // Another controller's folder or external path requires a one-shot file capability.
+        for refused in [
+            agent_pdf_dir(&pdf_root, Some(&other)).join("stolen.pdf"),
+            agent_pdf_dir(&pdf_root, Some(&id)).join("nested").join("x.pdf"),
+            agent_pdf_dir(&pdf_root, Some(&id)).join("x.txt"),
+            std::env::temp_dir().join("export.pdf"),
+        ] {
+            let error = enforce(&mut state, Some(refused.to_string_lossy().into_owned()))
+                .expect_err("path outside controller agent-pdfs must be refused");
+            assert_eq!(error.code(), BROWSER_FORBIDDEN, "{}", refused.display());
+        }
+    }
+
+    #[test]
+    fn local_agent_never_lists_or_touches_private_tabs() {
+        let now = Instant::now();
+        let mut state = AuthorityState::default();
+        let (id, principal) = paired(&mut state, now);
+        grant_target(
+            &mut state,
+            id,
+            "*",
+            &[GrantScope::Read, GrantScope::Interact, GrantScope::Eval],
+            false,
+            now,
+        );
+
+        let private_tab = TabFacts {
+            browser_id: "priv-1",
+            url: ORIGIN,
+            is_private: true,
+        };
+        let private_blank = TabFacts {
+            browser_id: "priv-2",
+            url: "about:blank",
+            is_private: true,
+        };
+        assert!(!state.may_list_tab(&id, private_tab));
+        assert!(!state.may_list_tab(&id, private_blank));
+        assert!(state.may_list_tab(
+            &id,
+            TabFacts {
+                browser_id: "pub-1",
+                url: ORIGIN,
+                is_private: false,
+            }
+        ));
+
+        for request in [
+            click("priv-1"),
+            BrowserCliRequest::Snapshot {
+                browser_id: "priv-1".into(),
+                diff: false,
+                selector: None,
+                reference: None,
+                show_hidden: false,
+            },
+            BrowserCliRequest::TabLease {
+                browser_id: "priv-1".into(),
+                action: "acquire".into(),
+                lease_epoch: None,
+            },
+        ] {
+            let authorization = {
+                let ctx = PolicyContext {
+                    controllers: &state,
+                    platform: Platform::MacOs,
+                };
+                authorize_cli(&Caller::Principal(principal.clone()), &request, &ctx).unwrap()
+            };
+            let err = state
+                .enforce(&principal, &authorization, Some(private_tab), now)
+                .expect_err("private tab must be refused for local agent");
+            assert_eq!(err.code(), BROWSER_FORBIDDEN);
+        }
     }
 }

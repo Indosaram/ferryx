@@ -3,6 +3,7 @@
 //! The module tree mirrors src-tauri, so every `crate::` path inside the moved files still holds.
 
 pub mod browser {
+    pub mod adblock;
     pub mod agent {
         pub mod catalog;
         pub mod grants;
@@ -40,7 +41,9 @@ pub mod browser {
     pub mod security;
     pub mod sign_in_handoff;
     pub mod site_permissions;
+    pub mod skills;
     pub mod state_cookies;
+    pub mod sub_profiles;
     pub mod sync;
     pub mod vault;
     pub mod webview_ready;

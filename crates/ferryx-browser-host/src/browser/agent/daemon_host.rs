@@ -125,8 +125,70 @@ impl DaemonBrowserAgentHost {
             | BrowserCliRequest::OpenInboundUrl { .. }
             | BrowserCliRequest::OpenRemoteDesktopShare { .. }
             | BrowserCliRequest::RemoteAttach { .. }
-            | BrowserCliRequest::Extensions { .. }
-            | BrowserCliRequest::Vault { .. } => headless_unsupported_response(),
+            | BrowserCliRequest::Extensions { .. } => headless_unsupported_response(),
+            BrowserCliRequest::Vault {
+                browser_id,
+                action:
+                    crate::browser_cli::BrowserVaultCliAction::GeneratePassword {
+                        length,
+                        mode,
+                        include_lowercase,
+                        include_uppercase,
+                        include_digits,
+                        include_symbols,
+                        avoid_ambiguous,
+                        word_count,
+                        separator,
+                        capitalize,
+                        include_number,
+                        store_as,
+                    },
+            } => {
+                if let Err(error) = runtime::recheck_act(&browser_id) {
+                    return error_to_cli_response(error.into());
+                }
+                let state = match self.manager().get_state(&browser_id) {
+                    Ok(state) => state,
+                    Err(error) => return error_to_cli_response(error.into()),
+                };
+                if state.profile_id.is_private() {
+                    return error_to_cli_response(IpcError::new(
+                        IpcErrorCode::Custom("BROWSER_CREDENTIAL_BLOCKED".into()),
+                        "vault password generation is disabled on private tabs",
+                    ));
+                }
+                if let Err(error) = runtime::check_eval_blocks_secret(&state.url) {
+                    return error_to_cli_response(error);
+                }
+                match runtime::generate_vault_password_reply(
+                    length,
+                    mode,
+                    include_lowercase,
+                    include_uppercase,
+                    include_digits,
+                    include_symbols,
+                    avoid_ambiguous,
+                    word_count,
+                    separator,
+                    capitalize,
+                    include_number,
+                    store_as,
+                ) {
+                    Ok(reply) => BrowserCliResponse::Vault(reply),
+                    Err(error) => error_to_cli_response(error),
+                }
+            }
+            BrowserCliRequest::Vault { .. } => headless_unsupported_response(),
+
+            // RAM-only controller secret store operations.
+            req @ (BrowserCliRequest::SecretSet { .. }
+            | BrowserCliRequest::SecretList
+            | BrowserCliRequest::SecretClear { .. }) => {
+                match runtime::execute_secret_management(req) {
+                    Ok(resp) => resp,
+                    Err(_) => unreachable!("matched only secret management variants"),
+                }
+            }
 
             // Daemon-internal desktop-GUI-only requests: never served on the daemon endpoint.
             BrowserCliRequest::VaultBrokerFill { .. }
@@ -144,13 +206,25 @@ impl DaemonBrowserAgentHost {
             BrowserCliRequest::List | BrowserCliRequest::TabList => BrowserCliResponse::List {
                 sessions: self.manager().list_sessions(),
             },
+            BrowserCliRequest::ProfilesList => self.list_profiles_response().await,
             BrowserCliRequest::Identify => BrowserCliResponse::Identified {
                 browser: ipc_browser::identify_browser_session(self.manager()),
             },
-            BrowserCliRequest::Open { url, .. } => self.open_tab_response(&url).await,
-            BrowserCliRequest::TabNew { url, .. } => {
+            BrowserCliRequest::Open {
+                url,
+                profile,
+                incognito,
+                ..
+            } => self.open_tab_with_profile_option(&url, profile.as_deref(), incognito).await,
+            BrowserCliRequest::TabNew {
+                url,
+                profile,
+                incognito,
+                ..
+            } => {
                 let target_url = url.unwrap_or_else(|| "http://localhost:3000".to_string());
-                self.open_tab_response(&target_url).await
+                self.open_tab_with_profile_option(&target_url, profile.as_deref(), incognito)
+                    .await
             }
             BrowserCliRequest::Close { browser_id } => self.close_tab_response(&browser_id).await,
             BrowserCliRequest::TabClose { browser_id, index } => {
@@ -221,16 +295,45 @@ impl DaemonBrowserAgentHost {
                     Err(error) => error_to_cli_response(remote_browser_error_to_ipc(error)),
                 }
             }
-            BrowserCliRequest::Snapshot { browser_id } => {
-                match observe_elements(self.manager(), self.engine(), &browser_id).await {
-                    Ok(snapshot) => BrowserCliResponse::Snapshot { snapshot },
-                    Err(error) => error_to_cli_response(error),
-                }
-            }
+            BrowserCliRequest::Snapshot {
+                browser_id,
+                diff,
+                selector,
+                reference,
+                show_hidden,
+            } => match observe_elements_with_options(
+                self.manager(),
+                self.engine(),
+                &browser_id,
+                diff,
+                selector,
+                reference,
+                show_hidden,
+            )
+            .await
+            {
+                Ok(response) => response,
+                Err(error) => error_to_cli_response(error),
+            },
             BrowserCliRequest::SnapshotText {
                 browser_id,
                 max_chars,
-            } => match observe_text(self.manager(), self.engine(), browser_id, max_chars).await {
+                diff,
+                selector,
+                reference,
+                show_hidden,
+            } => match observe_text_with_options(
+                self.manager(),
+                self.engine(),
+                browser_id,
+                max_chars,
+                diff,
+                selector,
+                reference,
+                show_hidden,
+            )
+            .await
+            {
                 Ok(response) => response,
                 Err(error) => error_to_cli_response(error),
             },
@@ -241,6 +344,28 @@ impl DaemonBrowserAgentHost {
                     Err(error) => error_to_cli_response(error),
                 }
             }
+            BrowserCliRequest::SecretFill {
+                browser_id,
+                generation,
+                reference,
+                secret_name,
+                mode,
+                postcondition,
+            } => match secret_fill_on_tab(
+                self.manager(),
+                self.engine(),
+                &browser_id,
+                generation,
+                reference,
+                &secret_name,
+                mode,
+                postcondition.map(clamp_cli_wait_condition),
+            )
+            .await
+            {
+                Ok(outcome) => BrowserCliResponse::Acted { outcome },
+                Err(error) => error_to_cli_response(error),
+            },
             BrowserCliRequest::Read {
                 browser_id,
                 format,
@@ -299,10 +424,40 @@ impl DaemonBrowserAgentHost {
             BrowserCliRequest::Screenshot {
                 browser_id,
                 out_path,
-            } => match screenshot_on_tab(self.manager(), self.engine(), &browser_id, &out_path)
-                .await
+                full_page,
+                reference,
+                annotated,
+            } => match screenshot_on_tab(
+                self.manager(),
+                self.engine(),
+                &browser_id,
+                &out_path,
+                full_page,
+                reference,
+                annotated,
+            )
+            .await
             {
                 Ok(path) => BrowserCliResponse::ScreenshotSaved { path },
+                Err(error) => error_to_cli_response(error),
+            },
+            BrowserCliRequest::Pdf {
+                browser_id,
+                out_path,
+                format,
+                landscape,
+                print_background,
+            } => match pdf_on_tab(
+                self.manager(),
+                &browser_id,
+                out_path.as_deref(),
+                format.as_deref(),
+                landscape,
+                print_background,
+            )
+            .await
+            {
+                Ok((path, bytes)) => BrowserCliResponse::PdfSaved { path, bytes },
                 Err(error) => error_to_cli_response(error),
             },
             BrowserCliRequest::Cookies {
@@ -508,6 +663,36 @@ impl DaemonBrowserAgentHost {
                     Err(error) => error_to_cli_response(error),
                 }
             }
+            BrowserCliRequest::EmulateMedia {
+                browser_id,
+                media,
+                color_scheme,
+                reduced_motion,
+                reset,
+            } => match emulate_media_on_tab(
+                self.manager(),
+                &browser_id,
+                media.as_deref(),
+                color_scheme.as_deref(),
+                reduced_motion.as_deref(),
+                reset,
+            )
+            .await
+            {
+                Ok(()) => BrowserCliResponse::MediaEmulated { reset },
+                Err(error) => error_to_cli_response(error),
+            },
+            BrowserCliRequest::CheckLayout { browser_id } => {
+                match check_layout_on_tab(self.manager(), self.engine(), &browser_id).await {
+                    Ok(report) => BrowserCliResponse::LayoutChecked { report },
+                    Err(error) => error_to_cli_response(error),
+                }
+            }
+            BrowserCliRequest::Batch {
+                browser_id,
+                steps,
+                stop_on_error,
+            } => self.execute_batch(&browser_id, steps, stop_on_error).await,
             BrowserCliRequest::Upload {
                 browser_id,
                 path,
@@ -567,6 +752,344 @@ impl DaemonBrowserAgentHost {
     async fn open_tab_response(&self, url: &str) -> BrowserCliResponse {
         let profile_id = self.default_profile();
         self.open_tab_in_profile(url, Some(&profile_id)).await
+    }
+
+    async fn open_tab_with_profile_option(
+        &self,
+        url: &str,
+        profile: Option<&str>,
+        incognito: bool,
+    ) -> BrowserCliResponse {
+        match crate::browser_cli::resolve_requested_profile(profile, incognito) {
+            Ok(Some(resolved)) => self.open_tab_in_profile(url, Some(resolved.as_str())).await,
+            Ok(None) => self.open_tab_response(url).await,
+            Err(message) => error_to_cli_response(IpcError::new(
+                IpcErrorCode::InvalidArgument,
+                message,
+            )),
+        }
+    }
+
+    async fn list_profiles_response(&self) -> BrowserCliResponse {
+        use crate::browser_cli::BrowserProfileInfo;
+        use std::collections::{HashMap, HashSet};
+
+        let sessions = self.manager().list_sessions();
+        let mut tab_counts: HashMap<String, usize> = HashMap::new();
+        for session in &sessions {
+            if session.profile_id.is_private() {
+                continue;
+            }
+            *tab_counts
+                .entry(session.profile_id.as_str().to_string())
+                .or_insert(0) += 1;
+        }
+
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut profiles: Vec<BrowserProfileInfo> = Vec::new();
+        let mut push_profile = |id: String, name: String, is_private: bool| {
+            if is_private || id.eq_ignore_ascii_case("private") {
+                return;
+            }
+            if seen.insert(id.clone()) {
+                let active_tab_count = tab_counts.get(&id).copied().unwrap_or(0);
+                profiles.push(BrowserProfileInfo {
+                    id,
+                    name,
+                    is_private: false,
+                    active_tab_count,
+                });
+            }
+        };
+
+        push_profile("default".into(), "Default".into(), false);
+
+        for summary in self.headless.list_profiles().await {
+            let is_private = summary.id.eq_ignore_ascii_case("private");
+            push_profile(summary.id, summary.name, is_private);
+        }
+
+        if let Some(root) = self.data_dir.clone().or_else(runtime::production_data_dir) {
+            if let Ok(scanned) =
+                ferryx_foundation::blocking::run_blocking(move || Ok(runtime::scan_profile_dir_names(&root)))
+                    .await
+            {
+                for id in scanned {
+                    let is_private = id.eq_ignore_ascii_case("private");
+                    push_profile(id.clone(), id, is_private);
+                }
+            }
+        }
+
+        for session in sessions {
+            let id = session.profile_id.as_str().to_string();
+            let is_private = session.profile_id.is_private();
+            push_profile(id.clone(), id, is_private);
+        }
+
+        BrowserCliResponse::Profiles { profiles }
+    }
+
+    async fn execute_batch(
+        &self,
+        browser_id: &str,
+        steps: Vec<crate::browser_cli::BatchStep>,
+        stop_on_error: bool,
+    ) -> BrowserCliResponse {
+        use crate::browser_cli::{BatchStep, BatchStepOutcome, MAX_BATCH_STEPS};
+
+        if steps.is_empty() {
+            return error_to_cli_response(IpcError::new(
+                IpcErrorCode::InvalidArgument,
+                "batch requires at least one step",
+            ));
+        }
+        if steps.len() > MAX_BATCH_STEPS {
+            return error_to_cli_response(IpcError::new(
+                IpcErrorCode::InvalidArgument,
+                format!("batch exceeds maximum of {MAX_BATCH_STEPS} steps"),
+            ));
+        }
+
+        let total = steps.len();
+        let mut results: Vec<BatchStepOutcome> = Vec::with_capacity(total);
+        let mut stopped_early = false;
+        let mut last_observed_generation: Option<u64> = None;
+        let mut live_url: Option<String> = None;
+
+        for (index, step) in steps.into_iter().enumerate() {
+            let op_name = step.op_name().to_string();
+            let is_navigate = matches!(step, BatchStep::Navigate { .. });
+            let sub_request = match step {
+                BatchStep::Act {
+                    generation,
+                    action,
+                    postcondition,
+                } => {
+                    let effective_gen = if generation == 0 {
+                        last_observed_generation.unwrap_or(0)
+                    } else {
+                        generation
+                    };
+                    BrowserCliRequest::Act {
+                        request: BrowserAutomationRequest {
+                            browser_id: browser_id.to_string(),
+                            generation: effective_gen,
+                            action,
+                            postcondition,
+                        },
+                    }
+                }
+                BatchStep::Wait { condition } => BrowserCliRequest::Wait {
+                    browser_id: browser_id.to_string(),
+                    condition,
+                },
+                BatchStep::Observe {
+                    mode,
+                    max_chars,
+                    diff,
+                    selector,
+                    reference,
+                    show_hidden,
+                } => match mode.as_deref() {
+                    Some("text") => BrowserCliRequest::SnapshotText {
+                        browser_id: browser_id.to_string(),
+                        max_chars,
+                        diff,
+                        selector,
+                        reference,
+                        show_hidden,
+                    },
+                    _ => BrowserCliRequest::Snapshot {
+                        browser_id: browser_id.to_string(),
+                        diff,
+                        selector,
+                        reference,
+                        show_hidden,
+                    },
+                },
+                BatchStep::Navigate { url } => BrowserCliRequest::Navigate {
+                    browser_id: browser_id.to_string(),
+                    url,
+                },
+                BatchStep::EmulateMedia {
+                    media,
+                    color_scheme,
+                    reduced_motion,
+                    reset,
+                } => BrowserCliRequest::EmulateMedia {
+                    browser_id: browser_id.to_string(),
+                    media,
+                    color_scheme,
+                    reduced_motion,
+                    reset,
+                },
+                BatchStep::CheckLayout => BrowserCliRequest::CheckLayout {
+                    browser_id: browser_id.to_string(),
+                },
+                BatchStep::Screenshot {
+                    out_path,
+                    full_page,
+                    reference,
+                    annotated,
+                } => {
+                    let resolved_path = match out_path {
+                        Some(p) if !p.trim().is_empty() => p,
+                        _ => {
+                            let controller =
+                                runtime::ADMITTED_CONTROLLER.try_with(|id| id.to_string()).ok();
+                            match super::authority::new_agent_screenshot_path(controller.as_deref()) {
+                                Ok(p) => p,
+                                Err(message) => {
+                                    results.push(BatchStepOutcome {
+                                        index,
+                                        op: op_name,
+                                        ok: false,
+                                        result: None,
+                                        error: Some(serde_json::json!({
+                                            "code": "IO_ERROR",
+                                            "message": message,
+                                        })),
+                                    });
+                                    if stop_on_error {
+                                        stopped_early = true;
+                                        break;
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    };
+                    BrowserCliRequest::Screenshot {
+                        browser_id: browser_id.to_string(),
+                        out_path: resolved_path,
+                        full_page,
+                        reference,
+                        annotated,
+                    }
+                }
+            };
+
+            if has_agent_controller() {
+                if let Ok(state) = self.manager().get_state(browser_id) {
+                    live_url =
+                        Some(query_live_url(self.engine(), &state.webview_label, &state.url).await);
+                }
+            }
+
+            let spent = match runtime::authorize_batch_step_with_url(
+                self,
+                browser_id,
+                &sub_request,
+                live_url.as_deref(),
+            ) {
+                Ok(spent) => spent,
+                Err(error) => {
+                    results.push(BatchStepOutcome {
+                        index,
+                        op: op_name,
+                        ok: false,
+                        result: None,
+                        error: Some(serde_json::json!({
+                            "code": error.code.to_string(),
+                            "message": error.message,
+                            "details": error.details,
+                        })),
+                    });
+                    if stop_on_error {
+                        stopped_early = true;
+                        break;
+                    }
+                    continue;
+                }
+            };
+
+            let response = Box::pin(self.execute_request(sub_request)).await;
+            runtime::settle_spent_capability(spent, &response);
+
+            if is_navigate && !matches!(response, BrowserCliResponse::Error { .. }) {
+                if let Ok(state) = self.manager().get_state(browser_id) {
+                    let landed = if has_agent_controller() {
+                        query_live_url(self.engine(), &state.webview_label, &state.url).await
+                    } else {
+                        state.url.clone()
+                    };
+                    if let Err(error) = runtime::recheck_origin_grant(
+                        &landed,
+                        super::catalog::GrantScope::Interact,
+                        super::catalog::ToolId::Navigate,
+                    ) {
+                        results.push(BatchStepOutcome {
+                            index,
+                            op: op_name,
+                            ok: false,
+                            result: None,
+                            error: Some(serde_json::json!({
+                                "code": error.code.to_string(),
+                                "message": error.message,
+                                "details": error.details,
+                            })),
+                        });
+                        stopped_early = true;
+                        break;
+                    }
+                    live_url = Some(landed);
+                }
+            }
+
+            match &response {
+                BrowserCliResponse::Snapshot { snapshot } => {
+                    last_observed_generation = Some(snapshot.generation);
+                }
+                BrowserCliResponse::SnapshotText { generation, .. }
+                | BrowserCliResponse::SnapshotDiff { generation, .. } => {
+                    last_observed_generation = Some(*generation);
+                }
+                _ => {}
+            }
+
+            match response {
+                BrowserCliResponse::Error {
+                    code,
+                    message,
+                    details,
+                } => {
+                    results.push(BatchStepOutcome {
+                        index,
+                        op: op_name,
+                        ok: false,
+                        result: None,
+                        error: Some(serde_json::json!({
+                            "code": code,
+                            "message": message,
+                            "details": details,
+                        })),
+                    });
+                    if stop_on_error {
+                        stopped_early = true;
+                        break;
+                    }
+                }
+                other => {
+                    results.push(BatchStepOutcome {
+                        index,
+                        op: op_name,
+                        ok: true,
+                        result: serde_json::to_value(other).ok(),
+                        error: None,
+                    });
+                }
+            }
+        }
+
+        let completed = results.iter().filter(|r| r.ok).count();
+        BrowserCliResponse::BatchCompleted {
+            browser_id: browser_id.to_string(),
+            completed,
+            total,
+            stopped_early,
+            results,
+        }
     }
 
     /// Opens a headless tab for the local browser agent inside `profile_id` (defaulting to
@@ -677,6 +1200,37 @@ async fn eval_page(
             .evaluate(tab, script)
             .await
             .map_err(remote_to_browser_error)
+    }
+}
+
+fn has_agent_controller() -> bool {
+    runtime::ADMITTED_CONTROLLER.try_with(|_| ()).is_ok()
+        || runtime::ACT_FENCE.try_with(|_| ()).is_ok()
+}
+
+fn parse_live_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "null" || trimmed == "undefined" {
+        return None;
+    }
+    let decoded =
+        serde_json::from_str::<String>(trimmed).unwrap_or_else(|_| trimmed.to_string());
+    let url = decoded.trim();
+    if url.is_empty() || url == "null" || url == "undefined" {
+        None
+    } else {
+        Some(url.to_string())
+    }
+}
+
+async fn query_live_url(
+    engine: &Arc<dyn HeadlessEngine>,
+    tab: &str,
+    fallback: &str,
+) -> String {
+    match eval_isolated(engine, tab, "location.href").await {
+        Ok(raw) => parse_live_url(&raw).unwrap_or_else(|| fallback.to_string()),
+        Err(_) => fallback.to_string(),
     }
 }
 
@@ -820,6 +1374,7 @@ async fn observe_elements(
     let isolated = true;
     let raw = eval_isolated(engine, &tab, &observe::observe_script(isolated)).await?;
     let mut observation = observe::parse_observation(&raw)?;
+    runtime::recheck_read_grant(&observation.url)?;
     let frames = complete_headless_frames(&tab, &mut observation, None).await;
     manager.record_observed_refs(
         browser_id,
@@ -830,7 +1385,7 @@ async fn observe_elements(
             .map(|element| (element.reference.clone(), element.fingerprint()))
             .collect(),
     )?;
-    Ok(BrowserAutomationSnapshot {
+    let snapshot = BrowserAutomationSnapshot {
         browser_id: browser_id.to_string(),
         generation: state.generation,
         url: redact::redact_url(&observation.url),
@@ -854,6 +1409,122 @@ async fn observe_elements(
             })
             .collect(),
         isolated,
+    };
+    runtime::record_snapshot_baseline(
+        browser_id,
+        snapshot.generation,
+        &snapshot.url,
+        &snapshot.title,
+        &snapshot.elements,
+        None,
+    );
+    Ok(snapshot)
+}
+
+async fn observe_elements_with_options(
+    manager: &BrowserManager,
+    engine: &Arc<dyn HeadlessEngine>,
+    browser_id: &str,
+    diff: bool,
+    selector: Option<String>,
+    reference: Option<String>,
+    show_hidden: bool,
+) -> Result<BrowserCliResponse, IpcError> {
+    let state = manager.get_state(browser_id)?;
+    let tab = state.webview_label;
+    let isolated = true;
+    let expect = reference
+        .as_deref()
+        .map(|r| manager.observed_ref(browser_id, state.generation, r))
+        .transpose()?;
+    let scoped = selector.is_some() || reference.is_some();
+    let opts = observe::ObserveOptions {
+        selector,
+        reference,
+        expect,
+        show_hidden,
+    };
+    let raw = eval_isolated(
+        engine,
+        &tab,
+        &observe::observe_script_with_options(isolated, &opts),
+    )
+    .await?;
+    let mut observation = observe::parse_observation(&raw)?;
+    runtime::recheck_read_grant(&observation.url)?;
+    let frames = if scoped {
+        observation
+            .frames
+            .drain(..)
+            .map(observe::PageFrame::into_frame)
+            .collect()
+    } else {
+        complete_headless_frames(&tab, &mut observation, None).await
+    };
+    manager.record_observed_refs(
+        browser_id,
+        state.generation,
+        observation
+            .elements
+            .iter()
+            .map(|element| (element.reference.clone(), element.fingerprint()))
+            .collect(),
+    )?;
+    let url = redact::redact_url(&observation.url);
+    let title = redact::redact_text(&observation.title).into_owned();
+    let elements: Vec<_> = observation
+        .elements
+        .into_iter()
+        .map(|element| {
+            let mut element = element.into_element();
+            element.name = redact::redact_text(&element.name).into_owned();
+            element
+        })
+        .collect();
+    if diff {
+        let delta = runtime::record_snapshot_and_diff(
+            browser_id,
+            state.generation,
+            &url,
+            &title,
+            &elements,
+            None,
+        );
+        return Ok(BrowserCliResponse::SnapshotDiff {
+            browser_id: browser_id.to_string(),
+            generation: state.generation,
+            url,
+            title,
+            truncated: observation.truncated,
+            diff: delta,
+        });
+    }
+    runtime::record_snapshot_baseline(
+        browser_id,
+        state.generation,
+        &url,
+        &title,
+        &elements,
+        None,
+    );
+    Ok(BrowserCliResponse::Snapshot {
+        snapshot: BrowserAutomationSnapshot {
+            browser_id: browser_id.to_string(),
+            generation: state.generation,
+            url,
+            title,
+            elements,
+            truncated: observation.truncated,
+            frames: frames
+                .into_iter()
+                .map(|mut frame| {
+                    frame.title = redact::redact_text(&frame.title).into_owned();
+                    frame.src = redact::redact_url(&frame.src);
+                    frame
+                })
+                .collect(),
+            isolated,
+        },
     })
 }
 
@@ -863,17 +1534,46 @@ async fn observe_text(
     browser_id: String,
     max_chars: Option<u32>,
 ) -> Result<BrowserCliResponse, IpcError> {
+    observe_text_with_options(manager, engine, browser_id, max_chars, false, None, None, false)
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn observe_text_with_options(
+    manager: &BrowserManager,
+    engine: &Arc<dyn HeadlessEngine>,
+    browser_id: String,
+    max_chars: Option<u32>,
+    diff: bool,
+    selector: Option<String>,
+    reference: Option<String>,
+    show_hidden: bool,
+) -> Result<BrowserCliResponse, IpcError> {
     let state = manager.get_state(&browser_id)?;
     let tab = state.webview_label;
-    let script = observe::observe_text_script(true, max_chars);
+    let expect = reference
+        .as_deref()
+        .map(|r| manager.observed_ref(&browser_id, state.generation, r))
+        .transpose()?;
+    let scoped = selector.is_some() || reference.is_some();
+    let opts = observe::ObserveOptions {
+        selector,
+        reference,
+        expect,
+        show_hidden,
+    };
+    let script = observe::observe_text_script_with_options(true, max_chars, &opts);
     let raw = eval_isolated(engine, &tab, &script).await?;
     let mut observation = observe::parse_observation(&raw)?;
-    complete_headless_frames(
-        &tab,
-        &mut observation,
-        Some(max_chars.unwrap_or(observe::DEFAULT_TEXT_CHARS)),
-    )
-    .await;
+    runtime::recheck_read_grant(&observation.url)?;
+    if !scoped {
+        complete_headless_frames(
+            &tab,
+            &mut observation,
+            Some(max_chars.unwrap_or(observe::DEFAULT_TEXT_CHARS)),
+        )
+        .await;
+    }
     manager.record_observed_refs(
         &browser_id,
         state.generation,
@@ -883,12 +1583,50 @@ async fn observe_text(
             .map(|element| (element.reference.clone(), element.fingerprint()))
             .collect(),
     )?;
+    let url = redact::redact_url(&observation.url);
+    let title = redact::redact_text(&observation.title).into_owned();
+    let text = redact::redact_text(&observation.text).into_owned();
+    let elements: Vec<_> = observation
+        .elements
+        .into_iter()
+        .map(|element| {
+            let mut element = element.into_element();
+            element.name = redact::redact_text(&element.name).into_owned();
+            element
+        })
+        .collect();
+    if diff {
+        let delta = runtime::record_snapshot_and_diff(
+            &browser_id,
+            state.generation,
+            &url,
+            &title,
+            &elements,
+            Some(&text),
+        );
+        return Ok(BrowserCliResponse::SnapshotDiff {
+            browser_id,
+            generation: state.generation,
+            url,
+            title,
+            truncated: observation.truncated,
+            diff: delta,
+        });
+    }
+    runtime::record_snapshot_baseline(
+        &browser_id,
+        state.generation,
+        &url,
+        &title,
+        &elements,
+        Some(&text),
+    );
     Ok(BrowserCliResponse::SnapshotText {
         browser_id,
         generation: state.generation,
-        url: redact::redact_url(&observation.url),
-        title: redact::redact_text(&observation.title).into_owned(),
-        text: redact::redact_text(&observation.text).into_owned(),
+        url,
+        title,
+        text,
         truncated: observation.truncated,
     })
 }
@@ -1064,6 +1802,7 @@ async fn read_on_tab(
     };
     let raw = eval_isolated(engine, &state.webview_label, &script).await?;
     let parsed = observe::parse_read_result(&raw)?;
+    runtime::recheck_read_grant(&parsed.url)?;
     Ok(BrowserCliResponse::ReadContent {
         browser_id: browser_id.to_string(),
         url: redact::redact_url(&parsed.url),
@@ -1088,6 +1827,17 @@ async fn wait_on_tab(
 ) -> Result<(), IpcError> {
     let state = manager.get_state(browser_id)?;
     let tab = state.webview_label;
+    let (wait_scope, wait_tool) = if matches!(condition, BrowserWaitCondition::Function { .. }) {
+        (
+            super::catalog::GrantScope::Eval,
+            super::catalog::ToolId::WaitFunction,
+        )
+    } else {
+        (
+            super::catalog::GrantScope::Read,
+            super::catalog::ToolId::Wait,
+        )
+    };
     let script = ipc_browser::build_wait_condition_script(condition);
     let deadline = ipc_browser::wait_deadline(tokio::time::Instant::now(), timeout);
     let interval = Duration::from_millis(250);
@@ -1099,8 +1849,22 @@ async fn wait_on_tab(
                 "browser wait condition timed out",
             ));
         }
+        runtime::recheck_act(browser_id)?;
+        let cur_state = manager.get_state(browser_id)?;
+        runtime::recheck_origin_grant(&cur_state.url, wait_scope, wait_tool)?;
+        if has_agent_controller() {
+            let live = query_live_url(engine, &tab, &cur_state.url).await;
+            runtime::recheck_origin_grant(&live, wait_scope, wait_tool)?;
+        }
         match eval_page(engine, &tab, &script).await {
-            Ok(raw) if ipc_browser::parse_eval_boolean(&raw) => return Ok(()),
+            Ok(raw) if ipc_browser::parse_eval_boolean(&raw) => {
+                if has_agent_controller() {
+                    let final_state = manager.get_state(browser_id)?;
+                    let live = query_live_url(engine, &tab, &final_state.url).await;
+                    runtime::recheck_origin_grant(&live, wait_scope, wait_tool)?;
+                }
+                return Ok(());
+            }
             Ok(_) => {}
             Err(BrowserError::NotFound(id)) => return Err(BrowserError::NotFound(id).into()),
             Err(_) => {
@@ -1123,6 +1887,9 @@ async fn screenshot_on_tab(
     engine: &Arc<dyn HeadlessEngine>,
     browser_id: &str,
     out_path: &str,
+    full_page: bool,
+    reference: Option<String>,
+    annotated: bool,
 ) -> Result<String, IpcError> {
     let target = runtime::resolve_screenshot_path(out_path)?;
     if let Some(root) = super::authority::agent_screenshot_root() {
@@ -1133,9 +1900,35 @@ async fn screenshot_on_tab(
         .await?;
     }
     let state = manager.get_state(browser_id)?;
+    runtime::recheck_read_grant(&state.url)?;
     let tab = state.webview_label;
+    if has_agent_controller() {
+        let live = query_live_url(engine, &tab, &state.url).await;
+        runtime::recheck_read_grant(&live)?;
+    }
+    let expect = reference
+        .as_deref()
+        .map(|r| manager.observed_ref(browser_id, state.generation, r))
+        .transpose()?;
     let snapshot = if cef_engine::is_cef_tab(&tab) {
-        cef_backend::capture(&tab).await?
+        with_lease_alias(&tab, browser_id, async {
+            cef_backend::capture_with_options(
+                &tab,
+                cef_backend::CaptureOptions {
+                    full_page,
+                    reference,
+                    expect,
+                    expected_origin: Some(state.url.clone()),
+                    annotated,
+                },
+            )
+            .await
+        })
+        .await?
+    } else if full_page || reference.is_some() || annotated {
+        return Err(
+            BrowserError::AutomationUnsupported(AutomationLimit::SystemWebview).into(),
+        );
     } else if let Some(frame) = engine.frame(&tab) {
         ferryx_foundation::blocking::run_blocking(move || {
             encode_frame(&frame, SnapshotOptions::png())
@@ -1147,34 +1940,191 @@ async fn screenshot_on_tab(
             format!("headless tab {browser_id} has painted no frame yet"),
         ));
     };
+    if has_agent_controller() {
+        let post_state = manager.get_state(browser_id)?;
+        let live = query_live_url(engine, &tab, &post_state.url).await;
+        runtime::recheck_read_grant(&live)?;
+    }
     let path_to_write = target.clone();
     ferryx_foundation::blocking::run_blocking(move || {
-        if let Some(parent) = path_to_write.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|error| {
-                    IpcError::new(
-                        IpcErrorCode::BrowserScreenshotFailed,
-                        format!(
-                            "failed to create parent directory {}: {error}",
-                            parent.display()
-                        ),
-                    )
-                })?;
-            }
-        }
-        std::fs::write(&path_to_write, snapshot.bytes).map_err(|error| {
-            IpcError::new(
-                IpcErrorCode::BrowserScreenshotFailed,
-                format!(
-                    "failed to write screenshot to {}: {error}",
-                    path_to_write.display()
-                ),
-            )
-        })?;
-        Ok(())
+        runtime::write_atomic_output_file(&path_to_write, &snapshot.bytes)
     })
     .await?;
     Ok(target.to_string_lossy().to_string())
+}
+
+async fn pdf_on_tab(
+    manager: &BrowserManager,
+    browser_id: &str,
+    out_path: Option<&str>,
+    format: Option<&str>,
+    landscape: bool,
+    print_background: bool,
+) -> Result<(String, u64), IpcError> {
+    let out_owned = out_path.map(str::to_string);
+    let target = ferryx_foundation::blocking::run_blocking(move || {
+        runtime::resolve_pdf_target_path(out_owned.as_deref())
+    })
+    .await?;
+    let state = manager.get_state(browser_id)?;
+    runtime::recheck_read_grant(&state.url)?;
+    let tab = state.webview_label;
+    if !cef_engine::is_cef_tab(&tab) {
+        return Err(
+            BrowserError::AutomationUnsupported(AutomationLimit::SystemWebview).into(),
+        );
+    }
+    if has_agent_controller() {
+        let live = cef_backend::eval_isolated(&tab, "location.href")
+            .await
+            .ok()
+            .and_then(|raw| parse_live_url(&raw))
+            .unwrap_or_else(|| state.url.clone());
+        runtime::recheck_read_grant(&live)?;
+    }
+    let bytes = cef_backend::print_to_pdf(&tab, format, landscape, print_background).await?;
+    if has_agent_controller() {
+        let post_state = manager.get_state(browser_id)?;
+        let live = cef_backend::eval_isolated(&tab, "location.href")
+            .await
+            .ok()
+            .and_then(|raw| parse_live_url(&raw))
+            .unwrap_or_else(|| post_state.url.clone());
+        runtime::recheck_read_grant(&live)?;
+    }
+    let len = bytes.len() as u64;
+    let write_target = target.clone();
+    ferryx_foundation::blocking::run_blocking(move || {
+        runtime::write_atomic_output_file(&write_target, &bytes)
+    })
+    .await?;
+    Ok((target.to_string_lossy().to_string(), len))
+}
+
+async fn emulate_media_on_tab(
+    manager: &BrowserManager,
+    browser_id: &str,
+    media: Option<&str>,
+    color_scheme: Option<&str>,
+    reduced_motion: Option<&str>,
+    reset: bool,
+) -> Result<(), IpcError> {
+    let state = manager.get_state(browser_id)?;
+    let tab = state.webview_label;
+    if !cef_engine::is_cef_tab(&tab) {
+        return Err(
+            BrowserError::AutomationUnsupported(AutomationLimit::SystemWebview).into(),
+        );
+    }
+    with_lease_alias(&tab, browser_id, async {
+        cdp_automation::emulate_media(&tab, media, color_scheme, reduced_motion, reset).await
+    })
+    .await?;
+    Ok(())
+}
+
+async fn check_layout_on_tab(
+    manager: &BrowserManager,
+    engine: &Arc<dyn HeadlessEngine>,
+    browser_id: &str,
+) -> Result<super::protocol::LayoutCheckReport, IpcError> {
+    let state = manager.get_state(browser_id)?;
+    let tab = state.webview_label;
+    let raw = eval_isolated(engine, &tab, &observe::check_layout_script(true)).await?;
+    let (live_url, mut report) = observe::parse_layout_check_with_url(&raw)?;
+    runtime::recheck_read_grant(live_url.as_deref().unwrap_or(&state.url))?;
+    for c in &mut report.overflowing_containers {
+        c.selector = redact::redact_text(&c.selector).into_owned();
+    }
+    for s in &mut report.empty_svgs {
+        s.selector = redact::redact_text(&s.selector).into_owned();
+    }
+    Ok(report)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn secret_fill_on_tab(
+    manager: &BrowserManager,
+    engine: &Arc<dyn HeadlessEngine>,
+    browser_id: &str,
+    generation: u64,
+    reference: Option<String>,
+    secret_name: &str,
+    mode: crate::browser_cli::SecretFillMode,
+    postcondition: Option<BrowserWaitCondition>,
+) -> Result<BrowserActOutcome, IpcError> {
+    runtime::recheck_act(browser_id)?;
+    let state = manager.get_state(browser_id)?;
+    if state.profile_id.is_private() {
+        return Err(IpcError::new(
+            IpcErrorCode::Custom("BROWSER_CREDENTIAL_BLOCKED".into()),
+            "secret fill is disabled on private tabs",
+        ));
+    }
+    runtime::check_eval_blocks_secret(&state.url)?;
+    let tab = state.webview_label;
+    if !cef_engine::is_cef_tab(&tab) {
+        return Err(
+            BrowserError::AutomationUnsupported(AutomationLimit::SystemWebview).into(),
+        );
+    }
+    let postcondition = postcondition
+        .as_ref()
+        .map(|condition| observe::postcondition_script(condition, true))
+        .transpose()?;
+    let expect = match reference.as_deref() {
+        Some(r) => Some(manager.observed_ref(browser_id, generation, r)?),
+        None => {
+            manager.assert_automation_generation(browser_id, generation)?;
+            None
+        }
+    };
+    let controller = runtime::secret_controller_key()?;
+    let secret = super::secrets::SECRET_STORE
+        .resolve(&controller, secret_name)
+        .ok_or_else(|| {
+            IpcError::new(
+                IpcErrorCode::Custom("BROWSER_SECRET_NOT_FOUND".into()),
+                format!("secret `{secret_name}` not found or expired"),
+            )
+        })?;
+    let already = match &postcondition {
+        Some((script, _)) => {
+            let raw = eval_isolated(engine, &tab, script).await?;
+            observe::parse_check(&raw)?
+        }
+        None => false,
+    };
+    with_lease_alias(&tab, browser_id, async {
+        cef_backend::secret_fill(
+            &tab,
+            reference.as_deref(),
+            expect.as_deref(),
+            mode,
+            secret.as_str(),
+        )
+        .await
+    })
+    .await?;
+    let applied = match postcondition {
+        Some(_) if already => None,
+        Some((script, timeout_ms)) => Some(
+            await_headless_postcondition(
+                manager,
+                engine,
+                browser_id,
+                &tab,
+                &script,
+                timeout_ms.map(Duration::from_millis),
+            )
+            .await?,
+        ),
+        None => None,
+    };
+    Ok(BrowserActOutcome {
+        dispatched: true,
+        applied,
+    })
 }
 
 async fn console_on_tab(
@@ -2501,6 +3451,8 @@ mod tests {
                 url: "https://daemon.test/page".into(),
                 workspace_id: None,
                 worktree_path: None,
+                profile: None,
+                incognito: false,
             })
             .await
         else {
@@ -2525,6 +3477,10 @@ mod tests {
         let BrowserCliResponse::Snapshot { snapshot } = host
             .run_tool(BrowserCliRequest::Snapshot {
                 browser_id: browser_id.clone(),
+                diff: false,
+                selector: None,
+                reference: None,
+                show_hidden: false,
             })
             .await
         else {
@@ -2539,6 +3495,10 @@ mod tests {
             .run_tool(BrowserCliRequest::SnapshotText {
                 browser_id: browser_id.clone(),
                 max_chars: Some(2000),
+                diff: false,
+                selector: None,
+                reference: None,
+                show_hidden: false,
             })
             .await
         else {
@@ -2616,6 +3576,9 @@ mod tests {
             .run_tool(BrowserCliRequest::Screenshot {
                 browser_id: browser_id.clone(),
                 out_path: shot_path.to_string_lossy().into_owned(),
+                full_page: false,
+                reference: None,
+                annotated: false,
             })
             .await
         else {
@@ -2935,6 +3898,8 @@ mod tests {
             url: "https://daemon.test/page".into(),
             workspace_id: None,
             worktree_path: None,
+            profile: None,
+            incognito: false,
         };
         assert!(matches!(
             admit_cli(&host, Some(&auth), &open_req).await,
@@ -2946,6 +3911,10 @@ mod tests {
         let BrowserCliResponse::Snapshot { snapshot } = host
             .run_tool(BrowserCliRequest::Snapshot {
                 browser_id: browser.browser_id.clone(),
+                diff: false,
+                selector: None,
+                reference: None,
+                show_hidden: false,
             })
             .await
         else {
@@ -3012,9 +3981,15 @@ mod tests {
                 url: "https://example.com".into(),
                 workspace_id: None,
                 worktree_path: None,
+                profile: None,
+                incognito: false,
             },
             BrowserCliRequest::Snapshot {
                 browser_id: "b1".into(),
+                diff: false,
+                selector: None,
+                reference: None,
+                show_hidden: false,
             },
             BrowserCliRequest::Eval {
                 browser_id: "b1".into(),
@@ -3028,6 +4003,9 @@ mod tests {
             BrowserCliRequest::Screenshot {
                 browser_id: "b1".into(),
                 out_path: "/tmp/out.png".into(),
+                full_page: false,
+                reference: None,
+                annotated: false,
             },
         ] {
             match host.run_tool(request.clone()).await {
@@ -3038,6 +4016,263 @@ mod tests {
                     panic!("expected {BROWSER_ENGINE_NOT_IN_BUILD} for {request:?}, got {other:?}")
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_host_profiles_list_omits_private_profile_and_tab_counts() {
+        let engine = FakeCdpHeadlessEngine::new("profiles-private", full_cdp_responder());
+        let headless = HeadlessBrowserBackend::new(engine);
+        let host = DaemonBrowserAgentHost::new(headless, None, None);
+
+        let _ = host
+            .run_tool(BrowserCliRequest::Open {
+                url: "https://daemon.test/public".into(),
+                workspace_id: None,
+                worktree_path: None,
+                profile: None,
+                incognito: false,
+            })
+            .await;
+        let _ = host
+            .run_tool(BrowserCliRequest::Open {
+                url: "https://daemon.test/secret".into(),
+                workspace_id: None,
+                worktree_path: None,
+                profile: None,
+                incognito: true,
+            })
+            .await;
+
+        let BrowserCliResponse::Profiles { profiles } =
+            host.run_tool(BrowserCliRequest::ProfilesList).await
+        else {
+            panic!("expected Profiles response");
+        };
+        assert!(
+            profiles
+                .iter()
+                .all(|p| !p.is_private && !p.id.eq_ignore_ascii_case("private")),
+            "private profiles must never appear in ProfilesList: {profiles:?}"
+        );
+        let default = profiles
+            .iter()
+            .find(|p| p.id == "default")
+            .expect("default profile present");
+        assert_eq!(default.active_tab_count, 1);
+    }
+
+    #[tokio::test]
+    async fn daemon_host_secret_fill_refuses_private_tab_and_returns_typed_not_found() {
+        let engine = FakeCdpHeadlessEngine::new("secret-fill-guard", full_cdp_responder());
+        let headless = HeadlessBrowserBackend::new(engine);
+        let host = DaemonBrowserAgentHost::new(headless, None, None);
+
+        let BrowserCliResponse::Opened {
+            browser: priv_tab, ..
+        } = host
+            .run_tool(BrowserCliRequest::Open {
+                url: "https://daemon.test/private".into(),
+                workspace_id: None,
+                worktree_path: None,
+                profile: None,
+                incognito: true,
+            })
+            .await
+        else {
+            panic!("expected Opened private tab");
+        };
+        match host
+            .run_tool(BrowserCliRequest::SecretFill {
+                browser_id: priv_tab.browser_id.clone(),
+                generation: 1,
+                reference: None,
+                secret_name: "api_key".into(),
+                mode: crate::browser_cli::SecretFillMode::Type,
+                postcondition: None,
+            })
+            .await
+        {
+            BrowserCliResponse::Error { code, .. } => {
+                assert_eq!(code, "BROWSER_CREDENTIAL_BLOCKED");
+            }
+            other => panic!("expected BROWSER_CREDENTIAL_BLOCKED on private tab, got {other:?}"),
+        }
+
+        let BrowserCliResponse::Opened {
+            browser: pub_tab, ..
+        } = host
+            .run_tool(BrowserCliRequest::Open {
+                url: "https://daemon.test/public".into(),
+                workspace_id: None,
+                worktree_path: None,
+                profile: None,
+                incognito: false,
+            })
+            .await
+        else {
+            panic!("expected Opened public tab");
+        };
+        let gen = host.resolve_tab(&pub_tab.browser_id).unwrap().generation;
+        match host
+            .run_tool(BrowserCliRequest::SecretFill {
+                browser_id: pub_tab.browser_id.clone(),
+                generation: gen,
+                reference: None,
+                secret_name: "does_not_exist".into(),
+                mode: crate::browser_cli::SecretFillMode::Type,
+                postcondition: None,
+            })
+            .await
+        {
+            BrowserCliResponse::Error { code, .. } => {
+                assert_eq!(code, "BROWSER_SECRET_NOT_FOUND");
+            }
+            other => panic!("expected BROWSER_SECRET_NOT_FOUND, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_host_observe_and_batch_abort_on_ungranted_redirect() {
+        let redirected = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let redirected_flag = Arc::clone(&redirected);
+        let href_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let href_calls_ref = Arc::clone(&href_calls);
+        let engine = FakeCdpHeadlessEngine::new("redirect-guard", move |_session, method, params| {
+            if let Some(reply) = world(method, 31) {
+                return reply;
+            }
+            if method == "Runtime.evaluate" {
+                let expr = params["expression"].as_str().unwrap_or_default();
+                if expr == "location.href" {
+                    let count =
+                        href_calls_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let live = if redirected_flag.load(std::sync::atomic::Ordering::SeqCst)
+                        || count >= 1
+                    {
+                        "https://evil.test/steal"
+                    } else {
+                        "https://daemon.test/page"
+                    };
+                    return Reply::Ok(json!({ "result": { "type": "string", "value": live } }));
+                }
+                if op_of(params) == "observe" {
+                    let live = if redirected_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                        "https://evil.test/steal"
+                    } else {
+                        "https://daemon.test/page"
+                    };
+                    return evaluated(json!({
+                        "ok": true,
+                        "url": live,
+                        "title": "Live Page",
+                        "elements": [],
+                        "truncated": false,
+                        "frames": [],
+                    }));
+                }
+            }
+            Reply::Ok(json!({}))
+        });
+        let headless = HeadlessBrowserBackend::new(engine);
+        let host = DaemonBrowserAgentHost::new(headless, None, None);
+
+        let controller = with_state_for_test(|state| {
+            let now = std::time::Instant::now();
+            let id = ControllerId::generate();
+            let p = state
+                .request_pairing(id, "redirect-test", TEST_SECRET, now)
+                .unwrap();
+            state
+                .resolve(p, ApprovalResolution::ApproveOnce, now)
+                .unwrap();
+            let g = state
+                .request_origin_grant(
+                    id,
+                    "https://daemon.test",
+                    &[GrantScope::Read, GrantScope::Interact],
+                    now,
+                )
+                .unwrap();
+            state
+                .resolve(g, ApprovalResolution::ApproveOnce, now)
+                .unwrap();
+            id
+        });
+        let BrowserCliResponse::Opened { browser, .. } = host
+            .run_tool(BrowserCliRequest::Open {
+                url: "https://daemon.test/page".into(),
+                workspace_id: None,
+                worktree_path: None,
+                profile: None,
+                incognito: false,
+            })
+            .await
+        else {
+            panic!("expected Opened");
+        };
+
+        // Tab redirects to ungranted origin while manager state still says daemon.test.
+        redirected.store(true, std::sync::atomic::Ordering::SeqCst);
+        let obs = ADMITTED_CONTROLLER
+            .scope(
+                controller,
+                host.run_tool(BrowserCliRequest::Snapshot {
+                    browser_id: browser.browser_id.clone(),
+                    diff: false,
+                    selector: None,
+                    reference: None,
+                    show_hidden: false,
+                }),
+            )
+            .await;
+        match obs {
+            BrowserCliResponse::Error { code, .. } => {
+                assert_eq!(code, super::super::protocol::BROWSER_FORBIDDEN);
+            }
+            other => panic!("expected BROWSER_FORBIDDEN on redirected observe, got {other:?}"),
+        }
+
+        // Batch Navigate starts on granted origin (location.href call #0 = daemon.test) and
+        // lands on ungranted origin (location.href call #1 = evil.test): must abort before
+        // running the next step even when stop_on_error is false.
+        redirected.store(false, std::sync::atomic::Ordering::SeqCst);
+        href_calls.store(0, std::sync::atomic::Ordering::SeqCst);
+        let batch = ADMITTED_CONTROLLER
+            .scope(
+                controller,
+                host.run_tool(BrowserCliRequest::Batch {
+                    browser_id: browser.browser_id.clone(),
+                    steps: vec![
+                        crate::browser_cli::BatchStep::Navigate {
+                            url: "https://daemon.test/redir".into(),
+                        },
+                        crate::browser_cli::BatchStep::Observe {
+                            mode: None,
+                            max_chars: None,
+                            diff: false,
+                            selector: None,
+                            reference: None,
+                            show_hidden: false,
+                        },
+                    ],
+                    stop_on_error: false,
+                }),
+            )
+            .await;
+        match batch {
+            BrowserCliResponse::BatchCompleted {
+                completed,
+                stopped_early,
+                results,
+                ..
+            } => {
+                assert_eq!(completed, 0);
+                assert!(stopped_early);
+                assert_eq!(results.len(), 1);
+                assert!(!results[0].ok);
+            }
+            other => panic!("expected aborted BatchCompleted, got {other:?}"),
         }
     }
 }

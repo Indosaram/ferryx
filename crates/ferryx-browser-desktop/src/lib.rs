@@ -16,6 +16,7 @@ pub mod ipc_browser_engine;
 pub mod ipc_browser_extensions;
 pub mod ipc_browser_import;
 pub mod ipc_browser_library;
+pub mod ipc_browser_parity;
 pub mod ipc_browser_sync;
 pub mod ipc_browser_system;
 pub mod ipc_browser_vault;

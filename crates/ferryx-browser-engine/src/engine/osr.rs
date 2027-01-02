@@ -660,8 +660,18 @@ pub fn prepare_popup(window_info: Option<&mut WindowInfo>, settings: Option<&mut
     }
 }
 
-/// Opens tab `tab` as a windowless browser.
-pub fn open(tab: String, rect: WireRect, visible: bool, url: &str) {
+/// Opens tab `tab` as a windowless browser, optionally isolated in an ephemeral `sub_profile`
+/// in-memory `RequestContext`.
+pub fn open(
+    tab: String,
+    rect: WireRect,
+    visible: bool,
+    url: &str,
+    sub_profile: Option<String>,
+) {
+    let mut request_context = sub_profile
+        .as_deref()
+        .and_then(super::sub_profile_request_context);
     let mut client = EngineClient::new();
     CREATING.with_borrow_mut(|creating| {
         *creating = Some(Offscreen::new(
@@ -677,10 +687,13 @@ pub fn open(tab: String, rect: WireRect, visible: bool, url: &str) {
         Some(&CefString::from(url)),
         Some(&settings()),
         None,
-        None,
+        request_context.as_mut(),
     );
     let state = CREATING.with_borrow_mut(Option::take);
     let (Some(browser), Some(state)) = (browser, state) else {
+        if let Some(sp) = sub_profile.as_deref() {
+            super::release_unused_sub_profile(sp);
+        }
         emit(Event::Closed {
             tab,
             reason: ClosedReason::CreateFailed,
@@ -688,12 +701,9 @@ pub fn open(tab: String, rect: WireRect, visible: bool, url: &str) {
         return;
     };
     VIEWS.with_borrow_mut(|views| views.insert(browser.identifier(), state));
-    TABS.with_borrow_mut(|tabs| {
-        tabs.insert(
-            tab.clone(),
-            Pane::with_surface(Surface::Offscreen(browser.clone()), rect, visible),
-        )
-    });
+    let mut pane = Pane::with_surface(Surface::Offscreen(browser.clone()), rect, visible);
+    pane.sub_profile = sub_profile;
+    TABS.with_borrow_mut(|tabs| tabs.insert(tab.clone(), pane));
     super::register_browser_key(browser.identifier(), Key::Tab(tab.clone()));
     if let Some(host) = browser.host() {
         host.was_hidden((!visible) as _);
@@ -702,7 +712,12 @@ pub fn open(tab: String, rect: WireRect, visible: bool, url: &str) {
 }
 
 /// A windowless popup the page opened (`on_after_created`): held until Ferryx adopts it.
-pub fn hold_popup(browser: &Browser, disposition: Option<&str>, opener: Option<String>) {
+pub fn hold_popup(
+    browser: &Browser,
+    disposition: Option<&str>,
+    opener: Option<String>,
+    sub_profile: Option<String>,
+) {
     let id = super::NEXT_POPUP.get();
     super::NEXT_POPUP.set(id + 1);
     VIEWS.with_borrow_mut(|views| {
@@ -733,6 +748,7 @@ pub fn hold_popup(browser: &Browser, disposition: Option<&str>, opener: Option<S
     pane.url = url.clone();
     pane.disposition = disposition.map(str::to_string);
     pane.opener = opener.clone();
+    pane.sub_profile = sub_profile;
     super::POPUPS.with_borrow_mut(|popups| popups.insert(id, pane));
     super::register_browser_key(browser.identifier(), Key::Popup(id));
     emit(Event::Popup {

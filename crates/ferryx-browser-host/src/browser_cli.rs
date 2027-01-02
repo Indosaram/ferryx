@@ -13,6 +13,171 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::BufReader;
 
+fn default_true() -> bool {
+    true
+}
+
+/// A secret value transmitted on the local CLI wire that is zeroized on drop and never printed
+/// in `Debug` output.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RedactedSecret(zeroize::Zeroizing<String>);
+
+impl RedactedSecret {
+    pub fn new(value: String) -> Self {
+        Self(zeroize::Zeroizing::new(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    pub fn into_zeroizing(self) -> zeroize::Zeroizing<String> {
+        self.0
+    }
+}
+
+impl std::fmt::Debug for RedactedSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("\"[redacted]\"")
+    }
+}
+
+impl Serialize for RedactedSecret {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.0.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for RedactedSecret {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Ok(Self::new(value))
+    }
+}
+
+/// Maximum number of steps allowed in one `browser.batch` request.
+pub const MAX_BATCH_STEPS: usize = 20;
+
+/// Public metadata for one browser profile returned by `browser.profiles.list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserProfileInfo {
+    pub id: String,
+    pub name: String,
+    pub is_private: bool,
+    pub active_tab_count: usize,
+}
+
+/// Resolves `--profile` and `--incognito` into a validated [`BrowserProfileId`].
+/// When `incognito` is true, always resolves to [`BrowserProfileId::Private`].
+pub fn resolve_requested_profile(
+    profile: Option<&str>,
+    incognito: bool,
+) -> Result<Option<crate::browser::BrowserProfileId>, String> {
+    if incognito {
+        return Ok(Some(crate::browser::BrowserProfileId::Private));
+    }
+    match profile.map(str::trim).filter(|raw| !raw.is_empty()) {
+        Some(raw) => crate::browser::BrowserProfileId::from_id(raw)
+            .map(Some)
+            .ok_or_else(|| format!("invalid browser profile id `{raw}`")),
+        None => Ok(None),
+    }
+}
+
+/// Whether `BrowserCliRequest::SecretFill` assigns a field directly (`fill`) or dispatches
+/// key-by-key typing (`type`) inside the isolated world.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SecretFillMode {
+    Fill,
+    Type,
+}
+
+/// One step inside a `browser.batch` request. Every step is re-authorized against live policy,
+/// origin grants, and the active tab lease before execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum BatchStep {
+    Act {
+        #[serde(default)]
+        generation: u64,
+        action: crate::browser::model::BrowserAutomationAction,
+        #[serde(default)]
+        postcondition: Option<BrowserWaitCondition>,
+    },
+    Wait {
+        condition: BrowserWaitCondition,
+    },
+    Observe {
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(default, alias = "maxChars")]
+        max_chars: Option<u32>,
+        #[serde(default)]
+        diff: bool,
+        #[serde(default)]
+        selector: Option<String>,
+        #[serde(default, alias = "ref")]
+        reference: Option<String>,
+        #[serde(default, alias = "showHidden")]
+        show_hidden: bool,
+    },
+    Navigate {
+        url: String,
+    },
+    #[serde(alias = "emulateMedia")]
+    EmulateMedia {
+        #[serde(default)]
+        media: Option<String>,
+        #[serde(default, alias = "colorScheme")]
+        color_scheme: Option<String>,
+        #[serde(default, alias = "reducedMotion")]
+        reduced_motion: Option<String>,
+        #[serde(default)]
+        reset: bool,
+    },
+    #[serde(alias = "checkLayout")]
+    CheckLayout,
+    Screenshot {
+        #[serde(default, alias = "outPath", alias = "path")]
+        out_path: Option<String>,
+        #[serde(default, alias = "fullPage")]
+        full_page: bool,
+        #[serde(default, alias = "ref")]
+        reference: Option<String>,
+        #[serde(default)]
+        annotated: bool,
+    },
+}
+
+impl BatchStep {
+    pub const fn op_name(&self) -> &'static str {
+        match self {
+            Self::Act { .. } => "act",
+            Self::Wait { .. } => "wait",
+            Self::Observe { .. } => "observe",
+            Self::Navigate { .. } => "navigate",
+            Self::EmulateMedia { .. } => "emulate_media",
+            Self::CheckLayout => "check_layout",
+            Self::Screenshot { .. } => "screenshot",
+        }
+    }
+}
+
+/// Result of one executed step in a `browser.batch` reply.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchStepOutcome {
+    pub index: usize,
+    pub op: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<serde_json::Value>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "camelCase")]
 pub enum BrowserCliRequest {
@@ -72,8 +237,18 @@ pub enum BrowserCliRequest {
         file_path: Option<String>,
     },
     List,
+    ProfilesList,
     Snapshot {
+        #[serde(alias = "browserId")]
         browser_id: String,
+        #[serde(default)]
+        diff: bool,
+        #[serde(default)]
+        selector: Option<String>,
+        #[serde(default, alias = "ref")]
+        reference: Option<String>,
+        #[serde(default, alias = "showHidden")]
+        show_hidden: bool,
     },
     /// The text-mode observe (`snapshot --mode text`): the page in reading order with element
     /// refs, bounded by `max_chars`. Classified and granted exactly like `Snapshot`.
@@ -83,6 +258,14 @@ pub enum BrowserCliRequest {
         browser_id: String,
         #[serde(default, alias = "max_chars")]
         max_chars: Option<u32>,
+        #[serde(default)]
+        diff: bool,
+        #[serde(default)]
+        selector: Option<String>,
+        #[serde(default, alias = "ref")]
+        reference: Option<String>,
+        #[serde(default, alias = "show_hidden")]
+        show_hidden: bool,
     },
     Act {
         request: BrowserAutomationRequest,
@@ -115,6 +298,10 @@ pub enum BrowserCliRequest {
         workspace_id: Option<String>,
         #[serde(default, alias = "worktree_path")]
         worktree_path: Option<String>,
+        #[serde(default)]
+        profile: Option<String>,
+        #[serde(default)]
+        incognito: bool,
     },
     #[serde(rename_all = "camelCase")]
     Navigate {
@@ -186,6 +373,28 @@ pub enum BrowserCliRequest {
         browser_id: String,
         #[serde(alias = "out_path")]
         out_path: String,
+        #[serde(default, alias = "full_page")]
+        full_page: bool,
+        #[serde(default, alias = "ref")]
+        reference: Option<String>,
+        #[serde(default)]
+        annotated: bool,
+    },
+    /// Exports the tab as a PDF via CDP `Page.printToPDF`. When `out_path` is `None`, writes
+    /// atomically to `<data>/agent-pdfs/<controller>/<uuid>.pdf` without an approval card; any
+    /// other destination requires a one-shot file capability approval.
+    #[serde(rename_all = "camelCase")]
+    Pdf {
+        #[serde(alias = "browser_id")]
+        browser_id: String,
+        #[serde(default, alias = "out_path")]
+        out_path: Option<String>,
+        #[serde(default)]
+        format: Option<String>,
+        #[serde(default)]
+        landscape: bool,
+        #[serde(default = "default_true", alias = "print_background")]
+        print_background: bool,
     },
     #[serde(rename_all = "camelCase")]
     Cookies {
@@ -228,6 +437,10 @@ pub enum BrowserCliRequest {
         workspace_id: Option<String>,
         #[serde(default, alias = "worktree_path")]
         worktree_path: Option<String>,
+        #[serde(default)]
+        profile: Option<String>,
+        #[serde(default)]
+        incognito: bool,
     },
     #[serde(rename_all = "camelCase")]
     TabSwitch {
@@ -354,6 +567,69 @@ pub enum BrowserCliRequest {
         #[serde(alias = "browser_id")]
         browser_id: String,
     },
+    /// Emulates CSS media type and media features (`prefers-color-scheme`,
+    /// `prefers-reduced-motion`) on a Chromium tab via CDP `Emulation.setEmulatedMedia`.
+    #[serde(rename_all = "camelCase")]
+    EmulateMedia {
+        #[serde(alias = "browser_id")]
+        browser_id: String,
+        #[serde(default)]
+        media: Option<String>,
+        #[serde(default, alias = "color_scheme")]
+        color_scheme: Option<String>,
+        #[serde(default, alias = "reduced_motion")]
+        reduced_motion: Option<String>,
+        #[serde(default)]
+        reset: bool,
+    },
+    /// Checks horizontal overflow and empty SVGs on the tab (bounded to 5,000 elements / 10
+    /// entries per list).
+    #[serde(rename_all = "camelCase")]
+    CheckLayout {
+        #[serde(alias = "browser_id")]
+        browser_id: String,
+    },
+    /// Runs a sequence of up to 20 steps on a tab; every step re-runs full policy, origin
+    /// grant, and lease-fence checks before executing.
+    #[serde(rename_all = "camelCase")]
+    Batch {
+        #[serde(alias = "browser_id")]
+        browser_id: String,
+        steps: Vec<BatchStep>,
+        #[serde(default = "default_true", alias = "stop_on_error")]
+        stop_on_error: bool,
+    },
+    /// Stores a RAM-only zeroized secret scoped to the calling controller (30-minute TTL).
+    #[serde(rename_all = "camelCase")]
+    SecretSet {
+        name: String,
+        value: RedactedSecret,
+    },
+    /// Lists secret names and remaining TTLs owned by the calling controller (never values).
+    #[serde(rename_all = "camelCase")]
+    SecretList,
+    /// Clears one named secret or all secrets owned by the calling controller.
+    #[serde(rename_all = "camelCase")]
+    SecretClear {
+        #[serde(default)]
+        name: Option<String>,
+    },
+    /// Fills or types a stored RAM-only secret into an observed element (or focused element for
+    /// `type`) strictly inside an isolated world, respecting `eval_blocks_vault` and never
+    /// echoing the secret back in replies, logs, or errors.
+    #[serde(rename_all = "camelCase")]
+    SecretFill {
+        #[serde(alias = "browser_id")]
+        browser_id: String,
+        generation: u64,
+        #[serde(default, alias = "ref")]
+        reference: Option<String>,
+        #[serde(alias = "secret_name", alias = "secret")]
+        secret_name: String,
+        mode: SecretFillMode,
+        #[serde(default)]
+        postcondition: Option<BrowserWaitCondition>,
+    },
     /// Attaches a local file to an observed `<input type="file">` element after one-shot
     /// file-capability approval in app chrome.
     #[serde(rename_all = "camelCase")]
@@ -419,9 +695,44 @@ pub enum BrowserNativeInputAction {
 #[serde(tag = "action", rename_all = "camelCase")]
 pub enum BrowserVaultCliAction {
     ListForPage,
-    RequestUse { handle: String },
-    Fill { handle: String, grant: String },
-    Totp { handle: String, grant: String },
+    RequestUse {
+        handle: String,
+    },
+    Fill {
+        handle: String,
+        grant: String,
+    },
+    Totp {
+        handle: String,
+        grant: String,
+    },
+    #[serde(rename_all = "camelCase")]
+    GeneratePassword {
+        #[serde(default)]
+        length: Option<u32>,
+        #[serde(default)]
+        mode: Option<String>,
+        #[serde(default, alias = "include_lowercase")]
+        include_lowercase: Option<bool>,
+        #[serde(default, alias = "include_uppercase")]
+        include_uppercase: Option<bool>,
+        #[serde(default, alias = "include_digits")]
+        include_digits: Option<bool>,
+        #[serde(default, alias = "include_symbols")]
+        include_symbols: Option<bool>,
+        #[serde(default, alias = "avoid_ambiguous")]
+        avoid_ambiguous: Option<bool>,
+        #[serde(default, alias = "word_count")]
+        word_count: Option<u32>,
+        #[serde(default)]
+        separator: Option<String>,
+        #[serde(default)]
+        capitalize: Option<bool>,
+        #[serde(default, alias = "include_number")]
+        include_number: Option<bool>,
+        #[serde(default, alias = "store_as")]
+        store_as: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -452,6 +763,14 @@ pub enum VaultCliReply {
     Totp {
         filled: bool,
         code_never_returned: bool,
+    },
+    GeneratePassword {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        secret_name: Option<String>,
+        strength_score: u8,
+        entropy_bits: serde_json::Number,
     },
 }
 
@@ -1092,8 +1411,21 @@ pub enum BrowserCliResponse {
     List {
         sessions: Vec<BrowserSessionSummary>,
     },
+    Profiles {
+        profiles: Vec<BrowserProfileInfo>,
+    },
     Snapshot {
         snapshot: BrowserAutomationSnapshot,
+    },
+    /// A compact diff against the previous snapshot for `(controller, browser_id)`.
+    #[serde(rename_all = "camelCase")]
+    SnapshotDiff {
+        browser_id: String,
+        generation: u64,
+        url: String,
+        title: String,
+        truncated: bool,
+        diff: crate::browser::agent::protocol::SnapshotDiff,
     },
     /// A text-mode observe: refs in `text` act like an element observe's.
     #[serde(rename_all = "camelCase")]
@@ -1174,6 +1506,12 @@ pub enum BrowserCliResponse {
     ScreenshotSaved {
         path: String,
     },
+    #[serde(rename_all = "camelCase")]
+    PdfSaved {
+        path: String,
+        #[serde(default)]
+        bytes: u64,
+    },
     ConsoleEntries {
         entries: Vec<BrowserConsoleEntry>,
     },
@@ -1234,6 +1572,29 @@ pub enum BrowserCliResponse {
     },
     ViewportChanged {
         reset: bool,
+    },
+    MediaEmulated {
+        reset: bool,
+    },
+    LayoutChecked {
+        report: crate::browser::agent::protocol::LayoutCheckReport,
+    },
+    #[serde(rename_all = "camelCase")]
+    BatchCompleted {
+        browser_id: String,
+        completed: usize,
+        total: usize,
+        stopped_early: bool,
+        results: Vec<BatchStepOutcome>,
+    },
+    SecretStored {
+        secret: crate::browser::agent::secrets::SecretMetadata,
+    },
+    SecretList {
+        secrets: Vec<crate::browser::agent::secrets::SecretMetadata>,
+    },
+    SecretCleared {
+        cleared: usize,
     },
     #[serde(rename_all = "camelCase")]
     FileOpened {
@@ -3225,6 +3586,8 @@ mod tests {
             url: Some("https://example.com/app".into()),
             workspace_id: Some("ws-main".into()),
             worktree_path: None,
+            profile: None,
+            incognito: false,
         };
         let new_json = serde_json::to_string(&tab_new).unwrap();
         assert!(new_json.contains(r#""command":"tabNew""#));
@@ -3470,6 +3833,9 @@ mod tests {
         let req = BrowserCliRequest::Screenshot {
             browser_id: "b1".into(),
             out_path: "/tmp/shot.png".into(),
+            full_page: false,
+            reference: None,
+            annotated: false,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains(r#""command":"screenshot""#));
@@ -3999,5 +4365,87 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn phase1_wire_backwards_compatibility_and_secret_redaction() {
+        // Legacy Open / TabNew / Screenshot / Snapshot / SnapshotText payloads omit new fields.
+        let open: BrowserCliRequest = serde_json::from_value(serde_json::json!({
+            "command": "open",
+            "url": "https://example.test/"
+        }))
+        .expect("legacy open parses");
+        assert_eq!(
+            open,
+            BrowserCliRequest::Open {
+                url: "https://example.test/".into(),
+                workspace_id: None,
+                worktree_path: None,
+                profile: None,
+                incognito: false,
+            }
+        );
+        let shot: BrowserCliRequest = serde_json::from_value(serde_json::json!({
+            "command": "screenshot",
+            "browserId": "b1",
+            "outPath": "/tmp/a.png"
+        }))
+        .expect("legacy screenshot parses");
+        assert_eq!(
+            shot,
+            BrowserCliRequest::Screenshot {
+                browser_id: "b1".into(),
+                out_path: "/tmp/a.png".into(),
+                full_page: false,
+                reference: None,
+                annotated: false,
+            }
+        );
+        let snap: BrowserCliRequest = serde_json::from_value(serde_json::json!({
+            "command": "snapshot",
+            "browser_id": "b1"
+        }))
+        .expect("legacy snapshot parses");
+        assert_eq!(
+            snap,
+            BrowserCliRequest::Snapshot {
+                browser_id: "b1".into(),
+                diff: false,
+                selector: None,
+                reference: None,
+                show_hidden: false,
+            }
+        );
+        let pdf: BrowserCliRequest = serde_json::from_value(serde_json::json!({
+            "command": "pdf",
+            "browserId": "b1"
+        }))
+        .expect("minimal pdf parses");
+        assert_eq!(
+            pdf,
+            BrowserCliRequest::Pdf {
+                browser_id: "b1".into(),
+                out_path: None,
+                format: None,
+                landscape: false,
+                print_background: true,
+            }
+        );
+        let secret_req = BrowserCliRequest::SecretSet {
+            name: "tok".into(),
+            value: RedactedSecret::new("my-super-secret-token".into()),
+        };
+        let dbg = format!("{secret_req:?}");
+        assert!(!dbg.contains("my-super-secret-token"), "Debug leaked secret: {dbg}");
+        assert!(dbg.contains("[redacted]"));
+        assert_eq!(
+            resolve_requested_profile(Some("work"), true).unwrap(),
+            Some(BrowserProfileId::Private)
+        );
+        assert_eq!(
+            resolve_requested_profile(Some("work"), false).unwrap(),
+            Some(BrowserProfileId::Named("work".into()))
+        );
+        assert!(resolve_requested_profile(Some("../bad"), false).is_err());
     }
 }

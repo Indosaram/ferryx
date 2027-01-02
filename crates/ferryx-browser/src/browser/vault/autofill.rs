@@ -230,11 +230,140 @@ const FILL_PLACEHOLDER: &str = "__FERRYX_FILL__";
 /// can see (`fill.js`).
 const FILL_SCRIPT: &str = include_str!("fill.js");
 
+const FILL_TOTP_PLACEHOLDER: &str = "__FERRYX_TOTP_FILL__";
+
+/// Isolated-world script that fills a single OTP input (`autocomplete="one-time-code"`, OTP-named
+/// fields) or split N-digit OTP boxes without ever returning the code. Block comments only so it
+/// survives the single-line Chromium engine protocol.
+const FILL_TOTP_SCRIPT: &str = r#"/* TOTP autofill for one site, run in an isolated world. Never returns the code. */
+(() => {
+  const fill = __FERRYX_TOTP_FILL__;
+  let topFrame = false;
+  try { topFrame = window.top === window; } catch (error) { topFrame = false; }
+  if (!topFrame) return 'not-top';
+  if (location.origin !== fill.origin) return 'origin-mismatch';
+  const code = String(fill.code || '');
+  if (!code) return 'no-fields';
+  const usable = (input) => !input.disabled && !input.readOnly && input.type !== 'hidden';
+  const shown = (input) => {
+    if (!input.isConnected) return false;
+    if (typeof input.checkVisibility === 'function') {
+      if (!input.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return false;
+      const box = input.getBoundingClientRect();
+      if (box.width < 1 || box.height < 1) return false;
+      if (box.right + window.scrollX <= 0 || box.bottom + window.scrollY <= 0) return false;
+    }
+    for (let node = input; node; node = node.parentElement) {
+      if (node.hidden || node.inert || node.hasAttribute('inert')) return false;
+      const style = getComputedStyle(node);
+      if (style.display === 'none') return false;
+      if (style.opacity !== '' && Number(style.opacity) === 0) return false;
+    }
+    const visibility = getComputedStyle(input).visibility;
+    return visibility !== 'hidden' && visibility !== 'collapse';
+  };
+  const otpTypes = new Set(['text', 'tel', 'number', 'search', 'password', '']);
+  const visibleInputs = Array.from(document.querySelectorAll('input'))
+    .filter((input) => usable(input) && shown(input) && otpTypes.has((input.type || '').toLowerCase()));
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+  const put = (input, value) => {
+    input.focus();
+    setter.call(input, value);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  const isSingleCharBox = (input) => input.maxLength === 1 || input.getAttribute('maxlength') === '1';
+  const otpAttrRe = /(^|[^a-z])(otp|totp|2fa|mfa|passcode|one[-_ ]?time|auth[-_ ]?code|verif[a-z]*[-_ ]?code|security[-_ ]?code|code)([^a-z]|$)/i;
+  const excludeAttrRe = /(zip|postal|country|promo|coupon|discount|gift|referral|invite|currency|lang|color|cvv|cvc)/i;
+  const attrText = (input) => [
+    input.autocomplete || '',
+    input.name || '',
+    input.id || '',
+    input.placeholder || '',
+    input.getAttribute('aria-label') || '',
+  ].join(' ');
+  const isOtpNamed = (input) => {
+    const ac = (input.autocomplete || '').toLowerCase();
+    if (ac === 'one-time-code') return true;
+    const text = attrText(input);
+    if (excludeAttrRe.test(text)) return false;
+    if ((input.type || '').toLowerCase() === 'password' && !(input.maxLength > 0 && input.maxLength <= 8)) {
+      return false;
+    }
+    return otpAttrRe.test(text);
+  };
+  const singleField = visibleInputs.find((input) => !isSingleCharBox(input) && (input.autocomplete || '').toLowerCase() === 'one-time-code')
+    || visibleInputs.find((input) => !isSingleCharBox(input) && isOtpNamed(input));
+  if (singleField) {
+    put(singleField, code);
+    return 'filled';
+  }
+  const boxes = visibleInputs.filter(isSingleCharBox);
+  if (boxes.length >= code.length) {
+    const startIdx = boxes.findIndex((input) => isOtpNamed(input));
+    let group = null;
+    if (startIdx >= 0 && startIdx + code.length <= boxes.length) {
+      group = boxes.slice(startIdx, startIdx + code.length);
+    } else {
+      const byContainer = new Map();
+      for (const box of boxes) {
+        const key = box.form || box.parentElement || document;
+        if (!byContainer.has(key)) byContainer.set(key, []);
+        byContainer.get(key).push(box);
+      }
+      for (const candidates of byContainer.values()) {
+        if (candidates.length === code.length) {
+          group = candidates;
+          break;
+        }
+        if (!group && candidates.length > code.length) {
+          group = candidates.slice(0, code.length);
+        }
+      }
+      if (!group) group = boxes.slice(0, code.length);
+    }
+    if (group && group.length === code.length) {
+      for (let i = 0; i < code.length; i += 1) {
+        put(group[i], code[i]);
+        group[i].dispatchEvent(new KeyboardEvent('keyup', { key: code[i], bubbles: true }));
+      }
+      return 'filled';
+    }
+  }
+  return 'no-fields';
+})()"#;
+
 /// The fill script for one login, with its values embedded as escaped JSON.
 pub fn fill_script(origin: &CredentialOrigin, username: &str, password: &str) -> Zeroizing<String> {
     let value = serde_json::json!({ "origin": origin.as_str(), "username": username, "password": password });
     let literal = Zeroizing::new(crate::browser::popup::embed_value(&value));
     Zeroizing::new(FILL_SCRIPT.replace(FILL_PLACEHOLDER, &literal))
+}
+
+/// The fill script for a one-time TOTP code, bound to `origin`. Never returns the code.
+pub fn fill_totp_script(origin: &CredentialOrigin, code: &Zeroizing<String>) -> Zeroizing<String> {
+    let value = serde_json::json!({ "origin": origin.as_str(), "code": code.as_str() });
+    let literal = Zeroizing::new(crate::browser::popup::embed_value(&value));
+    Zeroizing::new(FILL_TOTP_SCRIPT.replace(FILL_TOTP_PLACEHOLDER, &literal))
+}
+
+/// Builds an isolated-world script that fills a TOTP code on the exact origin of `page_url`,
+/// targeting `autocomplete="one-time-code"`, OTP-named inputs, or split N-digit OTP boxes.
+/// The script never returns the code (only a closed status token).
+pub fn fill_totp_for_page(
+    code: &Zeroizing<String>,
+    page_url: &str,
+) -> Result<Zeroizing<String>, VaultError> {
+    let trimmed = code.trim();
+    if !(4..=10).contains(&trimmed.len()) || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(VaultError::InvalidArgument(
+            "invalid TOTP code format".into(),
+        ));
+    }
+    let origin = origin_of_page(page_url)
+        .map_err(|error| VaultError::InvalidArgument(error.to_string()))?;
+    let clean = Zeroizing::new(trimmed.to_string());
+    Ok(fill_totp_script(&origin, &clean))
 }
 
 /// The fill script for a saved credential on the tab showing `page_url`, or an error when the
@@ -697,5 +826,38 @@ mod tests {
         assert_eq!(sent.matches("__FERRYX_FILL__").count(), 0);
         assert!(sent.trim_end().ends_with("})()"));
         assert!(sent.contains(r#""password":"line\nbreak""#));
+    }
+
+    #[test]
+    fn totp_fill_script_checks_origin_targets_otp_and_split_boxes_and_survives_wire_protocol() {
+        assert!(!FILL_TOTP_SCRIPT
+            .lines()
+            .any(|line| line.trim_start().starts_with("//")));
+        let code = Zeroizing::new("942870".to_string());
+        let script = fill_totp_for_page(&code, "https://accounts.example.com/2fa").unwrap();
+        assert!(!script.contains(FILL_TOTP_PLACEHOLDER));
+        assert!(script.contains(r#""origin":"https://accounts.example.com""#));
+        assert!(script.contains("window.top === window"));
+        assert!(script.contains("location.origin !== fill.origin"));
+        assert!(script.contains("one-time-code"));
+        assert!(script.contains("isSingleCharBox"));
+        assert!(!script.contains("return code"));
+
+        // Survives the single-line engine Fill command.
+        let fill = ferryx_browser_engine_protocol::Command::Fill {
+            tab: "b1".into(),
+            script: script.to_string(),
+        };
+        let ferryx_browser_engine_protocol::Command::Fill { script: sent, .. } =
+            ferryx_browser_engine_protocol::Command::parse(&fill.to_line()).unwrap()
+        else {
+            panic!("a totp fill line parses back as a fill");
+        };
+        assert!(sent.trim_end().ends_with("})()"));
+
+        // Rejects non-http(s) URLs and non-digit codes.
+        assert!(fill_totp_for_page(&code, "about:blank").is_err());
+        assert!(fill_totp_for_page(&Zeroizing::new("abc123".into()), "https://example.com/").is_err());
+        assert!(fill_totp_for_page(&Zeroizing::new("12".into()), "https://example.com/").is_err());
     }
 }

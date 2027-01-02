@@ -205,6 +205,7 @@ pub fn classify_cli(request: &BrowserCliRequest) -> Result<Classification, Autho
                 V::RequestUse { .. } => ToolId::VaultRequestUse,
                 V::Fill { .. } => ToolId::VaultFill,
                 V::Totp { .. } => ToolId::VaultTotp,
+                V::GeneratePassword { .. } => ToolId::VaultGeneratePassword,
             };
             Classification::new(tool, browser(browser_id))
         }
@@ -238,11 +239,16 @@ pub fn classify_cli(request: &BrowserCliRequest) -> Result<Classification, Autho
             })
         }
         R::List | R::TabList => Classification::new(ToolId::List, Target::Global),
+        R::ProfilesList => Classification::new(ToolId::ProfilesList, Target::Global),
         R::Identify => Classification::new(ToolId::Identify, Target::Global),
-        R::Snapshot { browser_id } | R::SnapshotText { browser_id, .. } => {
+        R::Snapshot { browser_id, .. } | R::SnapshotText { browser_id, .. } => {
             Classification::new(ToolId::Snapshot, browser(browser_id))
         }
         R::Act { request } => Classification::new(ToolId::Act, browser(&request.browser_id)),
+        R::SecretFill { browser_id, .. } => Classification::new(ToolId::Act, browser(browser_id)),
+        R::SecretSet { .. } => Classification::new(ToolId::SecretSet, Target::Global),
+        R::SecretList => Classification::new(ToolId::SecretList, Target::Global),
+        R::SecretClear { .. } => Classification::new(ToolId::SecretClear, Target::Global),
         R::OpenFile { .. } => Classification::new(ToolId::OpenFile, Target::Global),
         R::OpenInboundUrl { .. } => Classification::new(ToolId::OpenInboundUrl, Target::Global),
         R::OpenRemoteDesktopShare { .. } => {
@@ -280,8 +286,15 @@ pub fn classify_cli(request: &BrowserCliRequest) -> Result<Classification, Autho
         R::Screenshot {
             browser_id,
             out_path,
+            ..
         } => Classification::new(ToolId::Screenshot, browser(browser_id))
             .with_file_path(Some(out_path.as_str())),
+        R::Pdf {
+            browser_id,
+            out_path,
+            ..
+        } => Classification::new(ToolId::Pdf, browser(browser_id))
+            .with_file_path(out_path.as_deref()),
         R::Upload {
             browser_id, path, ..
         } => Classification::new(ToolId::Upload, browser(browser_id))
@@ -383,6 +396,13 @@ pub fn classify_cli(request: &BrowserCliRequest) -> Result<Classification, Autho
         R::ViewportReset { browser_id } => {
             Classification::new(ToolId::ViewportReset, browser(browser_id))
         }
+        R::EmulateMedia { browser_id, .. } => {
+            Classification::new(ToolId::EmulateMedia, browser(browser_id))
+        }
+        R::CheckLayout { browser_id } => {
+            Classification::new(ToolId::CheckLayout, browser(browser_id))
+        }
+        R::Batch { browser_id, .. } => Classification::new(ToolId::Batch, browser(browser_id)),
     };
     Ok(classification)
 }
@@ -606,9 +626,15 @@ pub fn authorize(
                 obligations.push(Obligation::TabLease);
             }
             match spec.scope {
-                Scope::File => obligations.push(Obligation::FileCapability {
-                    path: classification.file_path.clone(),
-                }),
+                Scope::File => {
+                    // Pathless PDF export writes into the controller's own `<data>/agent-pdfs/<id>/`
+                    // directory without an approval card (just like pathless screenshot).
+                    if !(tool == ToolId::Pdf && classification.file_path.is_none()) {
+                        obligations.push(Obligation::FileCapability {
+                            path: classification.file_path.clone(),
+                        });
+                    }
+                }
                 Scope::Native => obligations.push(Obligation::NativeCapability),
                 Scope::Vault => obligations.push(Obligation::VaultGrant {
                     action: match tool {
@@ -616,6 +642,7 @@ pub fn authorize(
                         ToolId::VaultRequestUse => VaultAction::RequestUse,
                         ToolId::VaultFill => VaultAction::Fill,
                         ToolId::VaultTotp => VaultAction::Totp,
+                        ToolId::VaultGeneratePassword => VaultAction::GeneratePassword,
                         _ => return Err(forbidden(tool, "invalid vault capability")),
                     },
                 }),
@@ -671,7 +698,8 @@ pub fn authorize(
                 ToolId::VaultList
                 | ToolId::VaultRequestUse
                 | ToolId::VaultFill
-                | ToolId::VaultTotp => {
+                | ToolId::VaultTotp
+                | ToolId::VaultGeneratePassword => {
                     return Err(forbidden(
                         tool,
                         "credential use is a local, human-approved action",
@@ -705,6 +733,7 @@ pub fn authorize(
                 | ToolId::RequestHelp
                 | ToolId::TabLease
                 | ToolId::Screenshot
+                | ToolId::Pdf
                 | ToolId::Upload
                 | ToolId::StateExport
                 | ToolId::StateImport
@@ -715,6 +744,13 @@ pub fn authorize(
                 | ToolId::NetworkBody
                 | ToolId::ViewportSet
                 | ToolId::ViewportReset
+                | ToolId::ProfilesList
+                | ToolId::EmulateMedia
+                | ToolId::CheckLayout
+                | ToolId::Batch
+                | ToolId::SecretSet
+                | ToolId::SecretList
+                | ToolId::SecretClear
                 | ToolId::OpenFile
                 | ToolId::OpenInboundUrl
                 | ToolId::OpenRemoteDesktopShare => {
@@ -848,6 +884,24 @@ mod tests {
                 ToolId::VaultTotp,
                 VaultAction::Totp,
             ),
+            (
+                A::GeneratePassword {
+                    length: Some(20),
+                    mode: None,
+                    include_lowercase: None,
+                    include_uppercase: None,
+                    include_digits: None,
+                    include_symbols: None,
+                    avoid_ambiguous: None,
+                    word_count: None,
+                    separator: None,
+                    capitalize: None,
+                    include_number: None,
+                    store_as: None,
+                },
+                ToolId::VaultGeneratePassword,
+                VaultAction::GeneratePassword,
+            ),
         ] {
             let request = BrowserCliRequest::Vault {
                 browser_id: "b1".into(),
@@ -885,8 +939,15 @@ mod tests {
         let id = || "b1".to_string();
         vec![
             (BrowserCliRequest::List, ToolId::List),
+            (BrowserCliRequest::ProfilesList, ToolId::ProfilesList),
             (
-                BrowserCliRequest::Snapshot { browser_id: id() },
+                BrowserCliRequest::Snapshot {
+                    browser_id: id(),
+                    diff: false,
+                    selector: None,
+                    reference: None,
+                    show_hidden: false,
+                },
                 ToolId::Snapshot,
             ),
             (
@@ -929,6 +990,8 @@ mod tests {
                     url: "https://a.test".into(),
                     workspace_id: None,
                     worktree_path: None,
+                    profile: None,
+                    incognito: false,
                 },
                 ToolId::Open,
             ),
@@ -999,8 +1062,21 @@ mod tests {
                 BrowserCliRequest::Screenshot {
                     browser_id: id(),
                     out_path: "a.png".into(),
+                    full_page: false,
+                    reference: None,
+                    annotated: false,
                 },
                 ToolId::Screenshot,
+            ),
+            (
+                BrowserCliRequest::Pdf {
+                    browser_id: id(),
+                    out_path: Some("a.pdf".into()),
+                    format: Some("A4".into()),
+                    landscape: false,
+                    print_background: true,
+                },
+                ToolId::Pdf,
             ),
             (
                 BrowserCliRequest::Upload {
@@ -1087,6 +1163,8 @@ mod tests {
                     url: None,
                     workspace_id: None,
                     worktree_path: None,
+                    profile: None,
+                    incognito: false,
                 },
                 ToolId::Open,
             ),
@@ -1247,6 +1325,55 @@ mod tests {
                     browser_id: "b1".into(),
                 },
                 ToolId::ViewportReset,
+            ),
+            (
+                BrowserCliRequest::EmulateMedia {
+                    browser_id: "b1".into(),
+                    media: Some("print".into()),
+                    color_scheme: Some("dark".into()),
+                    reduced_motion: None,
+                    reset: false,
+                },
+                ToolId::EmulateMedia,
+            ),
+            (
+                BrowserCliRequest::CheckLayout {
+                    browser_id: "b1".into(),
+                },
+                ToolId::CheckLayout,
+            ),
+            (
+                BrowserCliRequest::Batch {
+                    browser_id: "b1".into(),
+                    steps: vec![crate::browser_cli::BatchStep::CheckLayout],
+                    stop_on_error: true,
+                },
+                ToolId::Batch,
+            ),
+            (
+                BrowserCliRequest::SecretSet {
+                    name: "api".into(),
+                    value: crate::browser_cli::RedactedSecret::new("v".into()),
+                },
+                ToolId::SecretSet,
+            ),
+            (BrowserCliRequest::SecretList, ToolId::SecretList),
+            (
+                BrowserCliRequest::SecretClear {
+                    name: Some("api".into()),
+                },
+                ToolId::SecretClear,
+            ),
+            (
+                BrowserCliRequest::SecretFill {
+                    browser_id: "b1".into(),
+                    generation: 1,
+                    reference: Some("d1.1".into()),
+                    secret_name: "api".into(),
+                    mode: crate::browser_cli::SecretFillMode::Fill,
+                    postcondition: None,
+                },
+                ToolId::Act,
             ),
         ]
     }
@@ -1786,6 +1913,9 @@ mod tests {
         let screenshot = BrowserCliRequest::Screenshot {
             browser_id: "b1".into(),
             out_path: "a.png".into(),
+            full_page: false,
+            reference: None,
+            annotated: false,
         };
         let desktop = Caller::Principal(Principal::DesktopUser);
         let error = authorize_cli(&desktop, &screenshot, &context(&directory, Platform::Other))

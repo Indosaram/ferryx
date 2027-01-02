@@ -37,6 +37,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from "react";
+import { Clock, Crosshair, Radio, Wand2 } from "lucide-react";
 import { listen } from "@tauri-apps/api/event";
 
 import { createMahoThumbnailStore, useMahoThumbnails, type MahoThumbnailStore } from "./mahoThumbnailStore";
@@ -139,6 +140,22 @@ import { MahoLibraryMode } from "./MahoLibraryMode";
 import { MahoMiniPane } from "./MahoMiniPane";
 import { MahoNowPlayingCard } from "./MahoNowPlayingCard";
 import { MahoBrowserChatPanel } from "./MahoBrowserChatPanel";
+import { MahoRoutinesPanel } from "./MahoRoutinesPanel";
+import { MahoChannelsPanel } from "./MahoChannelsPanel";
+import { MahoAdblockPopover } from "./MahoAdblockPopover";
+import { MahoSubProfilesPopover } from "./MahoSubProfilesPopover";
+import { MahoLassoOverlay, type LassoActionRequest } from "./MahoLassoOverlay";
+import { MahoInlineAutocomplete } from "./MahoInlineAutocomplete";
+import {
+  readFocusedDomFieldContext,
+  type InlineAutocompleteFieldContext,
+  type InlineAutocompleteMode,
+} from "../../../lib/browserInlineAutocomplete";
+import {
+  openBrowserSubProfileTab,
+  type BrowserRoutine,
+  type BrowserSubProfile,
+} from "../../../lib/browserParityIpc";
 import {
   browserAgentAttachments,
   detachAgentFromBrowserTab,
@@ -262,6 +279,28 @@ export async function createMahoBrowserTab(
   if (!registerNewTab(store, browserId, url, created, profile)) return null;
   store.touch(browserId);
   return browserId;
+}
+
+/**
+ * Opens `url` inside an isolated ephemeral sub-profile tab via the dedicated backend command
+ * (`cmd_browser_open_sub_profile_tab`), preserving the validated parent profile in the store.
+ */
+export async function openMahoSubProfileTab(
+  subProfile: BrowserSubProfile,
+  url: string,
+  store: BrowserStore = browserStore,
+): Promise<string | null> {
+  const browserId = safeRandomUUID();
+  const created = await openBrowserSubProfileTab(
+    subProfile.profileId,
+    subProfile.id || subProfile.name,
+    url,
+    { browserId, visible: false },
+  );
+  const effectiveBrowserId = created?.browserId || browserId;
+  if (!registerNewTab(store, effectiveBrowserId, url, created, subProfile.profileId)) return null;
+  store.touch(effectiveBrowserId);
+  return effectiveBrowserId;
 }
 
 /**
@@ -605,6 +644,12 @@ export function useMahoBrowserShell({
   widthRef.current = width;
 
   const [libraryOpen, setLibraryOpen] = useState(false);
+  const [sidebarPanel, setSidebarPanel] = useState<"tabs" | "routines" | "channels">("tabs");
+  const [lassoOpen, setLassoOpen] = useState(false);
+  const [lassoInitialSelection, setLassoInitialSelection] = useState("");
+  const [autocompleteOpen, setAutocompleteOpen] = useState(false);
+  const [autocompleteField, setAutocompleteField] = useState<InlineAutocompleteFieldContext | null>(null);
+  const autocompleteTargetRef = useRef<HTMLElement | null>(null);
   const [agentPanelOpen, setAgentPanelOpen] = useState(false);
   const [agentPanelEverOpened, setAgentPanelEverOpened] = useState(false);
   const [agentPanelEl, setAgentPanelEl] = useState<HTMLDivElement | null>(null);
@@ -614,8 +659,18 @@ export function useMahoBrowserShell({
   }, [agentPanelOpen]);
   const [snapshotCapability, setSnapshotCapability] = useState<BrowserSnapshotCapability | null>(null);
   const [domBlocksPageActions, setDomBlocksPageActions] = useState(false);
-  const [pendingAgentPrompt, setPendingAgentPrompt] = useState<{ id: number; text: string; mentions?: string[] } | null>(null);
-  const [agentPrefill, setAgentPrefill] = useState<{ id: number; text: string } | null>(null);
+  const [pendingAgentPrompt, setPendingAgentPrompt] = useState<{
+    id: number;
+    text: string;
+    mentions?: string[];
+    source?: "command-bar" | "lasso" | "routine";
+    includePageContext?: boolean;
+  } | null>(null);
+  const [agentPrefill, setAgentPrefill] = useState<{
+    id: number;
+    text: string;
+    source?: "selection" | "lasso" | "routine";
+  } | null>(null);
   const handlePendingPromptHandled = useCallback(() => setPendingAgentPrompt(null), []);
   const handlePrefillHandled = useCallback(() => setAgentPrefill(null), []);
   const handleCloseAgentPanel = useCallback(() => {
@@ -624,13 +679,95 @@ export function useMahoBrowserShell({
     setAgentPrefill(null);
   }, []);
   const agentPromptSeqRef = useRef(0);
-  const handleAskPage = useCallback((prompt: string, mentions?: string[]) => {
+  const handleAskPage = useCallback((
+    prompt: string,
+    mentions?: string[],
+    options?: { source?: "command-bar" | "lasso" | "routine"; includePageContext?: boolean },
+  ) => {
     const trimmed = prompt.trim();
     if (!trimmed) return;
     agentPromptSeqRef.current += 1;
     setAgentPanelOpen(true);
-    setPendingAgentPrompt({ id: agentPromptSeqRef.current, text: trimmed, ...(mentions?.length ? { mentions } : {}) });
+    setPendingAgentPrompt({
+      id: agentPromptSeqRef.current,
+      text: trimmed,
+      ...(mentions?.length ? { mentions } : {}),
+      ...(options?.source ? { source: options.source } : {}),
+      ...(options?.includePageContext !== undefined ? { includePageContext: options.includePageContext } : {}),
+    });
   }, []);
+  const handleRunRoutine = useCallback((routine: BrowserRoutine) => {
+    const body = `[Browser routine: ${routine.name}]\n${routine.prompt.trim()}`;
+    handleAskPage(body, undefined, { source: "routine", includePageContext: false });
+  }, [handleAskPage]);
+  const openLasso = useCallback(async () => {
+    const currentId = selectFocusedBrowserId(store.getState());
+    if (currentId) {
+      const selected = await readTabSelection(currentId).catch(() => null);
+      setLassoInitialSelection(selected ?? "");
+    } else {
+      setLassoInitialSelection("");
+    }
+    setLassoOpen(true);
+  }, [store]);
+  const handleLassoAction = useCallback((request: LassoActionRequest) => {
+    setLassoOpen(false);
+    if (request.action === "copy") {
+      toast.success("Copied selection to clipboard");
+      return;
+    }
+    if (request.action === "ask") {
+      agentPromptSeqRef.current += 1;
+      setAgentPanelOpen(true);
+      setAgentPrefill({ id: agentPromptSeqRef.current, text: request.prompt, source: "lasso" });
+      return;
+    }
+    handleAskPage(request.prompt, undefined, { source: "lasso", includePageContext: false });
+  }, [handleAskPage]);
+  const openInlineAutocomplete = useCallback(() => {
+    const current = store.getState();
+    const id = selectFocusedBrowserId(current);
+    const tab = id ? current.tabs[id] ?? null : null;
+    const activeEl = typeof document !== "undefined" && document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
+    autocompleteTargetRef.current = activeEl;
+    setAutocompleteField(
+      readFocusedDomFieldContext({
+        profileId: tab?.profileId ?? null,
+        isPrivateTab: Boolean(tab && (tab.private || isPrivateBrowserProfileId(tab.profileId))),
+        pageUrl: tab?.url ?? null,
+        pageTitle: tab?.title ?? null,
+      }),
+    );
+    setAutocompleteOpen(true);
+  }, [store]);
+  const handleAcceptAutocomplete = useCallback((text: string, _mode: InlineAutocompleteMode) => {
+    const target = autocompleteTargetRef.current;
+    if (target && target.isConnected) {
+      if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
+        const start = target.selectionStart ?? target.value.length;
+        const end = target.selectionEnd ?? target.value.length;
+        const nextValue = `${target.value.slice(0, start)}${text}${target.value.slice(end)}`;
+        target.value = nextValue;
+        target.dispatchEvent(new Event("input", { bubbles: true }));
+        target.focus();
+        return;
+      }
+      if (target.isContentEditable) {
+        target.textContent = text;
+        target.dispatchEvent(new Event("input", { bubbles: true }));
+        target.focus();
+        return;
+      }
+    }
+    void copyTextToClipboard(text)
+      .then(() => toast.success("Suggestion copied to clipboard"))
+      .catch(reportMahoActionFailure("Inline autocomplete"));
+  }, []);
+  const handleOpenInSubProfile = useCallback((subProfile: BrowserSubProfile, url: string) => {
+    void openMahoSubProfileTab(subProfile, url, store).catch(reportMahoActionFailure("Open in sub-profile"));
+  }, [store]);
   // "Ask agent about selection": the selection is read host-side on this explicit ask and put
   // in the composer, so the user adds the question before anything is sent.
   const askAboutSelection = useCallback(async (browserId: string | null) => {
@@ -1377,6 +1514,28 @@ export function useMahoBrowserShell({
     return () => window.removeEventListener(BROWSER_MODE_SHORTCUT_EVENT, handle);
   }, [closeActiveTab, cycleSwitcher, openCommandBar, selectTabAt, stepToAdjacentTab, store]);
 
+  // Browser-mode shortcuts for Lasso selection (Cmd/Ctrl+Shift+Y) and Inline Autocomplete (Cmd/Ctrl+J).
+  useEffect(() => {
+    if (!active) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || !(event.metaKey || event.ctrlKey) || event.altKey) return;
+      const key = event.key.toLowerCase();
+      if (event.shiftKey && key === "y") {
+        event.preventDefault();
+        if (lassoOpen) setLassoOpen(false);
+        else void openLasso();
+        return;
+      }
+      if (!event.shiftKey && key === "j") {
+        event.preventDefault();
+        if (autocompleteOpen) setAutocompleteOpen(false);
+        else openInlineAutocomplete();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [active, autocompleteOpen, lassoOpen, openInlineAutocomplete, openLasso]);
+
   const copyUrl = useCallback((url: string) => {
     void copyTextToClipboard(url).catch(reportMahoActionFailure("Copy link"));
   }, []);
@@ -1446,7 +1605,92 @@ export function useMahoBrowserShell({
           agentSection={<MahoAgentTasksSection activity={activity} onSelectTab={activateTab} />}
           nowPlayingSlot={<MahoNowPlayingCard store={store} onSelectTab={revealTab} />}
           libraryOpen={libraryOpen}
-          onToggleLibrary={() => setLibraryOpen((open) => !open)}
+          onToggleLibrary={() => {
+            setSidebarPanel("tabs");
+            setLibraryOpen((open) => !open);
+          }}
+          activeDrawerPanel={sidebarPanel}
+          routinesContent={
+            <MahoRoutinesPanel
+              profileId={focusedTab?.profileId ?? "default"}
+              onRunRoutine={handleRunRoutine}
+              onClose={() => setSidebarPanel("tabs")}
+            />
+          }
+          channelsContent={
+            <MahoChannelsPanel
+              onOpenSettings={() => openSettingsSection("remote")}
+              onClose={() => setSidebarPanel("tabs")}
+            />
+          }
+          sidebarToolsSlot={
+            <>
+              <button
+                type="button"
+                aria-label="Routines"
+                aria-pressed={!libraryOpen && sidebarPanel === "routines"}
+                title="Browser routines"
+                data-testid="maho-sidebar-routines-toggle"
+                onClick={() => {
+                  setLibraryOpen(false);
+                  setSidebarPanel((current) => (current === "routines" ? "tabs" : "routines"));
+                }}
+                className={`inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] transition-colors ${
+                  !libraryOpen && sidebarPanel === "routines"
+                    ? "bg-[var(--maho-space-surface-hover,var(--surface-hover))] text-[var(--maho-space-foreground,var(--foreground))]"
+                    : "text-[var(--maho-space-muted-foreground,var(--muted-foreground))] hover:bg-[var(--maho-space-surface-hover,var(--surface-hover))] hover:text-[var(--maho-space-foreground,var(--foreground))]"
+                }`}
+              >
+                <Clock className="size-3.5" aria-hidden="true" />
+                <span>Routines</span>
+              </button>
+              <button
+                type="button"
+                aria-label="Channels"
+                aria-pressed={!libraryOpen && sidebarPanel === "channels"}
+                title="Connected channels"
+                data-testid="maho-sidebar-channels-toggle"
+                onClick={() => {
+                  setLibraryOpen(false);
+                  setSidebarPanel((current) => (current === "channels" ? "tabs" : "channels"));
+                }}
+                className={`inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] transition-colors ${
+                  !libraryOpen && sidebarPanel === "channels"
+                    ? "bg-[var(--maho-space-surface-hover,var(--surface-hover))] text-[var(--maho-space-foreground,var(--foreground))]"
+                    : "text-[var(--maho-space-muted-foreground,var(--muted-foreground))] hover:bg-[var(--maho-space-surface-hover,var(--surface-hover))] hover:text-[var(--maho-space-foreground,var(--foreground))]"
+                }`}
+              >
+                <Radio className="size-3.5" aria-hidden="true" />
+                <span>Channels</span>
+              </button>
+              <MahoAdblockPopover browserId={focusedBrowserId} url={focusedTab?.url ?? null} />
+              <MahoSubProfilesPopover
+                profileId={focusedTab?.profileId ?? "default"}
+                currentUrl={focusedTab?.url ?? null}
+                onOpenInSubProfile={handleOpenInSubProfile}
+              />
+              <button
+                type="button"
+                aria-label="Lasso selection"
+                title="Lasso selection (Cmd/Ctrl+Shift+Y)"
+                data-testid="maho-sidebar-lasso-trigger"
+                onClick={() => void openLasso()}
+                className="inline-flex size-6 items-center justify-center rounded-md text-[var(--maho-space-muted-foreground,var(--muted-foreground))] transition-colors hover:bg-[var(--maho-space-surface-hover,var(--surface-hover))] hover:text-[var(--maho-space-foreground,var(--foreground))]"
+              >
+                <Crosshair className="size-3.5" aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                aria-label="Inline autocomplete"
+                title="Inline autocomplete (Cmd/Ctrl+J)"
+                data-testid="maho-sidebar-autocomplete-trigger"
+                onClick={openInlineAutocomplete}
+                className="inline-flex size-6 items-center justify-center rounded-md text-[var(--maho-space-muted-foreground,var(--muted-foreground))] transition-colors hover:bg-[var(--maho-space-surface-hover,var(--surface-hover))] hover:text-[var(--maho-space-foreground,var(--foreground))]"
+              >
+                <Wand2 className="size-3.5" aria-hidden="true" />
+              </button>
+            </>
+          }
           libraryContent={
             <MahoLibraryModeWithThumbnails
               store={store}
@@ -1618,6 +1862,10 @@ export function useMahoBrowserShell({
           { id: "bookmark-page", title: "Bookmark page", run: () => { if (commandTargetId) dispatchPaneShortcut(commandTargetId, "bookmark-page"); }, disabled: !commandPageReady || !commandNavigable },
           { id: "translate-page", title: "Translate page", run: () => { if (commandTargetTab) dispatchBrowserPaneTool({ browserId: commandTargetTab.browserId, action: "toggle-translate" }); }, disabled: !commandPageReady || !commandNavigable },
           { id: "pick-element", title: "Pick element", run: () => { if (commandTargetId) dispatchPaneShortcut(commandTargetId, "pick-element"); }, disabled: !canPickElement, movesFocus: true },
+          { id: "lasso-select", title: "Lasso selection", run: () => void openLasso(), disabled: !commandPageReady, movesFocus: true },
+          { id: "inline-autocomplete", title: "Inline autocomplete", run: openInlineAutocomplete, disabled: !commandTargetId || commandTargetIsMini, movesFocus: true },
+          { id: "open-routines", title: "Browser routines", run: () => { setLibraryOpen(false); setSidebarPanel("routines"); if (!drawerOpen) dispatchBrowserAction("sidebar-toggle"); }, movesFocus: true },
+          { id: "open-channels", title: "Browser channels", run: () => { setLibraryOpen(false); setSidebarPanel("channels"); if (!drawerOpen) dispatchBrowserAction("sidebar-toggle"); }, movesFocus: true },
           { id: "devtools", title: "Developer Tools", run: () => { if (commandTargetId) void openBrowserDevtools(commandTargetId).catch(reportMahoActionFailure("DevTools")); }, disabled: !commandPageReady },
           {
             id: "extensions",
@@ -1651,6 +1899,26 @@ export function useMahoBrowserShell({
         onSelect={activateTab}
         onClose={() => setSwitcher({ open: false, direction: "forward", index: 0 })}
         store={store}
+      />
+      <MahoLassoOverlay
+        open={lassoOpen}
+        browserId={focusedBrowserId}
+        pageUrl={focusedTab?.url ?? null}
+        pageTitle={focusedTab?.title ?? null}
+        initialSelectedText={lassoInitialSelection}
+        onClose={() => setLassoOpen(false)}
+        onAction={handleLassoAction}
+        onPickElement={
+          focusedBrowserId
+            ? () => dispatchPaneShortcut(focusedBrowserId, "pick-element")
+            : undefined
+        }
+      />
+      <MahoInlineAutocomplete
+        open={autocompleteOpen}
+        field={autocompleteField}
+        onClose={() => setAutocompleteOpen(false)}
+        onAccept={handleAcceptAutocomplete}
       />
     </>
   );

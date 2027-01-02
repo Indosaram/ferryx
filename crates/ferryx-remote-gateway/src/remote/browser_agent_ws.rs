@@ -51,7 +51,72 @@ pub use crate::remote::server::{
     BROWSER_AGENT_CAPABILITY, BROWSER_AGENT_SOCKET_TARGET, OPERATION_OUTCOME_UNKNOWN,
 };
 use crate::remote::state::RemoteGatewayState;
-use ferryx_browser_host::browser_cli::{BrowserCliRequest, BrowserCliResponse};
+use ferryx_browser_host::browser_cli::{
+    resolve_requested_profile, BatchStep, BrowserCliRequest, BrowserCliResponse,
+};
+
+fn requests_private_profile(profile: Option<&str>, incognito: bool) -> bool {
+    if incognito {
+        return true;
+    }
+    if let Ok(Some(resolved)) = resolve_requested_profile(profile, incognito) {
+        if resolved.is_private() {
+            return true;
+        }
+    }
+    profile
+        .map(str::trim)
+        .is_some_and(|raw| raw.eq_ignore_ascii_case("private"))
+}
+
+fn is_remote_blocked_request(request: &BrowserCliRequest, tool: ToolId) -> bool {
+    matches!(
+        tool,
+        ToolId::RemoteAttach
+            | ToolId::OpenFile
+            | ToolId::OpenInboundUrl
+            | ToolId::OpenRemoteDesktopShare
+            | ToolId::SecretSet
+            | ToolId::SecretList
+            | ToolId::SecretClear
+    ) || matches!(request, BrowserCliRequest::SecretFill { .. })
+}
+
+fn approval_file_path_for_request<'a>(
+    request: &'a BrowserCliRequest,
+    classification_file_path: Option<&'a str>,
+) -> Option<&'a str> {
+    if let Some(path) = classification_file_path {
+        return Some(path);
+    }
+    if let BrowserCliRequest::Batch { steps, .. } = request {
+        for step in steps {
+            if let BatchStep::Screenshot {
+                out_path: Some(path),
+                ..
+            } = step
+            {
+                let trimmed = path.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn scrub_remote_response(response: BrowserCliResponse) -> BrowserCliResponse {
+    match response {
+        BrowserCliResponse::Identified {
+            browser: Some(ref session),
+        } if session.profile_id.is_private() => BrowserCliResponse::Identified { browser: None },
+        BrowserCliResponse::Profiles { profiles } => BrowserCliResponse::Profiles {
+            profiles: profiles.into_iter().filter(|p| !p.is_private).collect(),
+        },
+        other => other,
+    }
+}
 
 pub use ferryx_browser_host::remote::browser_agent_ws_proto::*;
 
@@ -809,14 +874,9 @@ async fn execute_browser_ws_request(
     };
     let tool = classification.tool;
 
-    // Never allow local-only internal / editor / attach verbs over the remote agent socket.
-    if matches!(
-        tool,
-        ToolId::RemoteAttach
-            | ToolId::OpenFile
-            | ToolId::OpenInboundUrl
-            | ToolId::OpenRemoteDesktopShare
-    ) {
+    // Never allow local-only internal / editor / attach / RD-share / RAM-secret verbs over the
+    // remote agent socket (secrets are strictly local-machine only).
+    if is_remote_blocked_request(&request, tool) {
         record_audit(
             state,
             device,
@@ -833,6 +893,31 @@ async fn execute_browser_ws_request(
             ),
             Some(json!({ "tool": tool.as_str() })),
         );
+    }
+
+    // Hard-refuse creating private/incognito tabs over `/api/v1/browser/agent`.
+    if let BrowserCliRequest::Open {
+        profile, incognito, ..
+    }
+    | BrowserCliRequest::TabNew {
+        profile, incognito, ..
+    } = &request
+    {
+        if requests_private_profile(profile.as_deref(), *incognito) {
+            record_audit(
+                state,
+                device,
+                controller.as_ref(),
+                tool.as_str(),
+                Some(BROWSER_FORBIDDEN.to_string()),
+            );
+            return BrowserAgentWsResponse::browser_error(
+                request_id,
+                BROWSER_FORBIDDEN,
+                "private tabs are never accessible to remote browser agents",
+                Some(json!({ "tool": tool.as_str() })),
+            );
+        }
     }
 
     // Resolve target browser id (if any) and enforce private-tab exclusion.
@@ -997,6 +1082,8 @@ async fn execute_browser_ws_request(
                     .ok()
                     .map(|origin| origin.as_str().to_string())
             });
+        let approval_file_path =
+            approval_file_path_for_request(&request, classification.file_path.as_deref());
         if let Err((code, message, details)) = authorize_high_risk_operation(
             state,
             host,
@@ -1005,7 +1092,7 @@ async fn execute_browser_ws_request(
             tool,
             target_browser_id.as_deref(),
             target_origin,
-            classification.file_path.as_deref(),
+            approval_file_path,
         )
         .await
         {
@@ -1071,6 +1158,11 @@ async fn execute_browser_ws_request(
             *out_path = generated;
         }
     }
+    if let BrowserCliRequest::Pdf { out_path, .. } = &mut request {
+        if out_path.as_deref().is_some_and(|p| p.trim().is_empty()) {
+            *out_path = None;
+        }
+    }
 
     // Dispatch to the attached desktop GUI when the target tab lives on desktop (not in the
     // daemon's headless host) or when a global/open/identify/switch command runs while the
@@ -1094,7 +1186,11 @@ async fn execute_browser_ws_request(
     let raw_response = if should_try_desktop {
         match try_forward_to_desktop_gui(request.clone()).await {
             DesktopForwardOutcome::Completed(desktop_response) => desktop_response,
-            DesktopForwardOutcome::Unavailable => host.run_tool(request).await,
+            DesktopForwardOutcome::Unavailable => {
+                service::REMOTE_FORWARDED_REQUEST
+                    .scope(true, host.run_tool(request))
+                    .await
+            }
             DesktopForwardOutcome::LostOutcome(message) => BrowserCliResponse::Error {
                 code: OPERATION_OUTCOME_UNKNOWN.to_string(),
                 message: format!("desktop browser command lost connection: {message}"),
@@ -1102,16 +1198,13 @@ async fn execute_browser_ws_request(
             },
         }
     } else {
-        host.run_tool(request).await
+        service::REMOTE_FORWARDED_REQUEST
+            .scope(true, host.run_tool(request))
+            .await
     };
 
-    // Defense-in-depth: never leak a private tab in `Identify` responses.
-    let response = match raw_response {
-        BrowserCliResponse::Identified {
-            browser: Some(ref session),
-        } if session.profile_id.is_private() => BrowserCliResponse::Identified { browser: None },
-        other => other,
-    };
+    // Defense-in-depth: never leak private tabs or profiles in remote responses.
+    let response = scrub_remote_response(raw_response);
 
     let outcome_code = response_error_code(&response);
     record_audit(
@@ -1204,5 +1297,94 @@ async fn serve_browser_agent_socket(
             }
             Ok(Message::Close(_)) | Err(_) => break,
         }
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use ferryx_browser_host::browser_cli::{
+        BrowserProfileInfo, RedactedSecret, SecretFillMode,
+    };
+
+    #[test]
+    fn remote_blocks_private_open_and_secret_requests() {
+        assert!(requests_private_profile(None, true));
+        assert!(requests_private_profile(Some("private"), false));
+        assert!(requests_private_profile(Some(" PRIVATE "), false));
+        assert!(!requests_private_profile(Some("default"), false));
+        assert!(!requests_private_profile(Some("work"), false));
+        assert!(!requests_private_profile(None, false));
+
+        for (req, tool) in [
+            (
+                BrowserCliRequest::SecretSet {
+                    name: "k".into(),
+                    value: RedactedSecret::new("v".into()),
+                },
+                ToolId::SecretSet,
+            ),
+            (BrowserCliRequest::SecretList, ToolId::SecretList),
+            (
+                BrowserCliRequest::SecretClear { name: None },
+                ToolId::SecretClear,
+            ),
+            (
+                BrowserCliRequest::SecretFill {
+                    browser_id: "b1".into(),
+                    generation: 1,
+                    reference: None,
+                    secret_name: "k".into(),
+                    mode: SecretFillMode::Type,
+                    postcondition: None,
+                },
+                ToolId::Act,
+            ),
+        ] {
+            assert!(
+                is_remote_blocked_request(&req, tool),
+                "expected remote block for {req:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn remote_approval_extracts_batch_screenshot_custom_path_and_scrubs_private_profiles() {
+        let batch = BrowserCliRequest::Batch {
+            browser_id: "b1".into(),
+            steps: vec![BatchStep::Screenshot {
+                out_path: Some("/tmp/outside-shot.png".into()),
+                full_page: false,
+                reference: None,
+                annotated: false,
+            }],
+            stop_on_error: true,
+        };
+        assert_eq!(
+            approval_file_path_for_request(&batch, None),
+            Some("/tmp/outside-shot.png")
+        );
+
+        let scrubbed = scrub_remote_response(BrowserCliResponse::Profiles {
+            profiles: vec![
+                BrowserProfileInfo {
+                    id: "default".into(),
+                    name: "Default".into(),
+                    is_private: false,
+                    active_tab_count: 2,
+                },
+                BrowserProfileInfo {
+                    id: "private".into(),
+                    name: "Private".into(),
+                    is_private: true,
+                    active_tab_count: 3,
+                },
+            ],
+        });
+        let BrowserCliResponse::Profiles { profiles } = scrubbed else {
+            panic!("expected Profiles");
+        };
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].id, "default");
     }
 }

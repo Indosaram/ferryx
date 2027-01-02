@@ -109,7 +109,9 @@ tool_ids! {
     VaultRequestUse => "vault.credential.request_use",
     VaultFill => "vault.credential.fill",
     VaultTotp => "vault.totp.fill",
+    VaultGeneratePassword => "vault.password.generate",
     List => "browser.list",
+    ProfilesList => "browser.profiles.list",
     Identify => "browser.identify",
     Snapshot => "browser.snapshot",
     GetState => "browser.get_state",
@@ -147,6 +149,7 @@ tool_ids! {
     NativeInput => "browser.native_input",
     RequestHelp => "browser.request_help",
     Screenshot => "browser.screenshot",
+    Pdf => "browser.pdf",
     Upload => "browser.upload",
     StateExport => "browser.state.export",
     StateImport => "browser.state.import",
@@ -157,6 +160,12 @@ tool_ids! {
     NetworkBody => "browser.network.body",
     ViewportSet => "browser.viewport.set",
     ViewportReset => "browser.viewport.reset",
+    EmulateMedia => "browser.emulate_media",
+    CheckLayout => "browser.check_layout",
+    Batch => "browser.batch",
+    SecretSet => "browser.secret.set",
+    SecretList => "browser.secret.list",
+    SecretClear => "browser.secret.clear",
     OpenFile => "editor.open_file",
     OpenInboundUrl => "app.open_inbound_url",
     OpenRemoteDesktopShare => "app.open_remote_desktop_share",
@@ -207,6 +216,8 @@ pub struct ToolSpec {
 
 const SCREENSHOT_UNSUPPORTED_REASON: &str =
     "native webview capture supports macOS, Windows and Linux only";
+const PDF_UNSUPPORTED_REASON: &str =
+    "PDF export supports macOS, Windows and Linux desktop tabs only";
 const NATIVE_INPUT_UNSUPPORTED_REASON: &str =
     "trusted native browser input supports macOS, Windows and Linux desktop tabs only (CDP on Chromium engine tabs; AppKit events, WebView2 DevTools input or GDK events on system-webview tabs)";
 const UPLOAD_UNSUPPORTED_REASON: &str =
@@ -240,7 +251,9 @@ impl ToolId {
             Self::VaultRequestUse => spec(self, S::Vault, true, Some(G::Interact), true),
             Self::VaultFill => spec(self, S::Vault, true, Some(G::Interact), true),
             Self::VaultTotp => spec(self, S::Vault, true, Some(G::Interact), true),
+            Self::VaultGeneratePassword => spec(self, S::Vault, true, Some(G::Interact), true),
             Self::List => spec(self, S::Read, false, None, false),
+            Self::ProfilesList => spec(self, S::Read, false, None, false),
             Self::Identify => spec(self, S::Read, false, None, false),
             Self::Snapshot => spec(self, S::Read, true, Some(G::Read), false),
             Self::GetState => spec(self, S::Read, false, Some(G::Read), false),
@@ -303,6 +316,16 @@ impl ToolId {
                     reason: SCREENSHOT_UNSUPPORTED_REASON,
                 },
             },
+            Self::Pdf => ToolSpec {
+                id: self,
+                scope: S::File,
+                sensitive: true,
+                origin_grant: Some(G::Read),
+                requires_lease: false,
+                support: PlatformSupport::DesktopOnly {
+                    reason: PDF_UNSUPPORTED_REASON,
+                },
+            },
             Self::Upload => ToolSpec {
                 id: self,
                 scope: S::File,
@@ -325,6 +348,12 @@ impl ToolId {
             Self::NetworkBody => spec(self, S::Read, true, Some(G::Eval), false),
             Self::ViewportSet => spec(self, S::Interact, false, Some(G::Interact), true),
             Self::ViewportReset => spec(self, S::Interact, false, Some(G::Interact), true),
+            Self::EmulateMedia => spec(self, S::Interact, false, Some(G::Interact), true),
+            Self::CheckLayout => spec(self, S::Read, true, Some(G::Read), false),
+            Self::Batch => spec(self, S::Interact, false, Some(G::Interact), true),
+            Self::SecretSet => spec(self, S::Interact, true, None, false),
+            Self::SecretList => spec(self, S::Read, false, None, false),
+            Self::SecretClear => spec(self, S::Interact, false, None, false),
             Self::OpenFile => spec(self, S::File, false, None, false),
             // The OS handing a link to the running app (Ferryx as the default browser).
             Self::OpenInboundUrl => spec(self, S::Interact, false, None, false),
@@ -452,5 +481,50 @@ mod tests {
         assert_eq!(unsupported.tool, ToolId::Screenshot);
         assert_eq!(unsupported.platform, Platform::Other);
         assert_eq!(ToolId::Eval.spec().check_platform(Platform::Linux), Ok(()));
+    }
+
+    #[test]
+    fn phase1_aside_parity_tools_have_expected_specs() {
+        let profiles = ToolId::ProfilesList.spec();
+        assert_eq!(profiles.scope, Scope::Read);
+        assert_eq!(profiles.origin_grant, None);
+        assert!(!profiles.requires_lease);
+        assert!(!profiles.sensitive);
+
+        let pdf = ToolId::Pdf.spec();
+        assert_eq!(pdf.scope, Scope::File);
+        assert!(pdf.sensitive);
+        assert_eq!(pdf.origin_grant, Some(GrantScope::Read));
+        assert!(!pdf.requires_lease);
+        assert!(pdf.check_platform(Platform::Linux).is_ok());
+        assert!(pdf.check_platform(Platform::Other).is_err());
+
+        let emulate = ToolId::EmulateMedia.spec();
+        assert_eq!(emulate.scope, Scope::Interact);
+        assert_eq!(emulate.origin_grant, Some(GrantScope::Interact));
+        assert!(emulate.requires_lease);
+
+        let layout = ToolId::CheckLayout.spec();
+        assert_eq!(layout.scope, Scope::Read);
+        assert_eq!(layout.origin_grant, Some(GrantScope::Read));
+        assert!(!layout.requires_lease);
+
+        let batch = ToolId::Batch.spec();
+        assert_eq!(batch.scope, Scope::Interact);
+        assert_eq!(batch.origin_grant, Some(GrantScope::Interact));
+        assert!(batch.requires_lease);
+
+        let gen = ToolId::VaultGeneratePassword.spec();
+        assert_eq!(gen.scope, Scope::Vault);
+        assert!(gen.sensitive);
+        assert_eq!(gen.origin_grant, Some(GrantScope::Interact));
+        assert!(gen.requires_lease);
+
+        assert_eq!(ToolId::SecretSet.spec().scope, Scope::Interact);
+        assert!(ToolId::SecretSet.spec().sensitive);
+        assert_eq!(ToolId::SecretSet.spec().origin_grant, None);
+        assert_eq!(ToolId::SecretList.spec().scope, Scope::Read);
+        assert!(!ToolId::SecretList.spec().sensitive);
+        assert_eq!(ToolId::SecretClear.spec().scope, Scope::Interact);
     }
 }

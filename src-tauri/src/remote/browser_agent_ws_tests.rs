@@ -416,6 +416,8 @@ async fn machine_control_upgrades_and_executes_open_list_eval_screenshot_close_a
                 url: "https://example.test/secret-page".into(),
                 workspace_id: None,
                 worktree_path: None,
+                profile: None,
+                incognito: false,
             },
         ),
     )
@@ -466,7 +468,7 @@ async fn machine_control_upgrades_and_executes_open_list_eval_screenshot_close_a
         })
     );
 
-    // 4. screenshot
+    // 4. screenshot (empty out_path uses confined default root -> no interactive approval)
     let shot = exchange_browser_agent_ws(
         &mut ws,
         &BrowserAgentWsRequest::browser(
@@ -474,18 +476,24 @@ async fn machine_control_upgrades_and_executes_open_list_eval_screenshot_close_a
             Some(controller.clone()),
             BrowserCliRequest::Screenshot {
                 browser_id: browser_id.clone(),
-                out_path: "/tmp/remote-shot.png".into(),
+                out_path: String::new(),
+                full_page: false,
+                reference: None,
+                annotated: false,
             },
         ),
     )
     .await
     .expect("screenshot response");
-    assert_eq!(
-        shot.browser,
-        Some(BrowserCliResponse::ScreenshotSaved {
-            path: "/tmp/remote-shot.png".into(),
-        })
-    );
+    match shot.browser {
+        Some(BrowserCliResponse::ScreenshotSaved { path }) => {
+            assert!(
+                path.contains("agent-screenshots") && path.ends_with(".png"),
+                "expected confined agent-screenshots path, got {path}"
+            );
+        }
+        other => panic!("expected ScreenshotSaved, got {other:?}"),
+    }
 
     // 5. close
     let closed = exchange_browser_agent_ws(
@@ -622,6 +630,8 @@ async fn mid_flight_ws_drop_returns_operation_outcome_unknown_and_never_retries(
             url: "https://example.test/once".into(),
             workspace_id: None,
             worktree_path: None,
+            profile: None,
+            incognito: false,
         },
     );
     let err = exchange_browser_agent_ws(&mut ws, &req)
@@ -763,6 +773,26 @@ async fn high_risk_ops_on_headless_target_without_app_return_approval_needs_app_
                     handle: "h1".into(),
                     grant: "g1".into(),
                 },
+            },
+        ),
+        (
+            "screenshot_custom_path",
+            BrowserCliRequest::Screenshot {
+                browser_id: "headless-1".into(),
+                out_path: "/tmp/remote-shot.png".into(),
+                full_page: false,
+                reference: None,
+                annotated: false,
+            },
+        ),
+        (
+            "pdf_custom_path",
+            BrowserCliRequest::Pdf {
+                browser_id: "headless-1".into(),
+                out_path: Some("/tmp/remote-out.pdf".into()),
+                format: None,
+                landscape: false,
+                print_background: true,
             },
         ),
     ];

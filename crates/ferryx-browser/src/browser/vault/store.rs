@@ -125,16 +125,144 @@ pub fn validate(username: &str, password: &str) -> Result<(), VaultError> {
     Ok(())
 }
 
-/// Replaces `path` with `bytes` atomically and durably: writes and fsyncs `staging`, renames it
-/// over `path`, then (on unix) fsyncs the parent directory so the rename itself survives a crash.
+/// Sidecar advisory lock guarding read-modify-write persistence on vault store files
+/// (`vault-passkeys.json`, `vault-totp.json`). Uses OS `flock(LOCK_EX)` on Unix (0600 sidecar
+/// file) and an atomic `create_new` lockfile with bounded retry on non-Unix platforms.
+pub(crate) struct StoreFileLock {
+    #[cfg(unix)]
+    _file: std::fs::File,
+    #[cfg(not(unix))]
+    lock_path: std::path::PathBuf,
+}
+
+impl StoreFileLock {
+    pub(crate) fn acquire(path: &Path) -> std::io::Result<Self> {
+        if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        let lock_name = match path.file_name().and_then(|n| n.to_str()) {
+            Some(name) => format!("{name}.lock"),
+            None => "vault.lock".to_string(),
+        };
+        let lock_path = path.with_file_name(lock_name);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::io::AsRawFd;
+
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(&lock_path)?;
+            loop {
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+                if rc == 0 {
+                    return Ok(Self { _file: file });
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let stale_age = std::time::Duration::from_secs(30);
+            loop {
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&lock_path)
+                {
+                    Ok(_) => return Ok(Self { lock_path }),
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                        if let Ok(meta) = std::fs::metadata(&lock_path) {
+                            if let Ok(modified) = meta.modified() {
+                                if modified
+                                    .elapsed()
+                                    .is_ok_and(|elapsed| elapsed > stale_age)
+                                {
+                                    let _ = std::fs::remove_file(&lock_path);
+                                    continue;
+                                }
+                            }
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                format!("timed out acquiring vault lock {}", lock_path.display()),
+                            ));
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for StoreFileLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.lock_path);
+    }
+}
+
+/// Replaces `path` with `bytes` atomically and durably: creates a unique `0o600` (on Unix)
+/// temporary file via `create_new(true)` beside `staging`, writes and fsyncs it, renames it
+/// over `path`, then (on Unix) fsyncs the parent directory so the rename itself survives a crash.
 pub(crate) fn write_durably(path: &Path, staging: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
-    let mut file = std::fs::File::create(staging)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let pid = std::process::id();
+    let base_name = staging
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("vault.tmp");
+
+    let (unique_staging, mut file) = loop {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nonce = uuid::Uuid::new_v4().simple();
+        let candidate = staging.with_file_name(format!(".{base_name}.{pid}.{seq}.{nonce}"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => break (candidate, file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
+
+    let write_res = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
     drop(file);
-    std::fs::rename(staging, path)?;
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&unique_staging);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&unique_staging, path) {
+        let _ = std::fs::remove_file(&unique_staging);
+        return Err(err);
+    }
     #[cfg(unix)]
     {
         if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {

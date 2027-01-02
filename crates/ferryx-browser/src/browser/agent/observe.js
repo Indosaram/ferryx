@@ -34,7 +34,7 @@
   // The host's op, copied by own properties onto a null-prototype object before anything
   // reads it: a getter the page put on Object.prototype never answers a missing field.
   var op = Object.create(null);
-  var OP_FIELDS = ['op', 'key', 'isolated', 'max', 'ref', 'expect', 'action', 'check', 'mode', 'maxChars'];
+  var OP_FIELDS = ['op', 'key', 'isolated', 'max', 'ref', 'expect', 'action', 'check', 'mode', 'maxChars', 'selector', 'showHidden', 'fullPage'];
   for (var f = 0; f < OP_FIELDS.length; f += 1) {
     var field = Object.getOwnPropertyDescriptor(input, OP_FIELDS[f]);
     op[OP_FIELDS[f]] = field ? field.value : null;
@@ -89,11 +89,15 @@
 
   var M = {
     qsa: method('Document', 'querySelectorAll'), fragQsa: method('DocumentFragment', 'querySelectorAll'),
+    elQsa: method('Element', 'querySelectorAll'),
     listLength: getter('NodeList', 'length'), attr: method('Element', 'getAttribute'),
     hasAttr: method('Element', 'hasAttribute'), tag: getter('Element', 'tagName'),
     shadow: getter('Element', 'shadowRoot'), parent: getter('Node', 'parentElement'),
     rect: method('Element', 'getBoundingClientRect'), visible: method('Element', 'checkVisibility'),
     scrollIntoView: method('Element', 'scrollIntoView'), scrollBy: method('Element', 'scrollBy'),
+    scrollWidth: getter('Element', 'scrollWidth'), clientWidth: getter('Element', 'clientWidth'),
+    createElement: method('Document', 'createElement'), setAttribute: method('Element', 'setAttribute'),
+    appendChild: method('Node', 'appendChild'), docEl: getter('Document', 'documentElement'),
     text: getter('Node', 'textContent'), setText: setter('Node', 'textContent'),
     connected: getter('Node', 'isConnected'), contains: method('Node', 'contains'),
     root: method('Node', 'getRootNode'), byId: method('Document', 'getElementById'),
@@ -113,10 +117,20 @@
     indexOf: method('String', 'indexOf'), toString36: method('Number', 'toString'),
     charCode: method('String', 'charCodeAt'), includes: method('String', 'includes'),
     innerText: getter('HTMLElement', 'innerText'), body: getter('Document', 'body'),
+    activeElement: getter('Document', 'activeElement'),
     readyState: getter('Document', 'readyState'),
     rectLeft: getter('DOMRectReadOnly', 'left'), rectTop: getter('DOMRectReadOnly', 'top'),
     rectWidth: getter('DOMRectReadOnly', 'width'), rectHeight: getter('DOMRectReadOnly', 'height'),
   };
+  function winGetter(name) {
+    var d = describe(P, name);
+    if (d && d.get) return d.get;
+    return getter('Window', name);
+  }
+  M.scrollX = winGetter('scrollX');
+  M.scrollY = winGetter('scrollY');
+  M.innerWidth = winGetter('innerWidth');
+  M.innerHeight = winGetter('innerHeight');
   var VALUE_SETTERS = {
     input: setter('HTMLInputElement', 'value'), textarea: setter('HTMLTextAreaElement', 'value'),
     select: setter('HTMLSelectElement', 'value'),
@@ -292,39 +306,77 @@
     return tag + '\n' + role + '\n' + name;
   }
 
+  function qsaFor(root) {
+    if (isDocument(root)) return M.qsa;
+    return call(M.nodeType, root) === 1 ? M.elQsa : M.fragQsa;
+  }
+
+  function resolveScopeRoot(store, fallbackRoot) {
+    if (typeof op.ref === 'string' && op.ref.length > 0) {
+      var found = resolve(store);
+      if (!found.ok) return found;
+      return { ok: true, root: found.el, scoped: true };
+    }
+    if (typeof op.selector === 'string' && op.selector.length > 0) {
+      var matched;
+      try {
+        matched = call(M.qsa, document, [op.selector]);
+      } catch (error) {
+        return fail('selector', 'the snapshot selector is invalid');
+      }
+      if (!call(M.listLength, matched)) {
+        return fail('unknown', 'no element matches snapshot selector');
+      }
+      return { ok: true, root: matched[0], scoped: true };
+    }
+    return { ok: true, root: fallbackRoot, scoped: false };
+  }
+
   function observe(store) {
     var elements = [];
     var frames = [];
     var truncated = false;
     var max = op.max || 1000;
+    var showHidden = op.showHidden === true;
+    var scope = resolveScopeRoot(store, document);
+    if (!scope.ok) return scope;
     var roots = [];
     var documents = 1;
-    push(roots, document);
+    push(roots, scope.root);
+    function visitCandidate(el) {
+      var tag = tagOf(el);
+      if (tag === 'input' && call(M.inputType, el) === 'hidden') return true;
+      if (!showHidden && hidden(el)) return true;
+      if (elements.length >= max) { truncated = true; return false; }
+      var role = roleOf(el, tag);
+      push(elements, {
+        reference: refFor(store, el), role: role, name: nameOf(el, tag), tagName: tag,
+        disabled: call(M.hasAttr, el, ['disabled']) || attr(el, 'aria-disabled') === 'true',
+        checked: checkedOf(el, tag, role),
+      });
+      return true;
+    }
     for (var r = 0; r < roots.length; r += 1) {
       var root = roots[r];
-      var qsa = isDocument(root) ? M.qsa : M.fragQsa;
+      var qsa = qsaFor(root);
+      if (call(M.nodeType, root) === 1) {
+        var rootShadow = call(M.shadow, root);
+        if (rootShadow) push(roots, rootShadow);
+        if (call(M.matches, root, [CANDIDATES])) {
+          if (visitCandidate(root) === false) break;
+        }
+      }
       each(call(qsa, root, ['*']), function (el) {
         var shadow = call(M.shadow, el);
         if (shadow) push(roots, shadow);
       });
-      each(call(qsa, root, [CANDIDATES]), function (el) {
-        var tag = tagOf(el);
-        if ((tag === 'input' && call(M.inputType, el) === 'hidden') || hidden(el)) return true;
-        if (elements.length >= max) { truncated = true; return false; }
-        var role = roleOf(el, tag);
-        push(elements, {
-          reference: refFor(store, el), role: role, name: nameOf(el, tag), tagName: tag,
-          disabled: call(M.hasAttr, el, ['disabled']) || attr(el, 'aria-disabled') === 'true',
-          checked: checkedOf(el, tag, role),
-        });
-        return true;
-      });
+      each(call(qsa, root, [CANDIDATES]), visitCandidate);
       each(call(qsa, root, [FRAMES]), function (el) {
         if (el === frame) return true;
         var tag = tagOf(el);
         var entry = { kind: tag, title: clean(attr(el, 'title')), src: clean(attr(el, tag === 'object' ? 'data' : 'src'), 2048), entered: false };
         var inner = frameDocument(el, tag);
-        if (inner && !hidden(el) && documents < MAX_DOCUMENTS) {
+        if (inner && (showHidden || !hidden(el)) && documents < MAX_DOCUMENTS) {
           documents += 1;
           entry.entered = true;
           push(roots, inner);
@@ -364,6 +416,9 @@
   M.matches = method('Element', 'matches');
   function observeText(store) {
     var budget = op.maxChars || 20000;
+    var showHidden = op.showHidden === true;
+    var scope = resolveScopeRoot(store, call(M.body, document));
+    if (!scope.ok) return scope;
     var lines = [];
     var used = 0;
     var truncated = false;
@@ -386,6 +441,58 @@
       run = '';
       if (text) emit(text);
     }
+    function visitElement(child, depth) {
+      var tag = tagOf(child);
+      var isHidden = depth === 0 && scope.scoped ? hidden(child) : hiddenSelf(child);
+      if ((tag === 'iframe' || tag === 'frame') && (showHidden || !isHidden)) {
+        var inner = frameDocument(child, tag);
+        var innerBody = inner ? call(M.body, inner) : null;
+        if (innerBody && frames < MAX_DOCUMENTS) {
+          frames += 1;
+          flush();
+          emit('[frame]');
+          walk(innerBody, depth + 1);
+          flush();
+          emit('[/frame]');
+        }
+        return;
+      }
+      if (SKIP_TEXT[tag] && !(tag === 'input' || tag === 'textarea' || tag === 'select')) return;
+      if (!showHidden && isHidden) return;
+      if (tag === 'input' && call(M.inputType, child) === 'hidden') return;
+      var shadow = call(M.shadow, child);
+      var role = call(M.matches, child, [CANDIDATES]) ? roleOf(child, tag) : '';
+      if ((LEAF_ROLES[role] || SKIP_TEXT[tag]) && role && elements.length < (op.max || 1000)) {
+        flush();
+        var name = nameOf(child, tag);
+        var reference = refFor(store, child);
+        // The host records these like an observe's, so a text-mode ref can be acted on.
+        push(elements, {
+          reference: reference, role: role, name: name, tagName: tag,
+          disabled: call(M.hasAttr, child, ['disabled']) || attr(child, 'aria-disabled') === 'true',
+          checked: checkedOf(child, tag, role),
+        });
+        emit('[' + reference + '] ' + role + ' "' + name + '"');
+        // A link or button's own text is its name; do not repeat it as a text run.
+        if (shadow) walk(shadow, depth + 1);
+        return;
+      }
+      if (SKIP_TEXT[tag]) return;
+      var level = HEADINGS[tag];
+      if (level) {
+        flush();
+        emit(call(M.slice, '######', [0, level]) + ' ' + clean(call(M.text, child), 300));
+        return;
+      }
+      var explicit = attr(child, 'role');
+      var landmark = explicit ? LANDMARK_ROLES[explicit] : LANDMARKS[tag];
+      if (landmark) { flush(); emit('[' + landmark + ']'); }
+      var block = tag === 'p' || tag === 'div' || tag === 'li' || tag === 'tr' || tag === 'br' || tag === 'section' || tag === 'article' || landmark;
+      if (block) flush();
+      if (shadow) walk(shadow, depth + 1);
+      walk(child, depth + 1);
+      if (block) flush();
+    }
     function walk(node, depth) {
       if (truncated || depth > 200) return;
       var kids = call(M.childNodes, node);
@@ -395,59 +502,18 @@
         var type = call(M.nodeType, child);
         if (type === 3) { run += ' ' + call(M.data, child); continue; }
         if (type !== 1) continue;
-        var tag = tagOf(child);
-        if ((tag === 'iframe' || tag === 'frame') && !hiddenSelf(child)) {
-          var inner = frameDocument(child, tag);
-          var innerBody = inner ? call(M.body, inner) : null;
-          if (innerBody && frames < MAX_DOCUMENTS) {
-            frames += 1;
-            flush();
-            emit('[frame]');
-            walk(innerBody, depth + 1);
-            flush();
-            emit('[/frame]');
-          }
-          continue;
-        }
-        if (SKIP_TEXT[tag] && !(tag === 'input' || tag === 'textarea' || tag === 'select')) continue;
-        if (hiddenSelf(child)) continue;
-        if (tag === 'input' && call(M.inputType, child) === 'hidden') continue;
-        var shadow = call(M.shadow, child);
-        var role = call(M.matches, child, [CANDIDATES]) ? roleOf(child, tag) : '';
-        if ((LEAF_ROLES[role] || SKIP_TEXT[tag]) && role && elements.length < (op.max || 1000)) {
-          flush();
-          var name = nameOf(child, tag);
-          var reference = refFor(store, child);
-          // The host records these like an observe's, so a text-mode ref can be acted on.
-          push(elements, {
-            reference: reference, role: role, name: name, tagName: tag,
-            disabled: call(M.hasAttr, child, ['disabled']) || attr(child, 'aria-disabled') === 'true',
-            checked: checkedOf(child, tag, role),
-          });
-          emit('[' + reference + '] ' + role + ' "' + name + '"');
-          // A link or button's own text is its name; do not repeat it as a text run.
-          if (shadow) walk(shadow, depth + 1);
-          continue;
-        }
-        if (SKIP_TEXT[tag]) continue;
-        var level = HEADINGS[tag];
-        if (level) {
-          flush();
-          emit(call(M.slice, '######', [0, level]) + ' ' + clean(call(M.text, child), 300));
-          continue;
-        }
-        var explicit = attr(child, 'role');
-        var landmark = explicit ? LANDMARK_ROLES[explicit] : LANDMARKS[tag];
-        if (landmark) { flush(); emit('[' + landmark + ']'); }
-        var block = tag === 'p' || tag === 'div' || tag === 'li' || tag === 'tr' || tag === 'br' || tag === 'section' || tag === 'article' || landmark;
-        if (block) flush();
-        if (shadow) walk(shadow, depth + 1);
-        walk(child, depth + 1);
-        if (block) flush();
+        visitElement(child, depth);
       }
     }
-    var body = call(M.body, document);
-    if (body) walk(body, 0);
+    if (scope.root) {
+      if (scope.scoped && call(M.nodeType, scope.root) === 1) {
+        visitElement(scope.root, 0);
+      } else {
+        var rootShadow = call(M.nodeType, scope.root) === 1 ? call(M.shadow, scope.root) : null;
+        if (rootShadow) walk(rootShadow, 0);
+        walk(scope.root, 0);
+      }
+    }
     flush();
     var text = '';
     for (var l = 0; l < lines.length; l += 1) text += (l ? '\n' : '') + lines[l];
@@ -481,7 +547,6 @@
   var READ_ARTICLE_CHARS = 200;
   var READ_UNBOUNDED = 1000000000;
   M.test = method('RegExp', 'test');
-  M.elQsa = method('Element', 'querySelectorAll');
   M.href = getter('HTMLAnchorElement', 'href');
   M.imgSrc = getter('HTMLImageElement', 'src');
   var READ_PARA_TAGS = dict({ p: 1, pre: 1, blockquote: 1, td: 1 });
@@ -1051,10 +1116,10 @@
   // Whether `el` has the focus of its document and every frame up to this world's top one.
   function focused(el) {
     var doc = call(M.ownerDocument, el);
-    if (doc.activeElement !== el) return false;
+    if (read(M.activeElement, doc, 'activeElement') !== el) return false;
     for (var host = hostOf(doc), depth = 0; host && depth < MAX_DOCUMENTS; depth += 1) {
       doc = call(M.ownerDocument, host);
-      if (doc.activeElement !== host) return false;
+      if (read(M.activeElement, doc, 'activeElement') !== host) return false;
       host = hostOf(doc);
     }
     return true;
@@ -1113,6 +1178,17 @@
         if (M.scrollBy) call(M.scrollBy, el, [dict({ left: arg('x') || 0, top: arg('y') || 0, behavior: 'instant' })]);
         break;
       case 'type': typeInto(el, tag, '' + arg('text')); break;
+      case 'secretFill': {
+        if (!op.isolated) return fail('unsupported', 'secret fill requires an isolated world');
+        focus(el);
+        if (!setValue(el, tag, '' + arg('value'))) return fail('unsupported', 'the element takes no text');
+        break;
+      }
+      case 'secretType': {
+        if (!op.isolated) return fail('unsupported', 'secret type requires an isolated world');
+        typeInto(el, tag, '' + arg('text'));
+        break;
+      }
       case 'upload': {
         if (tag !== 'input' || call(M.lower, '' + (call(M.inputType, el) || '')) !== 'file') {
           return fail('unsupported', 'the element is not a file input');
@@ -1165,9 +1241,254 @@
     }
   }
 
+  function rectOf(store) {
+    var found = resolve(store);
+    if (!found.ok) return found;
+    var el = found.el;
+    var r = call(M.rect, el);
+    var x = read(M.rectLeft, r, 'left');
+    var y = read(M.rectTop, r, 'top');
+    var width = read(M.rectWidth, r, 'width');
+    var height = read(M.rectHeight, r, 'height');
+    if (!(width > 0 && height > 0)) {
+      return fail('unsupported', 'the addressed element has no visible bounding box');
+    }
+    var doc = call(M.ownerDocument, el);
+    for (var host = hostOf(doc), depth = 0; host && depth < MAX_DOCUMENTS; depth += 1) {
+      var offset = contentOffset(host);
+      x += offset.x;
+      y += offset.y;
+      doc = call(M.ownerDocument, host);
+      host = hostOf(doc);
+    }
+    var rawSx = read(M.scrollX, window, 'scrollX');
+    var rawSy = read(M.scrollY, window, 'scrollY');
+    var sx = typeof rawSx === 'number' ? rawSx : 0;
+    var sy = typeof rawSy === 'number' ? rawSy : 0;
+    return {
+      ok: true,
+      url: '' + location.href,
+      rect: {
+        x: x,
+        y: y,
+        width: width,
+        height: height,
+        pageX: x + sx,
+        pageY: y + sy,
+      },
+    };
+  }
+
+  var OVERLAY_ID = '__ferryx_agent_overlay';
+
+  function clearAnnotations() {
+    var existing = call(M.byId, document, [OVERLAY_ID]);
+    if (existing && M.remove) {
+      try { call(M.remove, existing); } catch (error) { /* already removed */ }
+    }
+    return { ok: true };
+  }
+
+  function badgeLabelFor(reference, index) {
+    var dot = call(M.indexOf, reference, ['.']);
+    if (dot >= 0) {
+      var suffix = call(M.slice, reference, [dot + 1]);
+      if (suffix) return 'e' + suffix;
+    }
+    return 'e' + (index + 1);
+  }
+
+  function annotate(store) {
+    clearAnnotations();
+    var docEl = call(M.docEl, document);
+    if (!docEl) return { ok: true, count: 0 };
+    var fullPage = op.fullPage === true;
+    var max = op.max || 1000;
+    var rawSx = read(M.scrollX, window, 'scrollX');
+    var rawSy = read(M.scrollY, window, 'scrollY');
+    var rawVw = read(M.innerWidth, window, 'innerWidth');
+    var rawVh = read(M.innerHeight, window, 'innerHeight');
+    var sx = typeof rawSx === 'number' ? rawSx : 0;
+    var sy = typeof rawSy === 'number' ? rawSy : 0;
+    var vw = typeof rawVw === 'number' ? rawVw : 0;
+    var vh = typeof rawVh === 'number' ? rawVh : 0;
+    var container = call(M.createElement, document, ['div']);
+    call(M.setAttribute, container, ['id', OVERLAY_ID]);
+    call(M.setAttribute, container, ['data-ferryx-agent-overlay', '1']);
+    call(M.setAttribute, container, [
+      'style',
+      (fullPage ? 'position:absolute;top:0;left:0;width:100%;height:100%;' : 'position:fixed;inset:0;') +
+      'pointer-events:none;z-index:2147483647;overflow:visible;margin:0;padding:0;',
+    ]);
+    var count = 0;
+    var documents = 1;
+    var roots = [];
+    push(roots, { node: document, dx: 0, dy: 0 });
+    for (var r = 0; r < roots.length && count < max; r += 1) {
+      var entry = roots[r];
+      var root = entry.node;
+      var dx = entry.dx;
+      var dy = entry.dy;
+      var qsa = qsaFor(root);
+      each(call(qsa, root, ['*']), function (el) {
+        var shadow = call(M.shadow, el);
+        if (shadow) push(roots, { node: shadow, dx: dx, dy: dy });
+      });
+      each(call(qsa, root, [CANDIDATES]), function (el) {
+        if (count >= max) return false;
+        var tag = tagOf(el);
+        if ((tag === 'input' && call(M.inputType, el) === 'hidden') || hidden(el)) return true;
+        var rect = call(M.rect, el);
+        var width = read(M.rectWidth, rect, 'width');
+        var height = read(M.rectHeight, rect, 'height');
+        if (!(width > 0 && height > 0)) return true;
+        var left = read(M.rectLeft, rect, 'left') + dx;
+        var top = read(M.rectTop, rect, 'top') + dy;
+        if (!fullPage && (left + width < 0 || top + height < 0 || (vw > 0 && left > vw) || (vh > 0 && top > vh))) {
+          return true;
+        }
+        var ref = refFor(store, el);
+        var label = badgeLabelFor(ref, count);
+        var bx = fullPage ? (left + sx) : left;
+        var by = fullPage ? (top + sy) : top;
+        if (bx < 0) bx = 0;
+        if (by < 0) by = 0;
+        var badge = call(M.createElement, document, ['div']);
+        call(M.setAttribute, badge, [
+          'style',
+          'position:absolute;left:' + bx + 'px;top:' + by + 'px;' +
+          'background:#111827;color:#f9fafb;border:1px solid #f59e0b;border-radius:3px;' +
+          'padding:1px 4px;font:700 10px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;' +
+          'box-shadow:0 1px 2px rgba(0,0,0,0.45);pointer-events:none;white-space:nowrap;',
+        ]);
+        call(M.setText, badge, [label]);
+        call(M.appendChild, container, [badge]);
+        count += 1;
+        return true;
+      });
+      each(call(qsa, root, [FRAMES]), function (el) {
+        if (el === frame) return true;
+        var tag = tagOf(el);
+        var inner = frameDocument(el, tag);
+        if (inner && !hidden(el) && documents < MAX_DOCUMENTS) {
+          documents += 1;
+          var offset = contentOffset(el);
+          push(roots, { node: inner, dx: dx + offset.x, dy: dy + offset.y });
+        }
+        return true;
+      });
+    }
+    call(M.appendChild, docEl, [container]);
+    return { ok: true, count: count };
+  }
+
+  var MAX_LAYOUT_ELEMENTS = 5000;
+  var MAX_LAYOUT_RESULTS = 10;
+  var SVG_DRAWABLES = dict({ path: 1, circle: 1, rect: 1, line: 1, polygon: 1, polyline: 1, ellipse: 1, use: 1, text: 1, image: 1, foreignobject: 1, g: 1 });
+  function compactSelector(el, tag) {
+    var out = tag;
+    var id = clean(attr(el, 'id'), 48);
+    if (id) out += '#' + id;
+    var cls = clean(attr(el, 'class'), 96);
+    if (cls) {
+      var parts = call(M.split, cls, [SPACES]);
+      var added = 0;
+      for (var i = 0; i < parts.length && added < 2; i += 1) {
+        if (parts[i]) { out += '.' + parts[i]; added += 1; }
+      }
+    }
+    return out;
+  }
+  function svgHasDrawable(svg) {
+    var found = false;
+    each(call(M.elQsa, svg, ['*']), function (child) {
+      if (SVG_DRAWABLES[tagOf(child)]) { found = true; return false; }
+      return true;
+    });
+    return found;
+  }
+  function checkLayout() {
+    var docEl = call(M.docEl, document);
+    var docScrollW = docEl ? call(M.scrollWidth, docEl) : 0;
+    var docClientW = docEl ? call(M.clientWidth, docEl) : 0;
+    var overflowX = docClientW > 0 && docScrollW > docClientW + 1;
+    var overflowingContainers = [];
+    var emptySvgs = [];
+    var truncated = false;
+    var all = call(M.qsa, document, ['*']);
+    var total = call(M.listLength, all);
+    var limit = total > MAX_LAYOUT_ELEMENTS ? MAX_LAYOUT_ELEMENTS : total;
+    if (total > MAX_LAYOUT_ELEMENTS) truncated = true;
+    for (var i = 0; i < limit; i += 1) {
+      var el = all[i];
+      var tag = tagOf(el);
+      if (tag === 'script' || tag === 'style' || tag === 'meta' || tag === 'link' || tag === 'head' || tag === 'title') continue;
+      if (attr(el, 'id') === OVERLAY_ID) continue;
+      if (hidden(el)) continue;
+      if (tag === 'svg') {
+        var r = call(M.rect, el);
+        var w = read(M.rectWidth, r, 'width');
+        var h = read(M.rectHeight, r, 'height');
+        if (w <= 0 || h <= 0 || !svgHasDrawable(el)) {
+          if (emptySvgs.length < MAX_LAYOUT_RESULTS) {
+            push(emptySvgs, { selector: compactSelector(el, tag), width: P.Math.round(w), height: P.Math.round(h) });
+          } else {
+            truncated = true;
+          }
+        }
+        continue;
+      }
+      if (tag === 'html' || tag === 'body') continue;
+      var sw = call(M.scrollWidth, el);
+      var cw = call(M.clientWidth, el);
+      if (cw > 0 && sw > cw + 1) {
+        var style = null;
+        try { style = call(P.getComputedStyle, P, [el]); } catch (error) { style = null; }
+        if (!style) try { style = window.getComputedStyle(el); } catch (error) { style = null; }
+        var ox = style ? style.overflowX : '';
+        if (ox !== 'hidden' && ox !== 'clip' && ox !== 'auto' && ox !== 'scroll') {
+          if (overflowingContainers.length < MAX_LAYOUT_RESULTS) {
+            push(overflowingContainers, {
+              selector: compactSelector(el, tag),
+              scrollWidth: sw,
+              clientWidth: cw,
+              overflowPx: sw - cw,
+            });
+          } else {
+            truncated = true;
+          }
+        }
+      }
+    }
+    return {
+      ok: true,
+      url: '' + location.href,
+      overflowX: overflowX,
+      overflowingContainers: overflowingContainers,
+      emptySvgs: emptySvgs,
+      truncated: truncated,
+    };
+  }
+
+  function secretTypeFocused() {
+    if (!op.isolated) return fail('unsupported', 'secret type requires an isolated world');
+    var el = read(M.activeElement, document, 'activeElement');
+    var body = call(M.body, document);
+    if (!el || el === body || el === call(M.docEl, document)) {
+      return fail('unknown', 'no focused element for secret typing');
+    }
+    var tag = tagOf(el);
+    typeInto(el, tag, '' + own(op.action, 'text'));
+    return { ok: true };
+  }
+
   try {
     if (op.op === 'check') return check();
     if (op.op === 'read') return readPage();
+    if (op.op === 'checkLayout') return checkLayout();
+    if (op.op === 'clearAnnotations') return clearAnnotations();
+    if (op.op === 'annotate') return annotate(storeFor(true));
+    if (op.op === 'secretTypeFocused') return secretTypeFocused();
     if (op.op === 'observe') return op.mode === 'text' ? observeText(storeFor(true)) : observe(storeFor(true));
     // The element the user picked with Ferryx's element picker (Chromium engine tabs, where the
     // picker runs in this same isolated world): it gets a ref from the observe store, so an
@@ -1190,6 +1511,7 @@
       if (op.op === 'resolveFileInput') throw new P.Error('FERRYX_UPLOAD_ERR:stale:this document has not been observed; observe again');
       return fail('stale', 'this document has not been observed; observe again');
     }
+    if (op.op === 'rect') return rectOf(store);
     if (op.op === 'resolveFileInput') {
       var foundFile = resolve(store);
       if (!foundFile.ok) {

@@ -84,6 +84,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 
 use super::bootstrap::{self, Pins, Role};
+use super::browser_preset::{self, CloudBrowserPreset};
 use super::catalog::{Catalog, CatalogRow, CatalogStore, Profile};
 use super::enroll::{self, AttachProver, EnrollmentCodeIssuer, ProvePolicy};
 use super::lifecycle::{self, LifecycleError, ProviderRegistry};
@@ -213,7 +214,7 @@ sync-out <name> --task-id <id> --patch-out <file> [--cleanup] [--json]\n  \
 run [--provider <p|auto>] [--name <n>] [--ttl 30m] [--cwd <dir>] [--model <m>] [--keep] [--json] --prompt <text>\n  \
 run [--provider <p|auto>] [--name <n>] [--ttl 30m] [--timeout 10m] [--sync <dir>] [--patch-out <file>] [--keep] [--json] [<credentials>] -- <cmd...>\n  \
 providers [--json]\n  \
-create --provider <p> --name <n> [--profile omo|bare] [--ttl 30m] [--json]\n  \
+create --provider <p> --name <n> [--profile omo|bare|browser] [--ttl 30m] [--json]\n  \
 list [--json]\n  \
 stop <name> | resume <name> | delete <name>\n  \
 socket <name>            (MODE=A: prints the local socket path)\n  \
@@ -278,6 +279,7 @@ pub enum CloudCliCommand {
         name: String,
         ttl: Option<u64>,
         profile: Profile,
+        browser_preset: Option<CloudBrowserPreset>,
         json: bool,
     },
     List {
@@ -622,6 +624,7 @@ where
             let mut name: Option<String> = None;
             let mut ttl: Option<u64> = None;
             let mut profile: Option<Profile> = None;
+            let mut browser_profile = false;
             let mut json = false;
             let mut index = 0;
             while index < rest.len() {
@@ -634,16 +637,26 @@ where
                         name = Some(value_after(rest, index, "--name")?);
                         index += 2;
                     }
-                    "--profile" if profile.is_none() => {
-                        profile = Some(match value_after(rest, index, "--profile")?.as_str() {
-                            "omo" => Profile::Omo,
-                            "bare" => Profile::Bare,
+                    "--profile" => {
+                        match value_after(rest, index, "--profile")?.as_str() {
+                            "omo" => {
+                                browser_profile = false;
+                                profile = Some(Profile::Omo);
+                            }
+                            "bare" => {
+                                browser_profile = false;
+                                profile = Some(Profile::Bare);
+                            }
+                            browser_preset::BROWSER_PROFILE_TOKEN => {
+                                browser_profile = true;
+                                profile = Some(Profile::Omo);
+                            }
                             other => {
                                 return Err(format!(
-                                    "--profile must be bare or omo, got `{other}`\n{CLOUD_USAGE}"
+                                    "--profile must be bare, omo, or browser, got `{other}`\n{CLOUD_USAGE}"
                                 ))
                             }
-                        });
+                        }
                         index += 2;
                     }
                     "--ttl" if ttl.is_none() => {
@@ -665,11 +678,17 @@ where
             let provider = provider.ok_or_else(|| format!("missing --provider\n{CLOUD_USAGE}"))?;
             let name = name.ok_or_else(|| format!("missing --name\n{CLOUD_USAGE}"))?;
             validate_name(&name)?;
+            let browser_preset = if browser_profile {
+                Some(CloudBrowserPreset::for_host(&name)?)
+            } else {
+                None
+            };
             Ok(CloudCliCommand::Create {
                 provider,
                 name,
                 ttl,
                 profile: profile.unwrap_or_default(),
+                browser_preset,
                 json,
             })
         }
@@ -947,8 +966,20 @@ async fn run(command: CloudCliCommand) -> i32 {
             name,
             ttl,
             profile,
+            browser_preset,
             json,
-        } => create(&registry, &provider, &name, ttl, profile, json).await,
+        } => {
+            create(
+                &registry,
+                &provider,
+                &name,
+                ttl,
+                profile,
+                browser_preset.as_ref(),
+                json,
+            )
+            .await
+        }
         CloudCliCommand::List { json } => list(&registry, json).await,
         CloudCliCommand::Stop { name } => stop(&registry, &name).await,
         CloudCliCommand::Resume { name } => resume(&registry, &name).await,
@@ -1166,6 +1197,7 @@ struct LiveSteps<'a> {
     provider_name: &'a str,
     row: &'a CatalogRow,
     lease: Option<&'a SlotLease>,
+    browser_preset: Option<&'a CloudBrowserPreset>,
     /// Filled by [`ProvisionSteps::connect`]; every later step needs it.
     access: tokio::sync::OnceCell<Access>,
 }
@@ -1176,12 +1208,14 @@ impl<'a> LiveSteps<'a> {
         provider_name: &'a str,
         row: &'a CatalogRow,
         lease: Option<&'a SlotLease>,
+        browser_preset: Option<&'a CloudBrowserPreset>,
     ) -> Self {
         Self {
             provider,
             provider_name,
             row,
             lease,
+            browser_preset,
             access: tokio::sync::OnceCell::new(),
         }
     }
@@ -1224,9 +1258,11 @@ impl ProvisionSteps for LiveSteps<'_> {
 
     async fn bootstrap(&self, role: Role, home: &str) -> Result<(), StepFailure> {
         let access = self.access().await?;
-        bootstrap_box(access, role, home).await.map_err(|error| {
-            StepFailure::new(format!("{}: {error}", CreateStep::Bootstrap.as_str()))
-        })
+        bootstrap_box(access, role, home, self.browser_preset)
+            .await
+            .map_err(|error| {
+                StepFailure::new(format!("{}: {error}", CreateStep::Bootstrap.as_str()))
+            })
     }
 
     async fn push_agent_files(&self, home: &str) -> Result<(), StepFailure> {
@@ -1856,6 +1892,22 @@ async fn provision_machine(
     ttl: Option<u64>,
     profile: Profile,
 ) -> Result<(CatalogRow, ModelEgress), (i32, String)> {
+    provision_machine_with_preset(context, provider_name, name, ttl, profile, None).await
+}
+
+async fn provision_machine_with_preset(
+    context: &CreateContext<'_>,
+    provider_name: &str,
+    name: &str,
+    ttl: Option<u64>,
+    profile: Profile,
+    browser_preset: Option<&CloudBrowserPreset>,
+) -> Result<(CatalogRow, ModelEgress), (i32, String)> {
+    if let Some(preset) = browser_preset {
+        if let Err(error) = preset.validate() {
+            return Err((EXIT_USAGE, error));
+        }
+    }
     let CreateContext {
         registry,
         catalog,
@@ -1910,7 +1962,13 @@ async fn provision_machine(
         row.name, transport, row.sandbox_id
     );
 
-    let steps = LiveSteps::new(provider, provider_name, &row, created.slot.as_ref());
+    let steps = LiveSteps::new(
+        provider,
+        provider_name,
+        &row,
+        created.slot.as_ref(),
+        browser_preset,
+    );
     let egress = finish_create(*context, provider.as_ref(), &row, role, transport, &steps)
         .await
         .map_err(|failure| (failure.code, failure.detail))?;
@@ -2285,6 +2343,7 @@ async fn create(
     name: &str,
     ttl: Option<u64>,
     profile: Profile,
+    browser_preset: Option<&CloudBrowserPreset>,
     json: bool,
 ) -> i32 {
     let catalog = match catalog_store() {
@@ -2305,9 +2364,19 @@ async fn create(
         slots: &slots,
         scheduler: &scheduler,
     };
-    create_with(&context, provider_name, name, ttl, profile, json).await
+    create_with_preset(
+        &context,
+        provider_name,
+        name,
+        ttl,
+        profile,
+        browser_preset,
+        json,
+    )
+    .await
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 async fn create_with(
     context: &CreateContext<'_>,
     provider_name: &str,
@@ -2316,7 +2385,28 @@ async fn create_with(
     profile: Profile,
     json: bool,
 ) -> i32 {
-    let (row, egress) = match provision_machine(context, provider_name, name, ttl, profile).await {
+    create_with_preset(context, provider_name, name, ttl, profile, None, json).await
+}
+
+async fn create_with_preset(
+    context: &CreateContext<'_>,
+    provider_name: &str,
+    name: &str,
+    ttl: Option<u64>,
+    profile: Profile,
+    browser_preset: Option<&CloudBrowserPreset>,
+    json: bool,
+) -> i32 {
+    let (row, egress) = match provision_machine_with_preset(
+        context,
+        provider_name,
+        name,
+        ttl,
+        profile,
+        browser_preset,
+    )
+    .await
+    {
         Ok(pair) => pair,
         Err((code, detail)) => return fail(code, &detail),
     };
@@ -2326,6 +2416,13 @@ async fn create_with(
         if let Some(object) = value.as_object_mut() {
             object.insert("transport".into(), json!(transport_token(transport)));
             object.insert("modelEgress".into(), json!(egress.as_str()));
+            if let Some(preset) = browser_preset {
+                object.insert(
+                    "profile".into(),
+                    json!(browser_preset::BROWSER_PROFILE_TOKEN),
+                );
+                object.insert("browserPreset".into(), json!(preset));
+            }
         }
         println!("{value}");
     } else {
@@ -2334,7 +2431,12 @@ async fn create_with(
         println!("sandbox   {}", row.sandbox_id);
         println!("transport {}", transport_token(transport));
         println!("egress    {}", egress.as_str());
-        println!("profile   {}", row.profile.as_str());
+        if let Some(preset) = browser_preset {
+            println!("profile   {}", browser_preset::BROWSER_PROFILE_TOKEN);
+            println!("browser   {}", preset.config.profile_dir);
+        } else {
+            println!("profile   {}", row.profile.as_str());
+        }
         match row.profile {
             Profile::Omo => println!("socket    ferryx-cli cloud socket {}", row.name),
             Profile::Bare => println!("exec      ferryx-cli cloud exec {} -- <cmd...>", row.name),
@@ -3430,8 +3532,14 @@ impl Access {
 /// The environment is delivered this way rather than at create time because CLI providers refuse
 /// create-time environment and `exec` has no environment parameter: one mechanism that every
 /// provider accepts beats two that differ. A value never appears on a command line.
-async fn bootstrap_box(access: &Access, role: Role, home: &str) -> Result<(), String> {
-    let mut env = bootstrap::env_for(role, Pins::PINNED);
+async fn bootstrap_box(
+    access: &Access,
+    role: Role,
+    home: &str,
+    browser_preset: Option<&CloudBrowserPreset>,
+) -> Result<(), String> {
+    let mut env =
+        bootstrap::env_for_with_browser_preset(role, Pins::PINNED, browser_preset, Some(home))?;
     // A relay role with no pinned client fails inside the script with its own named error; the
     // missing pins are reported here as well so the operator is not left with a box-side message.
     if role == Role::Relay
@@ -4457,6 +4565,7 @@ mod tests {
                 name: "box-1".into(),
                 ttl: None,
                 profile: Profile::Omo,
+                browser_preset: None,
                 json: false,
             })
         );
@@ -4474,6 +4583,66 @@ mod tests {
             ]),
             Ok(CloudCliCommand::Create {
                 profile: Profile::Bare,
+                browser_preset: None,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(&[
+                "ferryx-cli",
+                "cloud",
+                "create",
+                "--provider",
+                "e2b",
+                "--name",
+                "browser-box",
+                "--profile",
+                "browser"
+            ]),
+            Ok(CloudCliCommand::Create {
+                profile: Profile::Omo,
+                browser_preset: Some(ref preset),
+                ..
+            }) if preset.config.profile_name == "browser-box"
+                && preset.config.profile_dir == "~/.ferryx-cloud/browser-profiles/browser-box"
+        ));
+        assert!(matches!(
+            parse(&[
+                "ferryx-cli",
+                "cloud",
+                "create",
+                "--provider",
+                "e2b",
+                "--name",
+                "browser-box",
+                "--profile",
+                "browser",
+                "--profile",
+                "omo"
+            ]),
+            Ok(CloudCliCommand::Create {
+                profile: Profile::Omo,
+                browser_preset: None,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse(&[
+                "ferryx-cli",
+                "cloud",
+                "create",
+                "--provider",
+                "e2b",
+                "--name",
+                "browser-box",
+                "--profile",
+                "browser",
+                "--profile",
+                "bare"
+            ]),
+            Ok(CloudCliCommand::Create {
+                profile: Profile::Bare,
+                browser_preset: None,
                 ..
             })
         ));
@@ -4507,9 +4676,29 @@ mod tests {
                 name: "box-1".into(),
                 ttl: Some(1_800),
                 profile: Profile::Omo,
+                browser_preset: None,
                 json: true,
             })
         );
+    }
+
+    #[test]
+    fn browser_profile_bootstrap_env_renders_shell_safe_env_file() {
+        let preset = CloudBrowserPreset::for_host("browser-24x7").unwrap();
+        let mut env = bootstrap::env_for_with_browser_preset(
+            Role::Ssh,
+            Pins::PINNED,
+            Some(&preset),
+            Some("/home/ubuntu"),
+        )
+        .unwrap();
+        let rendered = env_file_text(&mut env).unwrap();
+        assert!(rendered.contains("FX_CLOUD_BROWSER_PROFILE='browser-24x7'\n"));
+        assert!(rendered.contains(
+            "FX_CLOUD_BROWSER_PROFILE_DIR='/home/ubuntu/.ferryx-cloud/browser-profiles/browser-24x7'\n"
+        ));
+        assert!(rendered.contains("FX_CLOUD_BROWSER_HEADLESS='1'\n"));
+        assert!(rendered.contains("FX_CLOUD_BROWSER_IDLE_POLICY='always-on'\n"));
     }
 
     #[test]

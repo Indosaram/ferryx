@@ -63,6 +63,14 @@ FX_MHC_SHA256="${FX_MHC_SHA256:-}"
 FX_MHC_MINISIGN_PUB="${FX_MHC_MINISIGN_PUB:-}"
 FX_FERRYX_CLI_URL="${FX_FERRYX_CLI_URL:-}"
 FX_FERRYX_CLI_SHA256="${FX_FERRYX_CLI_SHA256:-}"
+FX_CLOUD_BROWSER_PROFILE="${FX_CLOUD_BROWSER_PROFILE:-}"
+FX_CLOUD_BROWSER_PROFILE_DIR="${FX_CLOUD_BROWSER_PROFILE_DIR:-}"
+FX_CLOUD_BROWSER_HEADLESS="${FX_CLOUD_BROWSER_HEADLESS:-}"
+FX_CLOUD_BROWSER_CEF_FLAGS="${FX_CLOUD_BROWSER_CEF_FLAGS:-}"
+FX_CLOUD_BROWSER_IDLE_POLICY="${FX_CLOUD_BROWSER_IDLE_POLICY:-}"
+FX_CLOUD_BROWSER_KEEP_ALIVE_SECS="${FX_CLOUD_BROWSER_KEEP_ALIVE_SECS:-}"
+FX_CLOUD_BROWSER_HEARTBEAT_SECS="${FX_CLOUD_BROWSER_HEARTBEAT_SECS:-}"
+FX_CLOUD_BROWSER_VIEWPORT="${FX_CLOUD_BROWSER_VIEWPORT:-}"
 
 FX_STAGING=""
 FX_LOCK_KIND=""
@@ -759,6 +767,42 @@ LOOP
   step "relay client supervised by nohup loop (pid $(cat "$pid_file"))"
 }
 
+setup_browser_profile() {
+  # Only runs for the 24/7 cloud browser host preset (`--profile browser`);
+  # bare and standard omo bootstraps leave these variables unset.
+  if [ -z "$FX_CLOUD_BROWSER_PROFILE" ] && [ -z "$FX_CLOUD_BROWSER_PROFILE_DIR" ]; then
+    return 0
+  fi
+  if [ -n "$FX_CLOUD_BROWSER_PROFILE" ]; then
+    require_plain_token "$FX_CLOUD_BROWSER_PROFILE" "FX_CLOUD_BROWSER_PROFILE"
+  fi
+  fx_profile_dir="$FX_CLOUD_BROWSER_PROFILE_DIR"
+  if [ -z "$fx_profile_dir" ]; then
+    fx_profile_dir="$FX_RPC_DIR/browser-profiles/$FX_CLOUD_BROWSER_PROFILE"
+  fi
+  case "$fx_profile_dir" in
+    '~/'*) fx_profile_dir="$HOME/${fx_profile_dir#\~/}" ;;
+  esac
+  case "$fx_profile_dir" in
+    *'..'* | *[[:space:]]*) fail 1 "FX_CLOUD_BROWSER_PROFILE_DIR contains unsafe path characters" ;;
+  esac
+  mkdir -p "$FX_RPC_DIR" "$FX_RPC_DIR/browser-profiles" "$fx_profile_dir"
+  chmod 700 "$FX_RPC_DIR" "$FX_RPC_DIR/browser-profiles" "$fx_profile_dir" 2>/dev/null || true
+  fx_marker="$fx_profile_dir/.ferryx-browser-profile"
+  {
+    printf 'profile=%s\n' "$FX_CLOUD_BROWSER_PROFILE"
+    printf 'profile_dir=%s\n' "$fx_profile_dir"
+    printf 'headless=%s\n' "${FX_CLOUD_BROWSER_HEADLESS:-1}"
+    printf 'idle_policy=%s\n' "${FX_CLOUD_BROWSER_IDLE_POLICY:-always-on}"
+    printf 'keep_alive_secs=%s\n' "${FX_CLOUD_BROWSER_KEEP_ALIVE_SECS:-86400}"
+    printf 'heartbeat_secs=%s\n' "${FX_CLOUD_BROWSER_HEARTBEAT_SECS:-30}"
+    printf 'viewport=%s\n' "${FX_CLOUD_BROWSER_VIEWPORT:-1440x900}"
+    printf 'cef_flags=%s\n' "$FX_CLOUD_BROWSER_CEF_FLAGS"
+  } >"$fx_marker"
+  chmod 600 "$fx_marker" 2>/dev/null || true
+  step "browser profile ready at $fx_profile_dir"
+}
+
 main() {
   trap cleanup EXIT HUP INT TERM
   require_inputs
@@ -780,6 +824,7 @@ main() {
     install_relay_client
   fi
   release_lock
+  setup_browser_profile
   start_host
   if [ "$FX_ROLE" = "relay" ]; then
     supervise_relay_client

@@ -31,6 +31,53 @@ const INVALID_PARAMS: i64 = -32602;
 /// The controller tool that waits for the desktop user's answer to an approval.
 const AWAIT_APPROVAL_TOOL: &str = "browser_await_approval";
 
+/// Runtime configuration for `ferryx browser mcp`.
+///
+/// Additional surface toggles (such as `--memory` from browser memory integration) can be added
+/// here without breaking existing entrypoints.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct McpServerOptions {
+    /// When true (`--compact`), advertises only the curated compact core toolset to keep context
+    /// overhead small for agents.
+    pub compact: bool,
+}
+
+/// Compact core toolset advertised when `--compact` is enabled.
+const COMPACT_TOOL_NAMES: &[&str] = &[
+    "browser_list",
+    "browser_profiles",
+    "browser_open",
+    "browser_navigate",
+    "browser_close",
+    "browser_snapshot",
+    "browser_act",
+    "browser_batch",
+    "browser_wait",
+    "browser_read",
+    "browser_screenshot",
+    "browser_pdf",
+    "browser_emulate_media",
+    "browser_check_layout",
+    "browser_lease",
+    "browser_lease_release",
+    "browser_get_state",
+    "browser_request_grant",
+    "browser_request_capability",
+    AWAIT_APPROVAL_TOOL,
+    "vault_list_for_page",
+    "vault_request_use",
+    "vault_fill",
+    "vault_totp",
+    "vault_generate_password",
+    "browser_secret_set",
+    "browser_secret_list",
+    "browser_secret_clear",
+];
+
+fn is_tool_enabled(name: &str, options: McpServerOptions) -> bool {
+    !options.compact || COMPACT_TOOL_NAMES.contains(&name)
+}
+
 /// An advertised tool: its MCP name, the pipe op it runs and how it is described.
 struct McpTool {
     name: String,
@@ -90,12 +137,14 @@ fn catalog_tools() -> Vec<CatalogTool> {
         (
             ToolId::Open,
             "open",
-            "Open a new browser tab at a URL",
+            "Open a new browser tab at a URL (optionally in a named profile or incognito/private profile)",
             object_schema(
                 json!({
                     "url": { "type": "string" },
                     "workspace_id": { "type": "string" },
                     "worktree_path": { "type": "string" },
+                    "profile": { "type": "string", "description": "Optional browser profile id (for example default, private, or a managed profile id)" },
+                    "incognito": { "type": "boolean", "description": "When true, open the tab in the private/incognito profile" },
                 }),
                 &["url"],
             ),
@@ -103,12 +152,16 @@ fn catalog_tools() -> Vec<CatalogTool> {
         (
             ToolId::Snapshot,
             "observe",
-            "Observe a tab: interactive elements with refs for browser_act, or with mode \"text\" the page in reading order (headings, landmarks, [ref] role \"name\" lines and visible text; form values are never read)",
+            "Observe a tab: interactive elements with refs for browser_act, or with mode \"text\" the page in reading order (headings, landmarks, [ref] role \"name\" lines and visible text; form values are never read). Supports diff against the previous snapshot, CSS selector or ref subtree scoping, and show_hidden",
             object_schema(
                 json!({
                     "tab_id": { "type": "string" },
                     "mode": { "type": "string", "enum": ["elements", "text"] },
                     "max_chars": { "type": "integer", "minimum": 1, "maximum": 200000 },
+                    "diff": { "type": "boolean", "description": "Return a compact added/removed/changed delta against the previous snapshot for this tab" },
+                    "selector": { "type": "string", "description": "Optional CSS selector to scope observation to a matching subtree" },
+                    "ref": { "type": "string", "description": "Optional observed element ref to scope observation to its subtree" },
+                    "show_hidden": { "type": "boolean", "description": "Include hidden/offscreen elements in the snapshot" },
                 }),
                 &["tab_id"],
             ),
@@ -131,6 +184,7 @@ fn catalog_tools() -> Vec<CatalogTool> {
                             "ref": { "type": "string" },
                             "value": { "type": "string" },
                             "text": { "type": "string" },
+                            "secret": { "type": "string", "description": "Name of a RAM-only secret stored via browser_secret_set (for kind fill or type; filled strictly inside an isolated world and never echoed)" },
                             "key": { "type": "string" },
                             "x": { "type": "integer" },
                             "y": { "type": "integer" },
@@ -300,8 +354,32 @@ fn catalog_tools() -> Vec<CatalogTool> {
         (
             ToolId::Screenshot,
             "screenshot",
-            "Capture a tab as a PNG image. Without `path` it is saved to the controller's agent screenshot folder with no approval; another path needs a file capability for that path",
-            object_schema(json!({ "tab_id": { "type": "string" }, "path": { "type": "string" } }), &["tab_id"]),
+            "Capture a tab as a PNG image. Without `path` it is saved to the controller's agent screenshot folder with no approval; another path needs a file capability for that path. Supports full_page, element ref clipping, and annotated ref badge overlays",
+            object_schema(
+                json!({
+                    "tab_id": { "type": "string" },
+                    "path": { "type": "string" },
+                    "full_page": { "type": "boolean", "description": "Capture the full scrollable page beyond the viewport" },
+                    "ref": { "type": "string", "description": "Clip the screenshot to an observed element's bounding rect" },
+                    "annotated": { "type": "boolean", "description": "Overlay temporary ref badges (e1, e2, ...) during capture and remove them immediately afterward" },
+                }),
+                &["tab_id"],
+            ),
+        ),
+        (
+            ToolId::Pdf,
+            "pdf",
+            "Export a Chromium desktop tab as a PDF file via Page.printToPDF. Without `path` it is saved to the controller's agent-pdfs folder with no approval; another path needs a one-time file capability",
+            object_schema(
+                json!({
+                    "tab_id": { "type": "string" },
+                    "path": { "type": "string" },
+                    "format": { "type": "string", "description": "Paper size: Letter (default), A4, A3, A5, Legal, or Tabloid" },
+                    "landscape": { "type": "boolean" },
+                    "print_background": { "type": "boolean", "description": "Print CSS background graphics (default true)" },
+                }),
+                &["tab_id"],
+            ),
         ),
         (
             ToolId::NetworkList,
@@ -462,6 +540,80 @@ fn catalog_tools() -> Vec<CatalogTool> {
             "List the browser profile's installed extensions",
             object_schema(json!({ "profile": { "type": "string" } }), &[]),
         ),
+        (
+            ToolId::EmulateMedia,
+            "emulate_media",
+            "Emulate CSS media type and media features (prefers-color-scheme, prefers-reduced-motion) in a Chromium tab; pass reset: true to clear overrides",
+            object_schema(
+                json!({
+                    "tab_id": { "type": "string" },
+                    "media": { "type": "string", "enum": ["screen", "print", "none"] },
+                    "color_scheme": { "type": "string", "enum": ["light", "dark", "no-preference", "none"] },
+                    "reduced_motion": { "type": "string", "enum": ["reduce", "no-preference", "none"] },
+                    "reset": { "type": "boolean" },
+                }),
+                &["tab_id"],
+            ),
+        ),
+        (
+            ToolId::CheckLayout,
+            "check_layout",
+            "Check a tab for horizontal overflow, overflowing containers, and empty SVGs (bounded to 5,000 elements and 10 results per list)",
+            tab_schema(),
+        ),
+        (
+            ToolId::Batch,
+            "batch",
+            "Run up to 20 sequential steps (act, wait, observe, navigate, emulate_media, check_layout, screenshot) on one tab; every step passes full authorization, origin grant, generation, and lease checks",
+            object_schema(
+                json!({
+                    "tab_id": { "type": "string" },
+                    "steps": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 20,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "op": { "type": "string", "enum": ["act", "wait", "observe", "navigate", "emulate_media", "check_layout", "screenshot"] },
+                            },
+                            "required": ["op"],
+                        },
+                    },
+                    "stop_on_error": { "type": "boolean", "description": "Stop executing remaining steps on first failure (default true)" },
+                }),
+                &["tab_id", "steps"],
+            ),
+        ),
+        (
+            ToolId::SecretSet,
+            "secret_set",
+            "Store a RAM-only zeroized secret scoped to this controller (30-minute TTL); values are never returned or logged and can be filled via browser_act with action.secret",
+            object_schema(
+                json!({
+                    "name": { "type": "string", "description": "Secret identifier (alphanumeric, _, -, .)" },
+                    "value": { "type": "string", "description": "Secret value stored zeroized in RAM only" },
+                }),
+                &["name", "value"],
+            ),
+        ),
+        (
+            ToolId::SecretList,
+            "secret_list",
+            "List RAM-only secret names and expiry metadata owned by this controller (values are never returned)",
+            object_schema(json!({}), &[]),
+        ),
+        (
+            ToolId::SecretClear,
+            "secret_clear",
+            "Zeroize and clear one named secret (when name is provided) or all RAM-only secrets owned by this controller",
+            object_schema(
+                json!({
+                    "name": { "type": "string" },
+                }),
+                &[],
+            ),
+        ),
     ]
 }
 
@@ -469,14 +621,22 @@ fn catalog_tools() -> Vec<CatalogTool> {
 fn alias_tools() -> Vec<McpTool> {
     vec![
         McpTool {
+            name: "browser_profiles".into(),
+            op: "profiles",
+            description: "List available browser profiles (including default, private, and managed profiles) and active tab counts",
+            schema: object_schema(json!({}), &[]),
+        },
+        McpTool {
             name: "browser_tab_new".into(),
             op: "tab_new",
-            description: "Open a new tab, at a URL or blank (the destination needs an interact grant)",
+            description: "Open a new tab, at a URL or blank, optionally in a named profile or incognito/private profile (the destination needs an interact grant)",
             schema: object_schema(
                 json!({
                     "url": { "type": "string" },
                     "workspace_id": { "type": "string" },
                     "worktree_path": { "type": "string" },
+                    "profile": { "type": "string" },
+                    "incognito": { "type": "boolean" },
                 }),
                 &[],
             ),
@@ -489,6 +649,73 @@ fn alias_tools() -> Vec<McpTool> {
                 json!({
                     "tab_id": { "type": "string" },
                     "lease_epoch": { "type": "integer", "minimum": 1 },
+                }),
+                &["tab_id"],
+            ),
+        },
+        McpTool {
+            name: "vault_list_for_page".into(),
+            op: "vault_list_for_page",
+            description: "List matching vault credential handles (never secret values) for a tab's exact origin; refused if this controller holds an eval grant on the origin",
+            schema: tab_schema(),
+        },
+        McpTool {
+            name: "vault_request_use".into(),
+            op: "vault_request_use",
+            description: "Request a one-time user-approved grant to fill a vault credential handle into a tab's exact origin",
+            schema: object_schema(
+                json!({
+                    "tab_id": { "type": "string" },
+                    "handle": { "type": "string" },
+                }),
+                &["tab_id", "handle"],
+            ),
+        },
+        McpTool {
+            name: "vault_fill".into(),
+            op: "vault_fill",
+            description: "Fill an approved vault credential into the tab's login form in an isolated world without returning the secret",
+            schema: object_schema(
+                json!({
+                    "tab_id": { "type": "string" },
+                    "handle": { "type": "string" },
+                    "grant": { "type": "string" },
+                }),
+                &["tab_id", "handle", "grant"],
+            ),
+        },
+        McpTool {
+            name: "vault_totp".into(),
+            op: "vault_totp",
+            description: "Fill an approved vault TOTP code into the tab in an isolated world without returning the code",
+            schema: object_schema(
+                json!({
+                    "tab_id": { "type": "string" },
+                    "handle": { "type": "string" },
+                    "grant": { "type": "string" },
+                }),
+                &["tab_id", "handle", "grant"],
+            ),
+        },
+        McpTool {
+            name: "vault_generate_password".into(),
+            op: "vault_generate_password",
+            description: "Generate a strong password or passphrase; pass store_as to keep it unseen in the controller's RAM-only secret store instead of returning the plaintext",
+            schema: object_schema(
+                json!({
+                    "tab_id": { "type": "string" },
+                    "length": { "type": "integer", "minimum": 4, "maximum": 128 },
+                    "mode": { "type": "string", "enum": ["password", "passphrase"] },
+                    "include_lowercase": { "type": "boolean" },
+                    "include_uppercase": { "type": "boolean" },
+                    "include_digits": { "type": "boolean" },
+                    "include_symbols": { "type": "boolean" },
+                    "avoid_ambiguous": { "type": "boolean" },
+                    "word_count": { "type": "integer", "minimum": 3, "maximum": 12 },
+                    "separator": { "type": "string" },
+                    "capitalize": { "type": "boolean" },
+                    "include_number": { "type": "boolean" },
+                    "store_as": { "type": "string", "description": "Optional RAM-only secret name; when set, stores the generated password unseen and omits plaintext from the reply" },
                 }),
                 &["tab_id"],
             ),
@@ -634,33 +861,58 @@ fn tool_op(name: &str) -> Option<&'static str> {
     map.get(name).copied()
 }
 
-fn list_tools() -> Value {
+fn tool_op_with_options(name: &str, options: McpServerOptions) -> Option<&'static str> {
+    if !is_tool_enabled(name, options) {
+        return None;
+    }
+    tool_op(name)
+}
+
+fn build_tools_list(options: McpServerOptions) -> Value {
+    let tools: Vec<Value> = cached_tools()
+        .iter()
+        .filter(|tool| is_tool_enabled(&tool.name, options))
+        .map(|tool| {
+            json!({
+                "name": tool.name,
+                "description": tool.description,
+                "inputSchema": tool.schema,
+            })
+        })
+        .collect();
+    json!({ "tools": tools })
+}
+
+fn list_tools_with_options(options: McpServerOptions) -> Value {
+    if options.compact {
+        static COMPACT_TOOLS_LIST: OnceLock<Value> = OnceLock::new();
+        return COMPACT_TOOLS_LIST
+            .get_or_init(|| build_tools_list(McpServerOptions { compact: true }))
+            .clone();
+    }
     static TOOLS_LIST: OnceLock<Value> = OnceLock::new();
     TOOLS_LIST
-        .get_or_init(|| {
-            let tools: Vec<Value> = cached_tools()
-                .iter()
-                .map(|tool| {
-                    json!({
-                        "name": tool.name,
-                        "description": tool.description,
-                        "inputSchema": tool.schema,
-                    })
-                })
-                .collect();
-            json!({ "tools": tools })
-        })
+        .get_or_init(|| build_tools_list(McpServerOptions::default()))
         .clone()
 }
 
-async fn call_tool<T: Transport>(transport: &T, id: Value, params: Option<&Value>) -> Value {
+fn list_tools() -> Value {
+    list_tools_with_options(McpServerOptions::default())
+}
+
+async fn call_tool<T: Transport>(
+    transport: &T,
+    id: Value,
+    params: Option<&Value>,
+    options: McpServerOptions,
+) -> Value {
     let Some(name) = params
         .and_then(|params| params.get("name"))
         .and_then(Value::as_str)
     else {
         return rpc_error(id, INVALID_PARAMS, "tools/call needs a tool name", None);
     };
-    let Some(op) = tool_op(name) else {
+    let Some(op) = tool_op_with_options(name, options) else {
         return rpc_error(
             id,
             INVALID_PARAMS,
@@ -803,6 +1055,15 @@ pub async fn handle<T: Transport>(
     transport: &T,
     frame: Result<Value, FrameError>,
 ) -> Option<Value> {
+    handle_with_options(transport, frame, McpServerOptions::default()).await
+}
+
+/// Answers one JSON-RPC message using explicit [`McpServerOptions`].
+pub async fn handle_with_options<T: Transport>(
+    transport: &T,
+    frame: Result<Value, FrameError>,
+    options: McpServerOptions,
+) -> Option<Value> {
     let message = match frame {
         Ok(message) => message,
         Err(error) => {
@@ -849,8 +1110,8 @@ pub async fn handle<T: Transport>(
     Some(match method {
         "initialize" => result(id, initialize(params)),
         "ping" => result(id, json!({})),
-        "tools/list" => result(id, list_tools()),
-        "tools/call" => call_tool(transport, id, params).await,
+        "tools/list" => result(id, list_tools_with_options(options)),
+        "tools/call" => call_tool(transport, id, params, options).await,
         _ => rpc_error(id, METHOD_NOT_FOUND, "Method not found", None),
     })
 }
@@ -875,8 +1136,24 @@ fn waits_for_approval(frame: &Result<Value, FrameError>) -> bool {
 pub async fn run<T, R, W>(
     transport: &T,
     reader: R,
+    writer: W,
+    max: usize,
+) -> std::io::Result<()>
+where
+    T: Transport,
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    run_with_options(transport, reader, writer, max, McpServerOptions::default()).await
+}
+
+/// Runs the server over any reader/writer pair with explicit [`McpServerOptions`].
+pub async fn run_with_options<T, R, W>(
+    transport: &T,
+    reader: R,
     mut writer: W,
     max: usize,
+    options: McpServerOptions,
 ) -> std::io::Result<()>
 where
     T: Transport,
@@ -898,10 +1175,10 @@ where
         let Some(frame) = frame else { break };
         let frame = frame?;
         if waits_for_approval(&frame) {
-            waits.push(handle(transport, frame));
+            waits.push(handle_with_options(transport, frame, options));
             continue;
         }
-        let mut call = std::pin::pin!(handle(transport, frame));
+        let mut call = std::pin::pin!(handle_with_options(transport, frame, options));
         let response = loop {
             tokio::select! {
                 response = &mut call => break response,
@@ -930,7 +1207,7 @@ async fn write_answer<W: AsyncWrite + Unpin>(
 
 /// `ferryx browser mcp`: serves stdin/stdout as the selected controller.
 pub async fn run_stdio(controller: Option<String>) -> Result<(), String> {
-    run_stdio_with_host(controller, None).await
+    run_stdio_with_options(controller, None, McpServerOptions::default()).await
 }
 
 /// `ferryx browser mcp --host <id>`: serves stdin/stdout targeting `host` by default when given.
@@ -938,9 +1215,18 @@ pub async fn run_stdio_with_host(
     controller: Option<String>,
     host: Option<String>,
 ) -> Result<(), String> {
+    run_stdio_with_options(controller, host, McpServerOptions::default()).await
+}
+
+/// `ferryx browser mcp [--host <id>] [--compact]`: serves stdin/stdout with explicit options.
+pub async fn run_stdio_with_options(
+    controller: Option<String>,
+    host: Option<String>,
+    options: McpServerOptions,
+) -> Result<(), String> {
     let transport = pipe::SocketTransport::with_host(controller, host);
     let stdin = tokio::io::BufReader::new(tokio::io::stdin());
-    run(&transport, stdin, tokio::io::stdout(), MAX_FRAME_BYTES)
+    run_with_options(&transport, stdin, tokio::io::stdout(), MAX_FRAME_BYTES, options)
         .await
         .map_err(|error| format!("browser MCP server I/O failed: {error}"))
 }
@@ -1028,6 +1314,7 @@ mod tests {
             .all(|name| name.chars().all(|c| c.is_ascii_lowercase() || c == '_')));
         for expected in [
             "browser_list",
+            "browser_profiles",
             "browser_snapshot",
             "browser_act",
             "browser_navigate",
@@ -1050,6 +1337,7 @@ mod tests {
             "browser_focus",
             "browser_tab_activate",
             "browser_screenshot",
+            "browser_pdf",
             "browser_identify",
             "browser_cookies_write",
             "browser_storage_write",
@@ -1061,6 +1349,12 @@ mod tests {
             "browser_state_export",
             "browser_state_import",
             "browser_extensions_read",
+            "browser_emulate_media",
+            "browser_check_layout",
+            "browser_batch",
+            "browser_secret_set",
+            "browser_secret_list",
+            "browser_secret_clear",
             "browser_tab_new",
             "browser_eval",
             "browser_read",
@@ -1068,6 +1362,11 @@ mod tests {
             "browser_lease_release",
             "browser_open",
             "browser_close",
+            "vault_list_for_page",
+            "vault_request_use",
+            "vault_fill",
+            "vault_totp",
+            "vault_generate_password",
         ] {
             assert!(
                 names.contains(&expected),
@@ -1083,10 +1382,13 @@ mod tests {
     fn sample_arguments(name: &str) -> Value {
         match name {
             "browser_list"
+            | "browser_profiles"
             | "browser_download_list"
             | "browser_identify"
             | "browser_extensions_read"
-            | "browser_tab_new" => json!({}),
+            | "browser_tab_new"
+            | "browser_secret_list"
+            | "browser_secret_clear" => json!({}),
             "browser_open" => json!({ "url": "https://a.test/" }),
             "browser_snapshot" => json!({ "tab_id": "t1", "mode": "text", "max_chars": 10 }),
             "browser_act" => {
@@ -1128,6 +1430,17 @@ mod tests {
             "browser_network_body" => json!({ "tab_id": "t1", "request_id": "9.4" }),
             "browser_viewport_set" => json!({ "tab_id": "t1", "width": 390, "height": 844 }),
             "browser_lease_release" => json!({ "tab_id": "t1", "lease_epoch": 1 }),
+            "browser_pdf" => json!({ "tab_id": "t1", "format": "A4" }),
+            "browser_emulate_media" => json!({ "tab_id": "t1", "color_scheme": "dark" }),
+            "browser_check_layout" => json!({ "tab_id": "t1" }),
+            "browser_batch" => json!({ "tab_id": "t1", "steps": [{ "op": "check_layout" }] }),
+            "browser_secret_set" => json!({ "name": "api_key", "value": "topsecret" }),
+            "vault_list_for_page" => json!({ "tab_id": "t1" }),
+            "vault_request_use" => json!({ "tab_id": "t1", "handle": "h1" }),
+            "vault_fill" | "vault_totp" => {
+                json!({ "tab_id": "t1", "handle": "h1", "grant": "g1" })
+            }
+            "vault_generate_password" => json!({ "tab_id": "t1", "length": 20 }),
             _ => json!({ "tab_id": "t1" }),
         }
     }
@@ -1151,15 +1464,23 @@ mod tests {
                         .unwrap_or_else(|error| panic!("{}: {error}", tool.name))
                         .tool;
                     let expected = match tool.name.as_str() {
+                        "browser_profiles" => ToolId::ProfilesList,
                         "browser_tab_new" => ToolId::Open,
                         "browser_lease_release" => ToolId::TabLease,
+                        "vault_list_for_page" => ToolId::VaultList,
+                        "vault_request_use" => ToolId::VaultRequestUse,
+                        "vault_fill" => ToolId::VaultFill,
+                        "vault_totp" => ToolId::VaultTotp,
+                        "vault_generate_password" => ToolId::VaultGeneratePassword,
                         _ => *expected
                             .unwrap_or_else(|| panic!("{} names a catalog tool", tool.name)),
                     };
                     assert_eq!(classified, expected, "{}", tool.name);
                 }
                 Call::TabState(_) => assert_eq!(tool.name, "browser_get_state"),
-                Call::Screenshot { .. } => assert_eq!(tool.name, "browser_screenshot"),
+                Call::Screenshot { .. } | Call::ScreenshotWithOptions { .. } => {
+                    assert_eq!(tool.name, "browser_screenshot")
+                }
                 Call::Agent(_) => assert!(expected.is_none(), "{} is a controller tool", tool.name),
             }
         }
@@ -1265,7 +1586,9 @@ mod tests {
             Ok(Call::Browser(R::TabNew {
                 url: None,
                 workspace_id: None,
-                worktree_path: None
+                worktree_path: None,
+                profile: None,
+                incognito: false,
             }))
         );
         // Malformed arguments are refused before anything is sent.
@@ -1684,6 +2007,218 @@ mod tests {
         let answer: Value = serde_json::from_slice(&output).expect("one JSON line");
         assert_eq!(answer["id"], 1);
         assert_eq!(answer["result"]["structuredContent"]["type"], "resolved");
+    }
+
+    #[tokio::test]
+    async fn compact_mode_advertises_curated_subset_and_rejects_omitted_tools() {
+        let fake = FakeTransport::default();
+        let full = list_tools_with_options(McpServerOptions::default());
+        let compact = handle_with_options(
+            &fake,
+            Ok(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })),
+            McpServerOptions { compact: true },
+        )
+        .await
+        .expect("tools/list response");
+        let full_names: Vec<&str> = full["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        let compact_names: Vec<&str> = compact["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert!(compact_names.len() < full_names.len());
+        for required in [
+            "browser_list",
+            "browser_profiles",
+            "browser_snapshot",
+            "browser_act",
+            "browser_batch",
+            "browser_screenshot",
+            "browser_emulate_media",
+            "browser_check_layout",
+            "vault_list_for_page",
+            "vault_generate_password",
+            "browser_secret_set",
+        ] {
+            assert!(
+                compact_names.contains(&required),
+                "compact mode must keep {required}"
+            );
+        }
+        assert!(!compact_names.contains(&"browser_eval"));
+        assert!(!compact_names.contains(&"browser_cookies_read"));
+
+        let rejected = handle_with_options(
+            &fake,
+            Ok(call(2, "browser_eval", json!({ "tab_id": "t1", "script": "1" }))),
+            McpServerOptions { compact: true },
+        )
+        .await
+        .expect("response");
+        assert_eq!(rejected["error"]["code"], INVALID_PARAMS);
+        assert!(fake.seen.borrow().is_empty());
+    }
+
+    #[test]
+    fn phase1_mcp_tools_translate_profiles_screenshot_pdf_qa_batch_vault_and_secrets() {
+        use crate::browser::agent::pipe::Call;
+        use crate::ipc::browser_cli::{
+            BatchStep, BrowserCliRequest as R, BrowserVaultCliAction as VA, RedactedSecret,
+            SecretFillMode,
+        };
+        let translate =
+            |op: &str, args: Value| pipe::translate(op, args.as_object().expect("object"));
+
+        assert_eq!(translate("profiles", json!({})), Ok(Call::Browser(R::ProfilesList)));
+        assert_eq!(
+            translate(
+                "open",
+                json!({ "url": "https://a.test/", "profile": "work", "incognito": true })
+            ),
+            Ok(Call::Browser(R::Open {
+                url: "https://a.test/".into(),
+                workspace_id: None,
+                worktree_path: None,
+                profile: Some("work".into()),
+                incognito: true,
+            }))
+        );
+        assert_eq!(
+            translate(
+                "screenshot",
+                json!({ "tab_id": "t1", "full_page": true, "ref": "e3", "annotated": true })
+            ),
+            Ok(Call::ScreenshotWithOptions {
+                browser_id: "t1".into(),
+                out_path: None,
+                full_page: true,
+                reference: Some("e3".into()),
+                annotated: true,
+            })
+        );
+        assert_eq!(
+            translate(
+                "pdf",
+                json!({ "tab_id": "t1", "format": "A4", "landscape": true, "print_background": false })
+            ),
+            Ok(Call::Browser(R::Pdf {
+                browser_id: "t1".into(),
+                out_path: None,
+                format: Some("A4".into()),
+                landscape: true,
+                print_background: false,
+            }))
+        );
+        assert_eq!(
+            translate(
+                "observe",
+                json!({ "tab_id": "t1", "diff": true, "selector": "main", "ref": "e2", "show_hidden": true })
+            ),
+            Ok(Call::Browser(R::Snapshot {
+                browser_id: "t1".into(),
+                diff: true,
+                selector: Some("main".into()),
+                reference: Some("e2".into()),
+                show_hidden: true,
+            }))
+        );
+        assert_eq!(
+            translate(
+                "emulate_media",
+                json!({ "tab_id": "t1", "media": "print", "color_scheme": "dark", "reduced_motion": "reduce" })
+            ),
+            Ok(Call::Browser(R::EmulateMedia {
+                browser_id: "t1".into(),
+                media: Some("print".into()),
+                color_scheme: Some("dark".into()),
+                reduced_motion: Some("reduce".into()),
+                reset: false,
+            }))
+        );
+        assert_eq!(
+            translate("check_layout", json!({ "tab_id": "t1" })),
+            Ok(Call::Browser(R::CheckLayout {
+                browser_id: "t1".into(),
+            }))
+        );
+        assert_eq!(
+            translate(
+                "batch",
+                json!({
+                    "tab_id": "t1",
+                    "stop_on_error": false,
+                    "steps": [
+                        { "op": "observe", "diff": true },
+                        { "op": "check_layout" }
+                    ]
+                })
+            ),
+            Ok(Call::Browser(R::Batch {
+                browser_id: "t1".into(),
+                steps: vec![
+                    BatchStep::Observe {
+                        mode: None,
+                        max_chars: None,
+                        diff: true,
+                        selector: None,
+                        reference: None,
+                        show_hidden: false,
+                    },
+                    BatchStep::CheckLayout,
+                ],
+                stop_on_error: false,
+            }))
+        );
+        assert_eq!(
+            translate(
+                "act",
+                json!({ "tab_id": "t1", "generation": 2, "action": { "kind": "fill", "ref": "e1", "secret": "pw" } })
+            ),
+            Ok(Call::Browser(R::SecretFill {
+                browser_id: "t1".into(),
+                generation: 2,
+                reference: Some("e1".into()),
+                secret_name: "pw".into(),
+                mode: SecretFillMode::Fill,
+                postcondition: None,
+            }))
+        );
+        assert_eq!(
+            translate("secret_set", json!({ "name": "tok", "value": "val" })),
+            Ok(Call::Browser(R::SecretSet {
+                name: "tok".into(),
+                value: RedactedSecret::new("val".into()),
+            }))
+        );
+        assert_eq!(
+            translate(
+                "vault_generate_password",
+                json!({ "tab_id": "t1", "length": 24, "store_as": "signup_pw" })
+            ),
+            Ok(Call::Browser(R::Vault {
+                browser_id: "t1".into(),
+                action: VA::GeneratePassword {
+                    length: Some(24),
+                    mode: None,
+                    include_lowercase: None,
+                    include_uppercase: None,
+                    include_digits: None,
+                    include_symbols: None,
+                    avoid_ambiguous: None,
+                    word_count: None,
+                    separator: None,
+                    capitalize: None,
+                    include_number: None,
+                    store_as: Some("signup_pw".into()),
+                },
+            }))
+        );
     }
 }
 

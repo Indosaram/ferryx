@@ -13,7 +13,7 @@
 
 use crate::browser::bridge::keys::{self, Chord, KeyId, KeyPlatform};
 use crate::browser::{BrowserAppearance, BrowserError, LogicalRect};
-pub use ferryx_browser_engine_protocol::{ClosedReason, Event};
+pub use ferryx_browser_engine_protocol::{ClosedReason, Event, PrintPdfOptions};
 use ferryx_browser_engine_protocol::{
     Command as EngineCommand, ExtensionCall, KeyChord, Rect, MODIFIER_ALT, MODIFIER_COMMAND,
     MODIFIER_CONTROL, MODIFIER_SHIFT,
@@ -441,6 +441,8 @@ struct Tab {
     request: Option<OpenRequest>,
     /// The device scale last sent to an off-screen tab, in thousandths.
     scale_permille: Option<u32>,
+    /// Optional ephemeral sub-profile partition token (`subprofile:<parent>:<slug>`).
+    sub_profile: Option<String>,
 }
 
 static NEXT_OPEN_ID: AtomicU64 = AtomicU64::new(1);
@@ -477,6 +479,7 @@ impl Tab {
             open_id: NEXT_OPEN_ID.fetch_add(1, Ordering::Relaxed),
             request: None,
             scale_permille: None,
+            sub_profile: None,
         }
     }
 }
@@ -489,6 +492,7 @@ struct Orphan {
     visible: bool,
     /// The open the tab's entry was then, so a restart skips a tab Ferryx closed or opened again.
     open_id: u64,
+    sub_profile: Option<String>,
 }
 
 static ENGINES: LazyLock<Mutex<HashMap<String, Engine>>> = LazyLock::new(Default::default);
@@ -549,6 +553,44 @@ static NEXT_EXTENSION_ID: AtomicU32 = AtomicU32::new(1);
 /// being sent to an engine that would drop it.
 static ENGINE_FEATURES: LazyLock<Mutex<HashMap<String, HashSet<String>>>> =
     LazyLock::new(Default::default);
+/// Notified when an engine announces `Event::Features` or exits, so cold-started
+/// sub-profile opens wait for feature announcement without polling.
+static ENGINE_FEATURES_NOTIFY: Condvar = Condvar::new();
+const SUB_PROFILE_FEATURE_WAIT: Duration = Duration::from_secs(5);
+
+fn wait_for_profile_feature(profile: &str, feature: &str, wait_budget: Duration) -> bool {
+    let deadline = Instant::now() + wait_budget;
+    loop {
+        {
+            let features = ENGINE_FEATURES.lock();
+            if let Some(announced) = features.get(profile) {
+                return announced.contains(feature);
+            }
+        }
+        if !ENGINES.lock().contains_key(profile) {
+            return false;
+        }
+        let legacy_already_created = TABS
+            .lock()
+            .values()
+            .any(|tab| tab.profile == profile && tab.created);
+        if legacy_already_created {
+            return false;
+        }
+        let mut features = ENGINE_FEATURES.lock();
+        if let Some(announced) = features.get(profile) {
+            return announced.contains(feature);
+        }
+        if ENGINE_FEATURES_NOTIFY
+            .wait_until(&mut features, deadline)
+            .timed_out()
+        {
+            return features
+                .get(profile)
+                .is_some_and(|announced| announced.contains(feature));
+        }
+    }
+}
 
 /// Whether the engine serving `browser_id` announced `feature`.
 pub fn tab_engine_supports(browser_id: &str, feature: &str) -> bool {
@@ -864,6 +906,7 @@ fn engine_gone(profile: &str, pid: u32) {
         .retain(|_, pending| pending.profile != profile);
     // A restarted engine announces its features again.
     ENGINE_FEATURES.lock().remove(profile);
+    ENGINE_FEATURES_NOTIFY.notify_all();
     let restart = engine.relaunch.filter(|_| crashed).and_then(|relaunch| {
         let delay = restart_delay(
             RESTARTS.lock().entry(profile.to_string()).or_default(),
@@ -884,13 +927,22 @@ fn engine_gone(profile: &str, pid: u32) {
         let forget = crashed && restart.is_none();
         ids.into_iter()
             .filter_map(|id| {
-                let (url, rect, visible, open_id) = if forget {
+                let (url, rect, visible, open_id, sub_profile) = if forget {
                     drop_surface(&id);
-                    tabs.remove(&id)
-                        .map(|tab| (tab.url, tab.rect, tab.visible, tab.open_id))
+                    TAB_ADBLOCK_STATS.lock().remove(&id);
+                    tabs.remove(&id).map(|tab| {
+                        (tab.url, tab.rect, tab.visible, tab.open_id, tab.sub_profile)
+                    })
                 } else {
-                    tabs.get(&id)
-                        .map(|tab| (tab.url.clone(), tab.rect, tab.visible, tab.open_id))
+                    tabs.get(&id).map(|tab| {
+                        (
+                            tab.url.clone(),
+                            tab.rect,
+                            tab.visible,
+                            tab.open_id,
+                            tab.sub_profile.clone(),
+                        )
+                    })
                 }?;
                 Some(Orphan {
                     tab: id,
@@ -898,6 +950,7 @@ fn engine_gone(profile: &str, pid: u32) {
                     rect,
                     visible,
                     open_id,
+                    sub_profile,
                 })
             })
             .collect()
@@ -1186,6 +1239,20 @@ pub fn ensure_running(
             if let Some(appearance) = appearance {
                 send(profile, &appearance_command(&appearance));
             }
+            // Replay cached adblock configuration so a cold-started or restarted engine blocks
+            // ads from the very first navigation.
+            let adblock = ADBLOCK_CONFIGS.lock().get(profile).cloned();
+            if let Some(adblock) = adblock {
+                send(
+                    profile,
+                    &EngineCommand::AdblockConfig {
+                        enabled: adblock.enabled,
+                        blocked_domains: adblock.blocked_domains,
+                        allowed_hosts: adblock.allowed_hosts,
+                        exception_domains: adblock.exception_domains,
+                    },
+                );
+            }
             Ok(())
         },
     )
@@ -1252,10 +1319,39 @@ pub fn open(
     session_sequence: Option<u64>,
     request: &OpenRequest,
 ) -> Result<(), BrowserError> {
+    open_with_sub_profile(
+        launch,
+        profile,
+        sink,
+        browser_id,
+        rect,
+        url,
+        visible,
+        session_sequence,
+        request,
+        None,
+    )
+}
+
+/// Opens a tab in its profile's engine with an optional ephemeral `sub_profile` partition token
+/// (`subprofile:<parent>:<slug>`) so CEF creates an isolated in-memory cookie jar for that tab.
+#[allow(clippy::too_many_arguments)]
+pub fn open_with_sub_profile(
+    launch: &EngineLaunch<'_>,
+    profile: &str,
+    sink: EventSink,
+    browser_id: &str,
+    rect: PhysicalRect,
+    url: &str,
+    visible: bool,
+    session_sequence: Option<u64>,
+    request: &OpenRequest,
+    sub_profile: Option<String>,
+) -> Result<(), BrowserError> {
     // A dead engine is forgotten before this open's entry exists, so its end does not report
     // this open closed.
     reap_dead_engine(profile);
-    open_with(
+    open_with_partition(
         request,
         profile,
         browser_id,
@@ -1263,6 +1359,7 @@ pub fn open(
         url,
         visible,
         session_sequence,
+        sub_profile,
         || ensure_running(launch, profile, sink),
     )
 }
@@ -1283,12 +1380,38 @@ fn open_with(
     session_sequence: Option<u64>,
     start: impl FnOnce() -> Result<(), BrowserError>,
 ) -> Result<(), BrowserError> {
+    open_with_partition(
+        request,
+        profile,
+        browser_id,
+        rect,
+        url,
+        visible,
+        session_sequence,
+        None,
+        start,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_with_partition(
+    request: &OpenRequest,
+    profile: &str,
+    browser_id: &str,
+    rect: PhysicalRect,
+    url: &str,
+    visible: bool,
+    session_sequence: Option<u64>,
+    sub_profile: Option<String>,
+    start: impl FnOnce() -> Result<(), BrowserError>,
+) -> Result<(), BrowserError> {
     let tab = Tab {
         url: url.to_string(),
         rect,
         visible,
         session_sequence,
         request: Some(request.clone()),
+        sub_profile,
         ..Tab::new(profile)
     };
     let open_id = tab.open_id;
@@ -1314,6 +1437,24 @@ fn open_entry(
     start: impl FnOnce() -> Result<(), BrowserError>,
 ) -> Result<(), BrowserError> {
     let opened = start().and_then(|()| {
+        let needs_sub_profile = TABS
+            .lock()
+            .get(browser_id)
+            .filter(|tab| tab.open_id == open_id)
+            .and_then(|tab| tab.sub_profile.as_deref())
+            .is_some();
+        if needs_sub_profile
+            && !wait_for_profile_feature(
+                profile,
+                ferryx_browser_engine_protocol::FEATURE_SUB_PROFILES,
+                SUB_PROFILE_FEATURE_WAIT,
+            )
+        {
+            return Err(BrowserError::UnsupportedProfile(
+                "the running Chromium engine does not support isolated sub-profiles (engine update required)"
+                    .into(),
+            ));
+        }
         // The entry check and the send are one step under the `TABS` lock (a send only queues
         // the line, see `EngineInput`): a close or abandon that removes the entry either runs
         // first, and no open is sent, or after, and its close reaches the engine after the open.
@@ -1335,6 +1476,7 @@ fn open_entry(
     });
     if opened.is_err() {
         remove_entry(browser_id, open_id);
+        end_if_idle(profile);
     }
     opened
 }
@@ -1353,6 +1495,7 @@ fn open_commands(browser_id: &str, tab: &Tab, show_once: bool) -> Vec<EngineComm
         rect: rect.into(),
         visible: tab.visible,
         url: tab.url.clone(),
+        sub_profile: tab.sub_profile.clone(),
     };
     if tab.visible || !show_once {
         return vec![open(tab.rect)];
@@ -1416,6 +1559,7 @@ fn reopen(
             visible: orphan.visible,
             session_sequence: entry.session_sequence,
             request: entry.request.clone(),
+            sub_profile: orphan.sub_profile.clone(),
             ..Tab::new(profile)
         };
         entry.open_id
@@ -1449,6 +1593,7 @@ fn remove_entry(browser_id: &str, open_id: u64) {
         .is_some_and(|tab| tab.open_id == open_id)
     {
         tabs.remove(browser_id);
+        TAB_ADBLOCK_STATS.lock().remove(browser_id);
         drop_surface(browser_id);
     }
     #[cfg(test)]
@@ -1631,6 +1776,7 @@ fn read_events(
                 ENGINE_FEATURES
                     .lock()
                     .insert(profile.to_string(), names.iter().cloned().collect());
+                ENGINE_FEATURES_NOTIFY.notify_all();
                 // Forward to the event sink so desktop UI can re-check engine capabilities (such
                 // as `no-chrome-toolbar`) once a cold-started or restarted engine announces them.
                 sink(profile, event);
@@ -1750,7 +1896,16 @@ fn read_events(
                 continue;
             }
             // A new load clears the old document's dialog; the event still reaches the sink.
-            Event::Loading { loading: true, .. } => note_dialog(&event),
+            // Adblock stats reset automatically in `note_adblock_blocked` when a new navigation's
+            // engine counter restarts from 1, avoiding races with early blocked sub-resources.
+            Event::Loading {
+                loading: true, ..
+            } => {
+                note_dialog(&event);
+            }
+            Event::AdblockBlocked { tab, count, domain } => {
+                note_adblock_blocked(tab, *count, domain);
+            }
             _ => {}
         }
         sink(profile, event);
@@ -1835,6 +1990,152 @@ fn merge_feature_lists(switches: Vec<String>) -> Vec<String> {
         }
     }
     merged
+}
+
+/// Cached native adblock configuration pushed to each profile's engine process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EngineAdblockConfig {
+    enabled: bool,
+    blocked_domains: Vec<String>,
+    allowed_hosts: Vec<String>,
+    exception_domains: Vec<String>,
+}
+
+/// Per-tab native adblock statistics tracked from [`Event::AdblockBlocked`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TabAdblockStats {
+    pub blocked_count: u64,
+    pub last_domain: Option<String>,
+    pub blocked_domains: HashMap<String, u64>,
+}
+
+const MAX_TRACKED_ADBLOCK_DOMAINS: usize = 64;
+
+static ADBLOCK_CONFIGS: LazyLock<Mutex<HashMap<String, EngineAdblockConfig>>> =
+    LazyLock::new(Default::default);
+static TAB_ADBLOCK_STATS: LazyLock<Mutex<HashMap<String, TabAdblockStats>>> =
+    LazyLock::new(Default::default);
+
+fn note_adblock_blocked(tab: &str, count: u64, domain: &str) {
+    let mut stats = TAB_ADBLOCK_STATS.lock();
+    let entry = stats.entry(tab.to_string()).or_default();
+    if count <= entry.blocked_count {
+        entry.blocked_domains.clear();
+        entry.last_domain = None;
+    }
+    entry.blocked_count = count;
+    if !domain.is_empty() {
+        entry.last_domain = Some(domain.to_string());
+        if let Some(existing) = entry.blocked_domains.get_mut(domain) {
+            *existing = existing.saturating_add(1);
+        } else if entry.blocked_domains.len() < MAX_TRACKED_ADBLOCK_DOMAINS {
+            entry.blocked_domains.insert(domain.to_string(), 1);
+        }
+    }
+}
+
+/// Sum of blocked counts across all currently tracked tabs.
+pub fn total_adblock_blocked_count() -> u64 {
+    TAB_ADBLOCK_STATS
+        .lock()
+        .values()
+        .map(|stats| stats.blocked_count)
+        .fold(0u64, u64::saturating_add)
+}
+
+/// Caches and pushes native adblock configuration to the profile's running CEF engine (and
+/// automatically replays it if the profile's engine starts or restarts later). Returns `true` if
+/// delivered to a currently running engine.
+pub fn send_adblock_config(
+    profile: &str,
+    enabled: bool,
+    blocked_domains: Vec<String>,
+    allowed_hosts: Vec<String>,
+) -> bool {
+    send_adblock_config_with_exceptions(
+        profile,
+        enabled,
+        blocked_domains,
+        allowed_hosts,
+        Vec::new(),
+    )
+}
+
+/// Caches and pushes native adblock configuration including explicit domain exceptions to the
+/// profile's running CEF engine.
+pub fn send_adblock_config_with_exceptions(
+    profile: &str,
+    enabled: bool,
+    blocked_domains: Vec<String>,
+    allowed_hosts: Vec<String>,
+    exception_domains: Vec<String>,
+) -> bool {
+    ADBLOCK_CONFIGS.lock().insert(
+        profile.to_string(),
+        EngineAdblockConfig {
+            enabled,
+            blocked_domains: blocked_domains.clone(),
+            allowed_hosts: allowed_hosts.clone(),
+            exception_domains: exception_domains.clone(),
+        },
+    );
+    send(
+        profile,
+        &EngineCommand::AdblockConfig {
+            enabled,
+            blocked_domains,
+            allowed_hosts,
+            exception_domains,
+        },
+    )
+}
+
+/// Returns the latest native adblock stats reported by the engine for `browser_id`.
+pub fn tab_adblock_stats(browser_id: &str) -> TabAdblockStats {
+    TAB_ADBLOCK_STATS
+        .lock()
+        .get(browser_id)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Returns the blocked sub-resource count reported by the engine for `browser_id`.
+pub fn tab_adblock_count(browser_id: &str) -> u64 {
+    TAB_ADBLOCK_STATS
+        .lock()
+        .get(browser_id)
+        .map_or(0, |stats| stats.blocked_count)
+}
+
+/// Clears cached adblock counters for `browser_id`.
+pub fn reset_tab_adblock_stats(browser_id: &str) {
+    TAB_ADBLOCK_STATS.lock().remove(browser_id);
+}
+
+/// Saves a CEF tab to PDF at `path` with explicit [`PrintPdfOptions`]. Falls back to legacy
+/// [`EngineCommand::PrintPdf`] when the running engine has not announced
+/// [`ferryx_browser_engine_protocol::FEATURE_PRINT_PDF_OPTIONS`].
+pub fn print_pdf_with_options(
+    browser_id: &str,
+    path: &str,
+    options: PrintPdfOptions,
+) -> Result<(), BrowserError> {
+    let command = if tab_engine_supports(
+        browser_id,
+        ferryx_browser_engine_protocol::FEATURE_PRINT_PDF_OPTIONS,
+    ) {
+        EngineCommand::PrintPdfWithOptions {
+            tab: browser_id.to_string(),
+            path: path.to_string(),
+            options,
+        }
+    } else {
+        EngineCommand::PrintPdf {
+            tab: browser_id.to_string(),
+            path: path.to_string(),
+        }
+    };
+    send_to_tab(browser_id, command)
 }
 
 /// The app theme every engine follows: the last [`set_engine_appearance`] for all profiles.
@@ -2138,6 +2439,7 @@ pub fn abandon_open(browser_id: &str, request: &OpenRequest) {
 /// Closes the engine window of `browser_id`, whose entry was just removed, and ends its engine
 /// when that was its last tab.
 fn close_window(browser_id: &str, profile: &str) {
+    TAB_ADBLOCK_STATS.lock().remove(browser_id);
     drop_surface(browser_id);
     send(
         profile,
@@ -2670,9 +2972,12 @@ pub mod fake {
     }
 
     /// Delivers an engine event line Ferryx reads before the sink (a tab's dialog opening or
-    /// closing), as the engine reader does.
+    /// closing, or adblock counter updates), as the engine reader does.
     pub fn event(event: &Event) {
         note_dialog(event);
+        if let Event::AdblockBlocked { tab, count, domain } = event {
+            note_adblock_blocked(tab, *count, domain);
+        }
     }
 
     /// Stops the stand-in of `profile`: its tabs and the calls waiting on it go with it.
@@ -2683,6 +2988,7 @@ pub mod fake {
 
     fn exited(profile: &str) {
         ENGINE_FEATURES.lock().remove(profile);
+        ENGINE_FEATURES_NOTIFY.notify_all();
         DEVTOOLS_CALLS
             .lock()
             .retain(|_, pending| pending.profile != profile);
@@ -2756,6 +3062,9 @@ pub mod fake {
                     method,
                     params,
                 }) => deliver_devtools_event(&tab, session.as_deref(), &method, &params),
+                Some(Event::AdblockBlocked { tab, count, domain }) => {
+                    note_adblock_blocked(&tab, count, &domain);
+                }
                 _ => {}
             }
         }
@@ -2865,6 +3174,7 @@ mod tests {
             rect: rect.into(),
             visible: true,
             url: "https://a.test/".into(),
+            sub_profile: None,
         };
         assert_eq!(
             *lines.lock(),
@@ -2915,6 +3225,7 @@ mod tests {
             rect: rect.into(),
             visible,
             url: "https://a.test/".into(),
+            sub_profile: None,
         };
         let mut expected = if cfg!(target_os = "macos") {
             vec![open("hidden-open", rect, false)]
@@ -3016,6 +3327,7 @@ mod tests {
             rect: RECT,
             visible: true,
             open_id,
+            sub_profile: None,
         };
         reopen(PROFILE, &orphan, || Ok(())).expect("reopened");
         abandon_open("late-reopened", &request);
@@ -3036,6 +3348,7 @@ mod tests {
                 rect: RECT.into(),
                 visible: true,
                 url: "https://a.test/".into(),
+                sub_profile: None,
             }
             .to_line()
         };
@@ -3083,6 +3396,7 @@ mod tests {
                 rect,
                 visible: true,
                 open_id,
+                sub_profile: None,
             }
         };
         // Closed during the new engine's start.
@@ -3116,6 +3430,7 @@ mod tests {
             rect: rect.into(),
             visible: true,
             url: "https://a.test/".into(),
+            sub_profile: None,
         };
         assert_eq!(
             *lines.lock(),
@@ -3849,6 +4164,7 @@ mod tests {
             rect: rect.into(),
             visible: true,
             url: "https://a.test/page".into(),
+            sub_profile: None,
         }
         .to_line();
         assert_eq!(
@@ -4862,5 +5178,176 @@ mod tests {
         .expect("stop daemon engine 2");
         daemon_lock_2.release();
         server_task.abort();
+    }
+
+    #[test]
+    fn adblock_config_sends_to_engine_and_tracks_blocked_events() {
+        let profile = "adblock-test-profile";
+        let lines = recording_engine(profile);
+        fake::opened_tab(profile, "adblock-tab-1", 1);
+
+        assert!(send_adblock_config(
+            profile,
+            true,
+            vec!["doubleclick.net".into(), "taboola.com".into()],
+            vec!["trusted.example.com".into()],
+        ));
+        assert_eq!(
+            *lines.lock(),
+            vec![EngineCommand::AdblockConfig {
+                enabled: true,
+                blocked_domains: vec!["doubleclick.net".into(), "taboola.com".into()],
+                allowed_hosts: vec!["trusted.example.com".into()],
+                exception_domains: Vec::new(),
+            }
+            .to_line()]
+        );
+
+        assert!(send_adblock_config_with_exceptions(
+            profile,
+            true,
+            vec!["doubleclick.net".into()],
+            vec!["trusted.example.com".into()],
+            vec!["allowed.doubleclick.net".into()],
+        ));
+        assert_eq!(
+            lines.lock().last().unwrap(),
+            &EngineCommand::AdblockConfig {
+                enabled: true,
+                blocked_domains: vec!["doubleclick.net".into()],
+                allowed_hosts: vec!["trusted.example.com".into()],
+                exception_domains: vec!["allowed.doubleclick.net".into()],
+            }
+            .to_line()
+        );
+
+        assert_eq!(tab_adblock_count("adblock-tab-1"), 0);
+        fake::event(&Event::AdblockBlocked {
+            tab: "adblock-tab-1".into(),
+            count: 3,
+            domain: "doubleclick.net".into(),
+        });
+        assert_eq!(
+            tab_adblock_stats("adblock-tab-1"),
+            TabAdblockStats {
+                blocked_count: 3,
+                last_domain: Some("doubleclick.net".into()),
+                blocked_domains: HashMap::from([("doubleclick.net".to_string(), 1)]),
+            }
+        );
+
+        // Navigation restart resets engine counter to 1, clearing stale blocked_domains.
+        fake::event(&Event::AdblockBlocked {
+            tab: "adblock-tab-1".into(),
+            count: 1,
+            domain: "taboola.com".into(),
+        });
+        assert_eq!(
+            tab_adblock_stats("adblock-tab-1"),
+            TabAdblockStats {
+                blocked_count: 1,
+                last_domain: Some("taboola.com".into()),
+                blocked_domains: HashMap::from([("taboola.com".to_string(), 1)]),
+            }
+        );
+
+        // PrintPdfWithOptions routes through `printpdf-opts` when supported, and falls back to
+        // legacy `printpdf` when `FEATURE_PRINT_PDF_OPTIONS` is absent.
+        print_pdf_with_options(
+            "adblock-tab-1",
+            "/tmp/report.pdf",
+            PrintPdfOptions {
+                format: Some("A4".into()),
+                landscape: true,
+                print_background: false,
+            },
+        )
+        .expect("print_pdf_with_options sends");
+        assert!(lines
+            .lock()
+            .last()
+            .unwrap()
+            .starts_with("printpdf-opts adblock-tab-1 A4 1 0 /tmp/report.pdf"));
+
+        fake::set_features(
+            profile,
+            &[ferryx_browser_engine_protocol::FEATURE_CDP_SESSIONS],
+        );
+        print_pdf_with_options(
+            "adblock-tab-1",
+            "/tmp/legacy.pdf",
+            PrintPdfOptions {
+                format: Some("Letter".into()),
+                landscape: true,
+                print_background: false,
+            },
+        )
+        .expect("print_pdf_with_options falls back on legacy engine");
+        assert_eq!(
+            lines.lock().last().unwrap(),
+            "printpdf adblock-tab-1 /tmp/legacy.pdf"
+        );
+
+        reset_tab_adblock_stats("adblock-tab-1");
+        assert_eq!(tab_adblock_count("adblock-tab-1"), 0);
+        ADBLOCK_CONFIGS.lock().remove(profile);
+        fake::remove(profile);
+    }
+
+    #[test]
+    fn open_with_partition_emits_sub_profile_token_and_reopen_preserves_it() {
+        let profile = "subprofile-open-profile";
+        let lines = recording_engine(profile);
+        let rect = PhysicalRect {
+            x: 0,
+            y: 0,
+            width: 800,
+            height: 600,
+        };
+        open_with_partition(
+            &OpenRequest::default(),
+            profile,
+            "sp-tab-1",
+            rect,
+            "https://app.example.com/",
+            true,
+            Some(1),
+            Some("subprofile:default:qa-a".into()),
+            || Ok(()),
+        )
+        .expect("opened with sub_profile");
+
+        let expected = EngineCommand::Open {
+            tab: "sp-tab-1".into(),
+            rect: rect.into(),
+            visible: true,
+            url: "https://app.example.com/".into(),
+            sub_profile: Some("subprofile:default:qa-a".into()),
+        }
+        .to_line();
+        assert_eq!(*lines.lock(), vec![expected]);
+
+        // An engine that does not announce `FEATURE_SUB_PROFILES` must fail closed rather than
+        // degrading to shared profile cookies.
+        fake::set_features(
+            profile,
+            &[ferryx_browser_engine_protocol::FEATURE_CDP_SESSIONS],
+        );
+        let err = open_with_partition(
+            &OpenRequest::default(),
+            profile,
+            "sp-tab-legacy",
+            rect,
+            "https://app.example.com/",
+            true,
+            Some(2),
+            Some("subprofile:default:qa-b".into()),
+            || Ok(()),
+        )
+        .expect_err("legacy engine must fail closed for sub-profile open");
+        assert!(matches!(err, BrowserError::UnsupportedProfile(_)), "{err:?}");
+        assert!(!is_cef_tab("sp-tab-legacy"));
+        assert_eq!(lines.lock().len(), 1);
+        fake::remove(profile);
     }
 }

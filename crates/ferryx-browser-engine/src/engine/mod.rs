@@ -14,6 +14,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, Write};
 
+mod adblock;
 mod challenges;
 mod extensions;
 mod import_cookies;
@@ -203,6 +204,9 @@ struct Pane {
     disposition: Option<String>,
     /// The Ferryx tab whose page opened this popup; None for tabs and Chrome-UI windows.
     opener: Option<String>,
+    /// Optional ephemeral sub-profile partition token (`subprofile:<parent>:<slug>`), backed by
+    /// an isolated in-memory [`RequestContext`] cookie jar.
+    sub_profile: Option<String>,
 }
 
 impl Pane {
@@ -222,6 +226,7 @@ impl Pane {
             devtools: None,
             disposition: None,
             opener: None,
+            sub_profile: None,
         }
     }
 }
@@ -284,10 +289,66 @@ thread_local! {
     static PENDING_POPUPS: RefCell<VecDeque<PendingPopup>> = const { RefCell::new(VecDeque::new()) };
     /// The last `appearance` command: the page background new browsers are created with.
     static BACKGROUND: Cell<Option<u32>> = const { Cell::new(None) };
+    /// The last `appearance` color scheme variant, applied to newly created sub-profile contexts.
+    static COLOR_VARIANT: Cell<Option<ColorVariant>> = const { Cell::new(None) };
+    /// Isolated in-memory `RequestContext`s keyed by sub-profile partition token.
+    static SUB_PROFILE_CONTEXTS: RefCell<HashMap<String, RequestContext>> =
+        RefCell::new(HashMap::new());
 }
 
-/// A popup `on_before_popup` let through: its id, disposition token and opener tab.
-type PendingPopup = (i32, Option<&'static str>, Option<String>);
+/// Registers a browser identifier's mapping (used by `osr.rs` and adblock tab tracking).
+fn register_browser_key(id: i32, key: Key) {
+    if let Key::Tab(tab) = key {
+        adblock::register_tab(id, &tab);
+    }
+}
+
+/// Returns (or creates) an isolated in-memory [`RequestContext`] for `partition` so tabs in the
+/// same ephemeral sub-profile share an in-memory cookie jar isolated from the parent profile.
+fn sub_profile_request_context(partition: &str) -> Option<RequestContext> {
+    if partition.is_empty() {
+        return None;
+    }
+    if let Some(existing) = SUB_PROFILE_CONTEXTS.with_borrow(|contexts| contexts.get(partition).cloned())
+    {
+        return Some(existing);
+    }
+    let settings = RequestContextSettings {
+        cache_path: CefString::default(),
+        persist_session_cookies: 0,
+        ..Default::default()
+    };
+    let context = request_context_create_context(Some(&settings), None)?;
+    if let Some(variant) = COLOR_VARIANT.get() {
+        context.set_chrome_color_scheme(variant, 0);
+    }
+    SUB_PROFILE_CONTEXTS
+        .with_borrow_mut(|contexts| contexts.insert(partition.to_string(), context.clone()));
+    Some(context)
+}
+
+/// Drops a sub-profile's in-memory [`RequestContext`] once no open tab or popup references it.
+fn release_unused_sub_profile(partition: &str) {
+    let still_used = TABS.with_borrow(|tabs| {
+        tabs.values()
+            .any(|pane| pane.sub_profile.as_deref() == Some(partition))
+    }) || POPUPS.with_borrow(|popups| {
+        popups
+            .values()
+            .any(|pane| pane.sub_profile.as_deref() == Some(partition))
+    }) || PENDING_POPUPS.with_borrow(|pending| {
+        pending
+            .iter()
+            .any(|(_, _, _, sp)| sp.as_deref() == Some(partition))
+    });
+    if !still_used {
+        SUB_PROFILE_CONTEXTS.with_borrow_mut(|contexts| contexts.remove(partition));
+    }
+}
+
+/// A popup `on_before_popup` let through: its id, disposition token, opener tab, and inherited
+/// sub-profile partition token (so closing the opener never evicts the popup's context).
+type PendingPopup = (i32, Option<&'static str>, Option<String>, Option<String>);
 
 /// The cursor handle `DisplayHandler::on_cursor_change` gets; the bindings name it on Windows
 /// and Linux only.
@@ -383,21 +444,26 @@ fn appearance(dark: bool, system: bool, background: Option<&str>) {
         }
         color
     });
+    let variant = if system {
+        ColorVariant::SYSTEM
+    } else if dark {
+        ColorVariant::DARK
+    } else {
+        ColorVariant::LIGHT
+    };
+    COLOR_VARIANT.set(Some(variant));
     match request_context_get_global_context() {
         Some(context) => {
-            // "system" lets Chrome follow the OS scheme instead of pinning the current one.
-            let variant = if system {
-                ColorVariant::SYSTEM
-            } else if dark {
-                ColorVariant::DARK
-            } else {
-                ColorVariant::LIGHT
-            };
             // 0 (transparent) keeps Chrome's default color in that mode.
             context.set_chrome_color_scheme(variant, 0);
         }
         None => eprintln!("ferryx-engine: appearance: no request context to set the color mode on"),
     }
+    SUB_PROFILE_CONTEXTS.with_borrow(|contexts| {
+        for context in contexts.values() {
+            context.set_chrome_color_scheme(variant, 0);
+        }
+    });
     let Some(color) = color else { return };
     BACKGROUND.set(Some(color));
     let views: Vec<BrowserView> = TABS
@@ -507,14 +573,22 @@ fn key_of(browser: &mut Browser) -> Option<Key> {
 }
 
 /// Reports a window to Ferryx as one the browser opened on its own; Ferryx gives it a tab.
-/// `disposition` is how the page asked for it and `opener` the tab that asked, when a page did.
-fn hold_popup(view: BrowserView, url: &str, disposition: Option<&str>, opener: Option<String>) {
+/// `disposition` is how the page asked for it, `opener` the tab that asked, and `sub_profile`
+/// the opener's isolated cookie partition token when opened from a sub-profile tab.
+fn hold_popup(
+    view: BrowserView,
+    url: &str,
+    disposition: Option<&str>,
+    opener: Option<String>,
+    sub_profile: Option<String>,
+) {
     let id = NEXT_POPUP.get();
     NEXT_POPUP.set(id + 1);
     let mut pane = Pane::new(view.clone(), PaneRect::default(), false);
     pane.url = url.to_string();
     pane.disposition = disposition.map(str::to_string);
     pane.opener = opener;
+    pane.sub_profile = sub_profile;
     POPUPS.with_borrow_mut(|popups| popups.insert(id, pane));
     let mut window_delegate = EngineWindowDelegate::new(RefCell::new(Some(view)), Key::Popup(id));
     window_create_top_level(Some(&mut window_delegate));
@@ -574,7 +648,7 @@ fn rehome(browser: &mut Browser, url: &str) {
         None,
         Some(&mut delegate),
     ) {
-        hold_popup(view, url, None, None);
+        hold_popup(view, url, None, None, None);
     }
 }
 
@@ -596,7 +670,7 @@ fn browser_of(tab: &str) -> Option<Browser> {
     TABS.with_borrow(|tabs| tabs.get(tab).and_then(|pane| pane.surface.browser()))
 }
 
-fn open(tab: String, rect: PaneRect, visible: bool, url: &str) {
+fn open(tab: String, rect: PaneRect, visible: bool, url: &str, sub_profile: Option<String>) {
     if TABS.with_borrow(|tabs| tabs.contains_key(&tab)) {
         return;
     }
@@ -608,9 +682,12 @@ fn open(tab: String, rect: PaneRect, visible: bool, url: &str) {
         return;
     }
     if osr::enabled() {
-        osr::open(tab, rect, visible, url);
+        osr::open(tab, rect, visible, url, sub_profile);
         return;
     }
+    let mut request_context = sub_profile
+        .as_deref()
+        .and_then(sub_profile_request_context);
     let mut client = EngineClient::new();
     let mut delegate = EngineBrowserViewDelegate::new(RuntimeStyle::CHROME);
     let Some(view) = browser_view_create(
@@ -618,36 +695,54 @@ fn open(tab: String, rect: PaneRect, visible: bool, url: &str) {
         Some(&CefString::from(url)),
         Some(&browser_settings()),
         None,
-        None,
+        request_context.as_mut(),
         Some(&mut delegate),
     ) else {
+        if let Some(sp) = sub_profile.as_deref() {
+            release_unused_sub_profile(sp);
+        }
         emit(Event::Closed {
             tab,
             reason: ClosedReason::CreateFailed,
         });
         return;
     };
-    TABS.with_borrow_mut(|tabs| tabs.insert(tab.clone(), Pane::new(view.clone(), rect, visible)));
+    let mut pane = Pane::new(view.clone(), rect, visible);
+    pane.sub_profile = sub_profile;
+    TABS.with_borrow_mut(|tabs| tabs.insert(tab.clone(), pane));
     let mut window_delegate = EngineWindowDelegate::new(RefCell::new(Some(view)), Key::Tab(tab));
     window_create_top_level(Some(&mut window_delegate));
 }
 
 fn adopt(tab: String, popup: u32) {
-    let Some(pane) = POPUPS.with_borrow_mut(|popups| popups.remove(&popup)) else {
+    let Some(mut pane) = POPUPS.with_borrow_mut(|popups| popups.remove(&popup)) else {
         emit(Event::Closed {
             tab,
             reason: ClosedReason::CreateFailed,
         });
         return;
     };
+    if pane.sub_profile.is_none()
+        && let Some(opener_tab) = pane.opener.as_deref()
+    {
+        pane.sub_profile = TABS.with_borrow(|tabs| {
+            tabs.get(opener_tab)
+                .and_then(|opener| opener.sub_profile.clone())
+        });
+    }
     let (url, title, loading) = (pane.url.clone(), pane.title.clone(), pane.loading);
     let loading_url = (!url.is_empty()).then(|| url.clone());
-    if let Some(browser) = pane.surface.browser() {
-        register_browser_key(browser.identifier(), Key::Tab(tab.clone()));
+    let browser_id = pane.surface.browser().map(|b| b.identifier());
+    if let Some(id) = browser_id {
+        register_browser_key(id, Key::Tab(tab.clone()));
     } else {
         unregister_key(&Key::Popup(popup));
     }
     TABS.with_borrow_mut(|tabs| tabs.insert(tab.clone(), pane));
+    if let Some(id) = browser_id {
+        adblock::register_tab(id, &tab);
+        adblock::update_tab_url(id, &url, false);
+    }
     osr::adopt_pane(&tab);
     // What the page reported before Ferryx had a tab for it.
     if !url.is_empty() {
@@ -677,12 +772,18 @@ fn close(tab: &str) {
     // Ferryx closed the tab: requests it held are denied (dropped) and their prompts go.
     permissions::forget_tab(tab);
     challenges::forget_tab(tab);
+    adblock::forget_tab(tab);
     osr::forget_tab(tab);
     PENDING_FOCUS.with_borrow_mut(|pending| pending.remove(tab));
     FOCUS_ON_SHOW.with_borrow_mut(|pending| pending.remove(tab));
     if let Some(pane) = TABS.with_borrow_mut(|tabs| tabs.remove(tab)) {
+        if let Some(sp) = pane.sub_profile.as_deref() {
+            release_unused_sub_profile(sp);
+        }
         if let Some(browser) = pane.surface.browser() {
-            unregister_browser_key(browser.identifier());
+            let id = browser.identifier();
+            unregister_browser_key(id);
+            adblock::forget_browser(id);
             if let Some(host) = browser.host() {
                 host.close_browser(1);
             }
@@ -1102,7 +1203,8 @@ fn execute(command: Command) {
             rect,
             visible,
             url,
-        } => open(tab, rect, visible, &url),
+            sub_profile,
+        } => open(tab, rect, visible, &url, sub_profile),
         Command::Adopt { tab, popup } => adopt(tab, popup),
         Command::Bounds { tab, rect } => {
             with_pane(&Key::Tab(tab.clone()), |pane| {
@@ -1177,7 +1279,10 @@ fn execute(command: Command) {
         } => system::stop_find(&tab, clear_selection),
         Command::Zoom { tab, percent } => system::zoom(&tab, percent),
         Command::Print { tab } => system::print(&tab),
-        Command::PrintPdf { tab, path } => system::print_pdf(&tab, &path),
+        Command::PrintPdf { tab, path } => system::print_pdf(&tab, &path, None),
+        Command::PrintPdfWithOptions { tab, path, options } => {
+            system::print_pdf(&tab, &path, Some(&options))
+        }
         Command::DownloadPath { download, path } => system::download_path(download, &path),
         Command::DownloadControl { download, action } => system::download_control(download, action),
         Command::FileChosen { request, paths } => system::file_chosen(request, &paths),
@@ -1325,6 +1430,12 @@ fn execute(command: Command) {
             request_id,
             command_id,
         } => osr::select_context_menu(&tab, request_id, command_id),
+        Command::AdblockConfig {
+            enabled,
+            blocked_domains,
+            allowed_hosts,
+            exception_domains,
+        } => adblock::configure(enabled, blocked_domains, allowed_hosts, exception_domains),
     }
 }
 
@@ -1894,6 +2005,8 @@ mod tests {
 fn quit() {
     QUITTING.set(true);
     osr::cancel_all_context_menus();
+    adblock::clear_all();
+    SUB_PROFILE_CONTEXTS.with_borrow_mut(HashMap::clear);
     let browsers: Vec<Browser> = TABS
         .with_borrow_mut(|tabs| {
             tabs.drain()
@@ -2224,11 +2337,11 @@ wrap_browser_view_delegate! {
                 let mut window_delegate = EngineWindowDelegate::new(RefCell::new(Some(view)), Key::Free);
                 window_create_top_level(Some(&mut window_delegate));
             } else {
-                let (disposition, opener) = PENDING_POPUPS
+                let (disposition, opener, sub_profile) = PENDING_POPUPS
                     .with_borrow_mut(VecDeque::pop_front)
-                    .map(|(_, disposition, opener)| (disposition, opener))
+                    .map(|(_, disposition, opener, sub_profile)| (disposition, opener, sub_profile))
                     .unwrap_or_default();
-                hold_popup(view, "", disposition, opener);
+                hold_popup(view, "", disposition, opener, sub_profile);
             }
             1
         }
@@ -2268,7 +2381,9 @@ wrap_client! {
         }
 
         fn request_handler(&self) -> Option<RequestHandler> {
-            Some(challenges::EngineRequestHandler::new())
+            Some(adblock::AdblockRequestHandler::new(
+                challenges::EngineRequestHandler::new(),
+            ))
         }
 
         fn download_handler(&self) -> Option<DownloadHandler> {
@@ -2416,6 +2531,8 @@ wrap_display_handler! {
             let Some(key) = key else { return };
             with_pane(&key, |pane| pane.url = url.clone());
             if let Key::Tab(tab) = key {
+                adblock::register_tab(browser.identifier(), &tab);
+                adblock::update_tab_url(browser.identifier(), &url, false);
                 emit(Event::Address { tab, url });
             }
         }
@@ -2477,6 +2594,13 @@ wrap_load_handler! {
             _transition_type: TransitionType,
         ) {
             let (Some(browser), Some(frame)) = (browser, frame) else { return };
+            if frame.is_main() != 0 {
+                let url = CefString::from(&frame.url()).to_string();
+                if let Some(Key::Tab(tab)) = key_of(browser) {
+                    adblock::register_tab(browser.identifier(), &tab);
+                    adblock::update_tab_url(browser.identifier(), &url, true);
+                }
+            }
             challenges::on_load_start(browser, frame);
             system::on_load_start(Some(browser), Some(frame));
         }
@@ -2550,19 +2674,49 @@ wrap_life_span_handler! {
                     if osr::enabled() {
                         osr::prepare_popup(window_info, settings);
                     }
-                    // Ferryx caps popups per opener tab, so it needs to know which tab asked.
-                    let opener = match browser.and_then(key_of) {
-                        Some(Key::Tab(tab)) => Some(tab),
-                        _ => None,
+                    // Ferryx caps popups per opener tab and propagates the opener's sub-profile
+                    // partition token so closing the opener never evicts the popup's context.
+                    let (opener, sub_profile) = match browser.and_then(key_of) {
+                        Some(Key::Tab(tab)) => {
+                            let sp = TABS.with_borrow(|tabs| {
+                                tabs.get(&tab).and_then(|pane| pane.sub_profile.clone())
+                            });
+                            (Some(tab), sp)
+                        }
+                        Some(Key::Popup(id)) => {
+                            let sp = POPUPS.with_borrow(|popups| {
+                                popups.get(&id).and_then(|pane| pane.sub_profile.clone())
+                            });
+                            (None, sp)
+                        }
+                        _ => (None, None),
                     };
-                    PENDING_POPUPS.with_borrow_mut(|pending| pending.push_back((popup_id, disposition, opener)));
+                    PENDING_POPUPS.with_borrow_mut(|pending| {
+                        pending.push_back((popup_id, disposition, opener, sub_profile))
+                    });
                     0
                 }
             }
         }
 
         fn on_before_popup_aborted(&self, _browser: Option<&mut Browser>, popup_id: ::std::os::raw::c_int) {
-            PENDING_POPUPS.with_borrow_mut(|pending| pending.retain(|(id, _, _)| *id != popup_id));
+            let aborted_sub_profiles: Vec<String> = PENDING_POPUPS.with_borrow_mut(|pending| {
+                let mut removed = Vec::new();
+                pending.retain(|(id, _, _, sp)| {
+                    if *id == popup_id {
+                        if let Some(token) = sp {
+                            removed.push(token.clone());
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                });
+                removed
+            });
+            for sp in aborted_sub_profiles {
+                release_unused_sub_profile(&sp);
+            }
         }
 
         fn on_after_created(&self, browser: Option<&mut Browser>) {
@@ -2573,16 +2727,19 @@ wrap_life_span_handler! {
                 return;
             }
             vault::attach(browser);
-            if key_of(browser).is_some() {
+            if let Some(key) = key_of(browser) {
+                if let Key::Tab(tab) = key {
+                    adblock::register_tab(browser.identifier(), &tab);
+                }
                 return;
             }
             // Off screen, a page's popup arrives here (no Views delegate sees it), and Chrome's
             // own UI makes no browsers that would need rehoming.
             if osr::enabled() {
                 if !osr::is_creating()
-                    && let Some((_, disposition, opener)) = PENDING_POPUPS.with_borrow_mut(VecDeque::pop_front)
+                    && let Some((_, disposition, opener, sub_profile)) = PENDING_POPUPS.with_borrow_mut(VecDeque::pop_front)
                 {
-                    osr::hold_popup(browser, disposition, opener);
+                    osr::hold_popup(browser, disposition, opener, sub_profile);
                 }
                 return;
             }
@@ -2596,6 +2753,7 @@ wrap_life_span_handler! {
             if let Some(browser) = browser {
                 osr::forget(browser);
                 challenges::forget_browser(browser);
+                adblock::forget_browser(browser.identifier());
                 vault::detach(browser);
                 STRAYS.with_borrow_mut(|strays| strays.retain(|candidate| candidate.is_same(Some(browser)) == 0));
                 DEVTOOLS.with_borrow_mut(|views| views.retain(|view| !same(view, browser)));
@@ -2603,14 +2761,25 @@ wrap_life_span_handler! {
                 unregister_browser_key(browser.identifier());
                 match key {
                     Some(Key::Tab(tab)) => {
-                        TABS.with_borrow_mut(|tabs| tabs.remove(&tab));
+                        let removed_sp = TABS
+                            .with_borrow_mut(|tabs| tabs.remove(&tab))
+                            .and_then(|pane| pane.sub_profile);
+                        if let Some(sp) = removed_sp.as_deref() {
+                            release_unused_sub_profile(sp);
+                        }
                         permissions::forget_tab(&tab);
                         challenges::forget_tab(&tab);
                         system::forget_tab(&tab);
+                        adblock::forget_tab(&tab);
                         emit(Event::Closed { tab, reason: ClosedReason::Page });
                     }
                     Some(Key::Popup(id)) => {
-                        POPUPS.with_borrow_mut(|popups| popups.remove(&id));
+                        let removed_sp = POPUPS
+                            .with_borrow_mut(|popups| popups.remove(&id))
+                            .and_then(|pane| pane.sub_profile);
+                        if let Some(sp) = removed_sp.as_deref() {
+                            release_unused_sub_profile(sp);
+                        }
                     }
                     Some(Key::Manager) => extensions::on_closed(),
                     _ => {}

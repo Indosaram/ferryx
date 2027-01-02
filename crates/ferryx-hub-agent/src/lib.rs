@@ -26,6 +26,7 @@ pub(crate) use ferryx_hub_sync::sync;
 
 pub mod browser;
 pub mod browser_bridge;
+pub mod browser_exec;
 pub mod harness;
 pub mod mcp;
 pub mod mcp_client;

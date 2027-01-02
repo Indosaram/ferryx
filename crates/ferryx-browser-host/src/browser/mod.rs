@@ -1,3 +1,4 @@
+pub use ferryx_browser::browser::adblock;
 pub mod adoption;
 pub mod agent;
 pub use ferryx_browser::browser::bridge;
@@ -40,8 +41,10 @@ mod remote_service_tests;
 pub use ferryx_browser::browser::security;
 pub use ferryx_browser::browser::sign_in_handoff;
 pub use ferryx_browser::browser::site_permissions;
+pub use ferryx_browser::browser::skills;
 pub mod snapshot_source;
 pub use ferryx_browser::browser::state_cookies;
+pub use ferryx_browser::browser::sub_profiles;
 pub mod sync;
 pub mod system;
 pub mod vault;

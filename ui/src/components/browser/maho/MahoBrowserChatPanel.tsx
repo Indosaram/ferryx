@@ -282,9 +282,15 @@ export type MahoBrowserChatPanelProps = {
   activity: BrowserAgentActivity;
   tabs?: readonly BrowserStoreTab[];
   visible?: boolean;
-  pendingPrompt?: { id: number; text: string; mentions?: string[] } | null;
+  pendingPrompt?: {
+    id: number;
+    text: string;
+    mentions?: string[];
+    source?: "command-bar" | "lasso" | "routine";
+    includePageContext?: boolean;
+  } | null;
   onPendingPromptHandled?: () => void;
-  prefill?: { id: number; text: string } | null;
+  prefill?: { id: number; text: string; source?: "selection" | "lasso" | "routine" } | null;
   onPrefillHandled?: () => void;
   onClose: () => void;
   defaultAgentId?: string | null;
@@ -645,7 +651,14 @@ export function MahoBrowserChatPanel({
       const mentionedTabs = (pendingPrompt.mentions ?? [])
         .map((id) => currentTabs.find((candidate) => candidate.browserId === id))
         .filter((candidate): candidate is BrowserStoreTab => Boolean(candidate));
-      const contexts = await collectPageContexts(currentTab, mentionedTabs, {}, readCtx);
+      const contexts = pendingPrompt.includePageContext === false && mentionedTabs.length === 0
+        ? { active: null, mentions: [] }
+        : await collectPageContexts(
+            currentTab,
+            mentionedTabs,
+            { includeActive: pendingPrompt.includePageContext !== false },
+            readCtx,
+          );
       if (controller.signal.aborted) return;
       const instruction = buildPageAgentInstruction(currentTab, pendingPrompt.text, contexts);
       const isCurrentTabPrivate = Boolean(
