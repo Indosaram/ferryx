@@ -479,6 +479,65 @@ pub struct SupervisorBotAck {
     pub claim_revision: Option<u64>,
 }
 
+/// Capability a relay advertises in its control challenge when it holds push credentials for at
+/// least one provider and answers [`PushAlertSend`] frames on the control channel.
+pub const PUSH_ALERT_CAPABILITY: &str = "push-alert-v1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PushPlatform {
+    Apns,
+    Fcm,
+}
+
+/// Daemon-to-relay request to deliver a sealed phone alert. The relay validates the envelope
+/// shape and size and never logs `token` or `envelope`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub struct PushAlertSend {
+    pub request_id: String,
+    pub platform: PushPlatform,
+    pub token: String,
+    #[serde(default)]
+    pub sandbox: bool,
+    #[serde(default)]
+    pub urgent: bool,
+    pub envelope: serde_json::Value,
+}
+
+impl std::fmt::Debug for PushAlertSend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PushAlertSend")
+            .field("request_id", &self.request_id)
+            .field("platform", &self.platform)
+            .field("token", &"<redacted>")
+            .field("sandbox", &self.sandbox)
+            .field("urgent", &self.urgent)
+            .field("envelope", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PushAlertOutcome {
+    Delivered,
+    Gone,
+    RateLimited,
+    Refused,
+    Unavailable,
+}
+
+/// The relay's one reply to every [`PushAlertSend`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub struct PushAlertAck {
+    pub request_id: String,
+    pub outcome: PushAlertOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SupervisorLeaseOutcome {
@@ -917,6 +976,103 @@ mod tests {
                 "holderMachineId": "mach-a", "expiresInSecs": 0,
                 "released": {"reservedFor": "mach-b", "reservedForLabel": "Laptop B", "reservationExpiresInSecs": 90, "finalCheckpoint": true}}),
         );
+    }
+
+    #[test]
+    fn push_alert_wire_roundtrips_and_redacts_debug() {
+        use serde_json::json;
+        assert_eq!(PUSH_ALERT_CAPABILITY, "push-alert-v1");
+
+        let envelope = json!({
+            "v": 1,
+            "grant": "dev-grant-01",
+            "id": "notif-0001",
+            "kind": "decision",
+            "seq": 42,
+            "structural_key": "decision:sess-abc:tool_approval",
+            "nonce": "AAECAwQFBgcICQoL",
+            "ct": "MbjVKG3m4CJDMnfFb2LR"
+        });
+        let apns_send = PushAlertSend {
+            request_id: "p1".into(),
+            platform: PushPlatform::Apns,
+            token: "deadbeef00112233".into(),
+            sandbox: true,
+            urgent: true,
+            envelope: envelope.clone(),
+        };
+        let debug = format!("{apns_send:?}");
+        assert!(!debug.contains("deadbeef00112233"));
+        assert!(!debug.contains("MbjVKG3m4CJDMnfFb2LR"));
+
+        assert_wire(
+            apns_send,
+            json!({
+                "type": "PushAlertSend",
+                "requestId": "p1",
+                "platform": "apns",
+                "token": "deadbeef00112233",
+                "sandbox": true,
+                "urgent": true,
+                "envelope": envelope
+            }),
+        );
+        assert_wire(
+            PushAlertSend {
+                request_id: "p2".into(),
+                platform: PushPlatform::Fcm,
+                token: "fcm-secret-token".into(),
+                sandbox: false,
+                urgent: false,
+                envelope: json!({"v": 1}),
+            },
+            json!({
+                "type": "PushAlertSend",
+                "requestId": "p2",
+                "platform": "fcm",
+                "token": "fcm-secret-token",
+                "sandbox": false,
+                "urgent": false,
+                "envelope": {"v": 1}
+            }),
+        );
+
+        for (outcome, wire_outcome, code) in [
+            (PushAlertOutcome::Delivered, "delivered", None),
+            (PushAlertOutcome::Gone, "gone", None),
+            (
+                PushAlertOutcome::RateLimited,
+                "rate-limited",
+                Some("RATE_LIMITED"),
+            ),
+            (
+                PushAlertOutcome::Refused,
+                "refused",
+                Some("INVALID_ENVELOPE"),
+            ),
+            (
+                PushAlertOutcome::Unavailable,
+                "unavailable",
+                Some("PUSH_UNAVAILABLE"),
+            ),
+        ] {
+            let mut expected = json!({
+                "type": "PushAlertAck",
+                "requestId": "p1",
+                "outcome": wire_outcome,
+            });
+            if let Some(code) = code {
+                expected["code"] = json!(code);
+            }
+            assert_wire(
+                PushAlertAck {
+                    request_id: "p1".into(),
+                    outcome,
+                    code: code.map(str::to_owned),
+                },
+                expected,
+            );
+        }
     }
 
     /// A v1 frame (no `supervisorId`) parses and leases `default`; a v2 frame names its bot,
