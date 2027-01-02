@@ -101,7 +101,7 @@ describe("ScheduledSendPromptController", () => {
   it("keeps busy true while due.refresh is in flight and blocks duplicate sendNow calls", async () => {
     const sched1 = makeItem("sched-1");
     const fakeDue = createFakeDue([sched1]);
-    let resolveRefresh: (() => void) | null = null;
+    let resolveRefresh: () => void = () => undefined;
     fakeDue.setRefresh(
       () =>
         new Promise<void>((resolve) => {
@@ -126,7 +126,7 @@ describe("ScheduledSendPromptController", () => {
     await controller.sendNow();
     expect(sendScheduledNow).toHaveBeenCalledTimes(1);
 
-    resolveRefresh?.();
+    resolveRefresh();
     await firstSend;
     expect(controller.get().busy).toBe(false);
     controller.dispose();

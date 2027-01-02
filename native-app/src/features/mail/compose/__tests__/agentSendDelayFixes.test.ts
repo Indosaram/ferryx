@@ -3,7 +3,7 @@ import type { SettingsTransport } from "../sendPorts";
 
 describe("AgentSendDelayController", () => {
   it("resets saving to false when load rejects while a select is in flight", async () => {
-    let resolveSet: (() => void) | null = null;
+    let resolveSet: () => void = () => undefined;
     const setAppSetting = jest
       .fn<Promise<void>, [string, string]>()
       .mockImplementationOnce(
@@ -28,7 +28,7 @@ describe("AgentSendDelayController", () => {
     expect(controller.get().loading).toBe(false);
     expect(controller.get().saving).toBe(false);
 
-    resolveSet?.();
+    resolveSet();
     await firstSelect;
 
     const secondResult = await controller.select(20);

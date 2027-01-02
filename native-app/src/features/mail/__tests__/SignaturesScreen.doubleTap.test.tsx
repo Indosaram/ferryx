@@ -1,13 +1,15 @@
 import { act, fireEvent, render, screen } from "@testing-library/react-native";
 import { Text, TextInput } from "react-native";
 
-import { ThemeProvider } from "../../../ui/theme/ThemeProvider";
+import { createMemoryThemeStorage, ThemeProvider } from "../../../ui";
 import type {
   MailSignature,
   RichTextEditorSurfaceProps,
   SignaturesScreenProps,
 } from "../composeTypes";
 import { SignaturesScreen } from "../SignaturesScreen";
+
+const storage = createMemoryThemeStorage();
 
 function TestEditorSurface({ testID, initialHtml, onHtmlChange }: RichTextEditorSurfaceProps) {
   return <TextInput testID={testID} defaultValue={initialHtml} onChangeText={onHtmlChange} />;
@@ -45,7 +47,7 @@ describe("SignaturesScreen synchronous double-tap guards", () => {
     };
 
     await render(
-      <ThemeProvider>
+      <ThemeProvider storage={storage}>
         <SignaturesScreen
           isOffline={false}
           api={api}
@@ -96,7 +98,7 @@ describe("SignaturesScreen synchronous double-tap guards", () => {
     };
 
     await render(
-      <ThemeProvider>
+      <ThemeProvider storage={storage}>
         <SignaturesScreen
           isOffline={false}
           api={api}
