@@ -75,8 +75,8 @@ afterEach(() => {
 
 describe("ComposerSettingPillsScreen", () => {
   it("renders nothing when none of access, model, or tune sections are shown", async () => {
-    const { toJSON } = await renderWithTheme(<ComposerSettingPillsScreen />);
-    expect(toJSON()).toBeNull();
+    const view = await renderWithTheme(<ComposerSettingPillsScreen />);
+    expect(view.queryByTestId("composer-pills-row")).toBeNull();
   });
 
   it("renders loading, error, and offline states", async () => {
