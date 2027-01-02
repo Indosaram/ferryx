@@ -564,8 +564,11 @@ mod tests {
     async fn an_unknown_end_is_not_told_as_an_unconfirmed_start() {
         use ferryx_hub_work::{testkit, Phase};
         let pool = crate::storage::memory().await.unwrap();
-        for (phase, started) in [(Phase::Sending, false), (Phase::Running, true)] {
-            let goal = testkit::admit(&pool, phase.as_str()).await.unwrap().goal_id;
+        for (name, phase, started) in [
+            ("send", Phase::Sending, false),
+            ("run", Phase::Running, true),
+        ] {
+            let goal = testkit::admit(&pool, name).await.unwrap().goal_id;
             let work = testkit::put(&pool, &goal, phase, &[(BlockKind::UnknownSend, None)])
                 .await
                 .unwrap();
