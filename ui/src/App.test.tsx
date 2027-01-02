@@ -1440,6 +1440,50 @@ describe("App project workspace flow", () => {
     expect(native.describeTerminal).toHaveBeenCalledTimes(1);
   });
 
+  it("opens and closes RestartPaneDialog via the terminal.restart keyboard shortcut without letting Cmd+W close underneath", async () => {
+    const provider = { key: "session_id" as const, id: "1908f6de-ef1d-424b-8f89-d66be0db44b5" };
+    native.describeTerminal.mockResolvedValueOnce({
+      sessionId: "backend-agy-toggle",
+      cols: 80,
+      rows: 24,
+      running: true,
+      agentType: "antigravity",
+      providerSession: provider,
+      agentReleased: false,
+    });
+    workspace.storeState.sessions["sess-1"] = {
+      id: "sess-1",
+      cwd: "/repo/main",
+      workspaceId: "orca-lite",
+      backendSessionId: "backend-agy-toggle",
+      agentType: "antigravity",
+      providerSession: provider,
+    } as any;
+    await act(async () => { render(<App />); });
+
+    const chord = { key: "r", code: "KeyR", metaKey: true, shiftKey: true, ctrlKey: false };
+    await act(async () => {
+      fireEvent.keyDown(window, chord);
+    });
+    const dialog = await screen.findByRole("dialog", { name: "Restart pane" });
+    expect(document.activeElement).toBe(within(dialog).getByTestId("restart-pane-resume"));
+
+    // Cmd+W must not close the pane behind an open RestartPaneDialog.
+    await act(async () => {
+      native.closeMenuHandler?.();
+    });
+    expect(workspace.closePane).not.toHaveBeenCalled();
+    expect(workspace.closeTab).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog", { name: "Restart pane" })).toBeTruthy();
+
+    // Pressing the restart shortcut again closes the dialog instead of re-querying.
+    await act(async () => {
+      fireEvent.keyDown(window, chord);
+    });
+    expect(screen.queryByRole("dialog", { name: "Restart pane" })).toBeNull();
+    expect(native.describeTerminal).toHaveBeenCalledTimes(1);
+  });
+
   it("routes the native Cmd+T menu accelerator through the normal new-terminal callback", async () => {
     render(<App />);
 

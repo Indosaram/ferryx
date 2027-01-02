@@ -3319,6 +3319,11 @@ function WorkspaceApp({
   );
 
   const restartFocusedPane = useCallback((targetTabId?: string) => {
+    if (!targetTabId && restartPaneRequestRef.current) {
+      setRestartPaneRequest(null);
+      return;
+    }
+    if (!targetTabId && pendingCloseRef.current) return;
     if (!targetTabId && (activityModeRef.current === "mail" || activityModeRef.current === "remoteDesktop")) return;
     const current = stateRef.current;
     const tabId = targetTabId ?? current.layout.activeTabId;
@@ -4391,6 +4396,8 @@ function WorkspaceApp({
     canResume: boolean;
     resumeStartup: SpawnTerminalRequest["startup"] | null;
   } | null>(null);
+  const restartPaneRequestRef = useRef(restartPaneRequest);
+  restartPaneRequestRef.current = restartPaneRequest;
   const [isSidebarOpen, setIsSidebarOpen] = useState(loadSidebarOpen);
   // The Activity Bar's mode: the rail is always visible, so this (not the drawer width) decides what
   // the main area shows. Persisted per window under `ferryx.activity.mode`.
@@ -4566,6 +4573,8 @@ function WorkspaceApp({
     liveSessionCount: number;
     runningAgentCount: number;
   } | null>(null);
+  const pendingCloseRef = useRef(pendingClose);
+  pendingCloseRef.current = pendingClose;
   const [worktreeStatuses, setWorktreeStatuses] = useState<Record<string, DirtyState | undefined>>({});
   // The agent chosen in the Add Worktree dialog for a worktree created in a non-active project
   // starts once the project switch lands the pending worktree.
@@ -5871,6 +5880,7 @@ function WorkspaceApp({
   );
 
   const handleCloseActiveSurface = useCallback(() => {
+    if (pendingCloseRef.current || restartPaneRequestRef.current) return;
     if (activeRemoteHostRef.current || activityModeRef.current === "mail" || activityModeRef.current === "remoteDesktop") return;
     const currentState = stateRef.current;
     const activeTabId = currentState.layout.activeTabId;

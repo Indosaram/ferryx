@@ -1,5 +1,6 @@
-import { useEffect } from "react";
+import { useEffect, useRef, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { inUseElsewhereCopy } from "../lib/recoveryReasonCopy";
+import { useModalDialog } from "./useModalDialog";
 
 type ConfirmCloseKind = "pane" | "tab" | "batch";
 
@@ -14,6 +15,9 @@ type ConfirmCloseTabDialogProps = {
   onCancel: () => void;
   onConfirm: () => void;
 };
+
+const BUTTON_FOCUS_RING =
+  "focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2 focus:ring-offset-popover";
 
 function titleFor(kind: ConfirmCloseKind): string {
   if (kind === "pane") return "Close pane";
@@ -55,15 +59,57 @@ export function ConfirmCloseTabDialog({
   onConfirm,
 }: ConfirmCloseTabDialogProps) {
   const title = titleFor(kind);
+  const { dialogRef } = useModalDialog({ onEscape: onCancel });
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  const confirmRef = useRef<HTMLButtonElement>(null);
+
   useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+    confirmRef.current?.focus({ preventScroll: true });
+  }, []);
+
+  const handleKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.defaultPrevented || event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    const buttons = [cancelRef.current, confirmRef.current].filter(
+      (button): button is HTMLButtonElement => button !== null,
+    );
+    if (buttons.length === 0) return;
+    const currentIndex = buttons.findIndex((button) => button === document.activeElement);
+
+    if ((!event.shiftKey && (event.key === "ArrowRight" || event.key === "ArrowDown")) || (event.key === "Tab" && !event.shiftKey)) {
       event.preventDefault();
-      onCancel();
-    };
-    window.addEventListener("keydown", onKeyDown, true);
-    return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [onCancel]);
+      event.stopPropagation();
+      const nextIndex = currentIndex >= 0 ? (currentIndex + 1) % buttons.length : buttons.length - 1;
+      buttons[nextIndex]?.focus({ preventScroll: true });
+      return;
+    }
+    if ((!event.shiftKey && (event.key === "ArrowLeft" || event.key === "ArrowUp")) || (event.key === "Tab" && event.shiftKey)) {
+      event.preventDefault();
+      event.stopPropagation();
+      const prevIndex = currentIndex >= 0 ? (currentIndex - 1 + buttons.length) % buttons.length : 0;
+      buttons[prevIndex]?.focus({ preventScroll: true });
+      return;
+    }
+    if (!event.shiftKey && event.key === "Home") {
+      event.preventDefault();
+      event.stopPropagation();
+      buttons[0]?.focus({ preventScroll: true });
+      return;
+    }
+    if (!event.shiftKey && event.key === "End") {
+      event.preventDefault();
+      event.stopPropagation();
+      buttons[buttons.length - 1]?.focus({ preventScroll: true });
+      return;
+    }
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.repeat) return;
+      const target = currentIndex >= 0 ? buttons[currentIndex] : confirmRef.current;
+      target?.click();
+    }
+  };
 
   const subject = kind === "batch"
     ? `${tabCount === 1 ? "1 tab" : `${tabCount} tabs`} next to “${tabLabel}”`
@@ -72,21 +118,33 @@ export function ConfirmCloseTabDialog({
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm" onMouseDown={onCancel}>
       <div
+        ref={dialogRef}
         role="dialog"
         aria-modal="true"
         aria-label={title}
         className="w-full max-w-md animate-enter overflow-hidden rounded-xl border border-border bg-popover shadow-elevation-4"
         onMouseDown={(event) => event.stopPropagation()}
+        onKeyDown={handleKeyDown}
       >
         <header className="border-b border-border px-4 py-3 text-sm font-semibold text-foreground">{title}</header>
         <div className="selectable space-y-4 p-4 text-xs">
           <p className="text-muted-foreground">Close {subject}? Its terminal or browser session will be released.</p>
           <TerminationNotice liveSessionCount={liveSessionCount} activeAgentCount={activeAgentCount} />
           <div className="flex justify-end gap-2">
-            <button type="button" onClick={onCancel} className="rounded-md px-3 py-2 text-muted-foreground hover:bg-accent hover:text-foreground">
+            <button
+              ref={cancelRef}
+              type="button"
+              onClick={onCancel}
+              className={`rounded-md px-3 py-2 text-muted-foreground hover:bg-accent hover:text-foreground ${BUTTON_FOCUS_RING}`}
+            >
               Cancel
             </button>
-            <button type="button" onClick={onConfirm} className="rounded-md bg-destructive px-3 py-2 font-semibold text-destructive-foreground">
+            <button
+              ref={confirmRef}
+              type="button"
+              onClick={onConfirm}
+              className={`rounded-md bg-destructive px-3 py-2 font-semibold text-destructive-foreground ${BUTTON_FOCUS_RING}`}
+            >
               {title}
             </button>
           </div>

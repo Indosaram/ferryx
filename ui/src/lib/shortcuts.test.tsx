@@ -681,8 +681,8 @@ describe("shortcut registry", () => {
     expect(commands.get("browser.showHistory")?.keepsFocus).toBeFalsy();
   });
 
-  it("toggles the palette once while its chord is held, and still repeats tab stepping", () => {
-    const handlers = { "commandPalette.open": vi.fn(), "tab.next": vi.fn() };
+  it("toggles the palette and pane restart once while their chords are held, and still repeats tab stepping", () => {
+    const handlers = { "commandPalette.open": vi.fn(), "terminal.restart": vi.fn(), "tab.next": vi.fn() };
     renderHook(() => useShortcuts(handlers, { isMac: true }));
 
     fireEvent.keyDown(window, { key: "k", code: "KeyK", metaKey: true });
@@ -690,6 +690,19 @@ describe("shortcut registry", () => {
     window.dispatchEvent(repeated);
     expect(repeated.defaultPrevented).toBe(true);
     expect(handlers["commandPalette.open"]).toHaveBeenCalledOnce();
+
+    fireEvent.keyDown(window, { key: "r", code: "KeyR", metaKey: true, shiftKey: true });
+    const repeatedRestart = new KeyboardEvent("keydown", {
+      key: "r",
+      code: "KeyR",
+      metaKey: true,
+      shiftKey: true,
+      repeat: true,
+      cancelable: true,
+    });
+    window.dispatchEvent(repeatedRestart);
+    expect(repeatedRestart.defaultPrevented).toBe(true);
+    expect(handlers["terminal.restart"]).toHaveBeenCalledOnce();
 
     fireEvent.keyDown(window, { key: "Tab", code: "Tab", ctrlKey: true });
     fireEvent.keyDown(window, { key: "Tab", code: "Tab", ctrlKey: true, repeat: true });
