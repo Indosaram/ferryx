@@ -60,7 +60,7 @@ test("disposing while refresh awaits entitlement does not issue a new computers 
   const callsBefore = computers.mock.calls.length;
   const pending = roster.refresh();
   roster.dispose();
-  resolveEntitlement({ status: "active" });
+  resolveEntitlement({ plan: "pro", status: "active" });
   await pending;
   await settle();
   expect(computers.mock.calls.length).toBe(callsBefore);
@@ -75,7 +75,7 @@ test("signing out while refresh awaits entitlement resets refreshing and ignores
   setSession(null);
   expect(roster.state().refreshing).toBe(false);
   const callsAfterSignOut = computers.mock.calls.length;
-  resolveEntitlement({ status: "active" });
+  resolveEntitlement({ plan: "pro", status: "active" });
   await pending;
   await settle();
   expect(computers.mock.calls.length).toBe(callsAfterSignOut);
