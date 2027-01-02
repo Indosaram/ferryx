@@ -7,3 +7,4 @@ pub mod ipc_reference_chat;
 pub mod mirror;
 pub mod protocol;
 pub mod reference_chat;
+pub mod structured_pane;

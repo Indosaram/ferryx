@@ -58,6 +58,13 @@ import { chatBindingNotice, chatBindingOf, isStandbyBackendSessionId, type ChatB
 import { formatPaneDebugInfo } from "../lib/paneDebugInfo";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { agentDisplayNameForType } from "../lib/agentTitle";
+import type {
+  DropToPtyDescriptor,
+  MidThreadSwitchRequest,
+  PaneExecutionMode,
+  StructuredTurnSummaryInput,
+  StructuredTurnUsage,
+} from "../lib/paneExecutionMode";
 import type { ComposerHarnessChoices } from "../remote/chat/composer/composerTypes";
 import { useShortcutOverrides, useShortcutPreset } from "../lib/shortcutOverrides";
 import { isMacShortcutPlatform, shortcutLabel } from "../lib/shortcuts";
@@ -249,6 +256,18 @@ export type RenderChatPaneArgs = {
   continuationHeld?: boolean;
   /** The other agents this chat's model picker can start beside it. */
   harnessChoices?: ComposerHarnessChoices;
+  /** Optional pane execution mode (`pty` default when absent). */
+  executionMode?: PaneExecutionMode;
+  /** Updates this pane's execution mode metadata (`pty` <-> `structured`). */
+  onExecutionModeChange?: (mode: PaneExecutionMode) => void;
+  /** Called when the user confirms a mid-thread harness/model switch in structured mode. */
+  onMidThreadSwitch?: (request: MidThreadSwitchRequest) => void | Promise<void>;
+  /** Called on one-click "Drop to raw terminal" with the resolved PTY resume/handoff descriptor. */
+  onDropToRawTerminal?: (descriptor: DropToPtyDescriptor) => void;
+  /** Optional cumulative structured session token/cost usage for the header pill. */
+  structuredUsage?: StructuredTurnUsage | null;
+  /** Optional recent turn excerpts used to seed the mid-thread handoff summary preview. */
+  structuredRecentTurns?: readonly StructuredTurnSummaryInput[];
 };
 
 export type RenderChatPane = (args: RenderChatPaneArgs) => React.ReactNode;
@@ -271,6 +290,7 @@ type PaneChatProps = {
   /** Open an external link from a chat turn or PR pill. */
   onOpenChatExternal?: (url: string) => void;
   onSetPaneView?: (tabId: string, leafId: string, view: PaneView) => void;
+  onSetSessionExecutionMode?: (sessionId: string, mode: PaneExecutionMode) => void;
   /** Supplied by the owner of the chat pane. Without it no pane enters chat view. */
   renderChatPane?: RenderChatPane;
   /** Opens/splits an agent chat pane beside a browser pane ("Ask Agent" in unified browser header). */
@@ -424,6 +444,7 @@ export function TerminalSplitView({
   onOpenChatFile,
   onOpenChatExternal,
   onSetPaneView,
+  onSetSessionExecutionMode,
   renderChatPane,
   onAskBrowserAgent,
   defaultAgentId,
@@ -755,6 +776,7 @@ export function TerminalSplitView({
     onOpenChatFile,
     onOpenChatExternal,
     onSetPaneView,
+    onSetSessionExecutionMode,
     renderChatPane,
     onAskBrowserAgent,
     defaultAgentId,
@@ -1095,6 +1117,7 @@ function TabGroupView({
   onOpenChatFile,
   onOpenChatExternal,
   onSetPaneView,
+  onSetSessionExecutionMode,
   renderChatPane,
   onAskBrowserAgent,
   defaultAgentId,
@@ -1398,6 +1421,7 @@ function TabGroupView({
                     onOpenChatFile={onOpenChatFile}
                     onOpenChatExternal={onOpenChatExternal}
                     onSetPaneView={onSetPaneView}
+                    onSetSessionExecutionMode={onSetSessionExecutionMode}
                     renderChatPane={renderChatPane}
                     agents={agents}
                     onSplitChat={onSplitChat}
@@ -1630,6 +1654,7 @@ function arePaneRendererPropsEqual(prev: PaneRendererProps, next: PaneRendererPr
     Boolean(prev.onCloseSearch) !== Boolean(next.onCloseSearch) ||
     Boolean(prev.renderChatPane) !== Boolean(next.renderChatPane) ||
     Boolean(prev.onSetPaneView) !== Boolean(next.onSetPaneView) ||
+    Boolean(prev.onSetSessionExecutionMode) !== Boolean(next.onSetSessionExecutionMode) ||
     prev.agents !== next.agents ||
     Boolean(prev.onSplitChat) !== Boolean(next.onSplitChat) ||
     Boolean(prev.onReconnectAgentSession) !== Boolean(next.onReconnectAgentSession) ||
@@ -1724,6 +1749,7 @@ const PaneRenderer = React.memo(function PaneBranch(props: PaneRendererProps) {
         onOpenChatFile={props.onOpenChatFile}
         onOpenChatExternal={props.onOpenChatExternal}
         onSetPaneView={props.onSetPaneView}
+        onSetSessionExecutionMode={props.onSetSessionExecutionMode}
         renderChatPane={props.renderChatPane}
         agents={props.agents}
         onSplitChat={props.onSplitChat}
@@ -1868,6 +1894,7 @@ function arePaneLeafPropsEqual(prev: PaneLeafViewProps, next: PaneLeafViewProps)
     Boolean(prev.renderChatPane) === Boolean(next.renderChatPane) &&
     Boolean(prev.onAskBrowserAgent) === Boolean(next.onAskBrowserAgent) &&
     Boolean(prev.onSetPaneView) === Boolean(next.onSetPaneView) &&
+    Boolean(prev.onSetSessionExecutionMode) === Boolean(next.onSetSessionExecutionMode) &&
     prev.agents === next.agents &&
     Boolean(prev.onSplitChat) === Boolean(next.onSplitChat) &&
     Boolean(prev.onReconnectAgentSession) === Boolean(next.onReconnectAgentSession) &&
@@ -1932,6 +1959,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
   onOpenChatFile,
   onOpenChatExternal,
   onSetPaneView,
+  onSetSessionExecutionMode,
   renderChatPane,
   agents,
   onSplitChat,
@@ -2813,6 +2841,10 @@ const PaneLeafView = React.memo(function PaneLeafView({
                         onContinueInNewPane: continuation ? continueInNewPane : undefined,
                         continuationHeld,
                         harnessChoices: chatHarnesses,
+                        executionMode: session.executionMode,
+                        onExecutionModeChange: onSetSessionExecutionMode
+                          ? (mode) => onSetSessionExecutionMode(session.id, mode)
+                          : undefined,
                       })}
                     </div>
                   ) : null}

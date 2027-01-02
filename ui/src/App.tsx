@@ -2026,6 +2026,7 @@ function WorkspaceApp({
     setTabPinned,
     focusPane,
     setPaneView,
+    setSessionExecutionMode,
     togglePaneExpanded,
     setPaneRatio,
     setTabGroupRatio,
@@ -9466,6 +9467,7 @@ function WorkspaceApp({
             onSplitChat={chatLaunchAvailable ? handleSplitChat : undefined}
             onAskBrowserAgent={chatLaunchAvailable ? handleAskBrowserAgent : undefined}
             onSetPaneView={handleSetPaneView}
+            onSetSessionExecutionMode={setSessionExecutionMode}
             chatViewAvailable={chatLaunchAvailable}
             chatRemoteProject={isRemoteProject(activeProject)}
             remoteHostLabel={activeProjectHostLabel}
