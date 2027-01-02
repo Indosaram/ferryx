@@ -99,7 +99,7 @@ describe("BrowserSection installed cookie import", () => {
     });
   });
 
-  it("surfaces structured reason and actionable message when importInstalledBrowserCookies rejects with keychain-denied", async () => {
+  it("surfaces actionable message when importInstalledBrowserCookies rejects with keychain-denied", async () => {
     vi.mocked(browserTauri.importInstalledBrowserCookies).mockRejectedValueOnce({
       code: "BROWSER_COOKIE_IMPORT_FAILED",
       message: "keychain-denied: Keychain access for Chrome Safe Storage failed",
@@ -112,15 +112,16 @@ describe("BrowserSection installed cookie import", () => {
     fireEvent.click(chromeButtons[0]);
 
     await waitFor(() => {
-      expect(
-        screen.getByText(
-          "Cookie import failed: keychain-denied: Allow Keychain access in the macOS prompt to import cookies.",
-        ),
-      ).toBeInTheDocument();
+      const alert = screen.getByRole("alert");
+      expect(alert.querySelector("span")).toHaveTextContent(
+        "Allow Keychain access in the macOS prompt to import cookies.",
+      );
+      expect(alert.querySelector("span")).not.toHaveTextContent("keychain-denied");
+      expect(screen.getByTestId("error-detail")).toHaveTextContent("BROWSER_COOKIE_IMPORT_FAILED");
     });
   });
 
-  it("surfaces structured reason and actionable message when importInstalledBrowserCookies rejects with no-tab", async () => {
+  it("surfaces actionable message when importInstalledBrowserCookies rejects with no-tab", async () => {
     vi.mocked(browserTauri.importInstalledBrowserCookies).mockRejectedValueOnce({
       code: "BROWSER_COOKIE_IMPORT_FAILED",
       message: "open a browser tab using the default profile before importing cookies",
@@ -133,11 +134,11 @@ describe("BrowserSection installed cookie import", () => {
     fireEvent.click(chromeButtons[0]);
 
     await waitFor(() => {
-      expect(
-        screen.getByText(
-          "Cookie import failed: no-tab: Open a browser tab using this profile before importing cookies.",
-        ),
-      ).toBeInTheDocument();
+      const alert = screen.getByRole("alert");
+      expect(alert.querySelector("span")).toHaveTextContent(
+        "Open a browser tab using this profile before importing cookies.",
+      );
+      expect(alert.querySelector("span")).not.toHaveTextContent("no-tab");
     });
   });
 
@@ -153,9 +154,10 @@ describe("BrowserSection installed cookie import", () => {
     fireEvent.click(chromeButtons[0]);
 
     await waitFor(() => {
-      expect(screen.getByText("Cookie import failed: Cookies could not be imported.")).toBeInTheDocument();
+      const alert = screen.getByRole("alert");
+      expect(alert.querySelector("span")).toHaveTextContent("Cookies could not be imported.");
+      expect(alert.querySelector("span")).not.toHaveTextContent("BROWSER_COOKIE_IMPORT_FAILED");
     });
-    expect(screen.queryByText(/BROWSER_COOKIE_IMPORT_FAILED/)).toBeNull();
   });
 
   it("falls back to readable text when error payload is empty or null", async () => {
@@ -167,7 +169,8 @@ describe("BrowserSection installed cookie import", () => {
     fireEvent.click(chromeButtons[0]);
 
     await waitFor(() => {
-      expect(screen.getByText("Cookie import failed: Something went wrong.")).toBeInTheDocument();
+      const alert = screen.getByRole("alert");
+      expect(alert.querySelector("span")).toHaveTextContent("Couldn't import cookies. Something went wrong.");
     });
     expect(screen.queryByText(/UNKNOWN_ERROR/)).toBeNull();
   });
@@ -203,7 +206,7 @@ describe("BrowserSection installed cookie import", () => {
     await waitFor(() => {
       expect(
         screen.getByText(
-          "Imported 12 cookies (3 skipped) - app-bound-key-refused (0x8004A007): Chrome refused to release its app-bound cookies to Ferryx, so those were skipped; sign in again on the sites that need them.",
+          "Imported 12 cookies (3 skipped) - Chrome refused to release its app-bound cookies to Ferryx, so those were skipped; sign in again on the sites that need them.",
         ),
       ).toBeInTheDocument();
     });
@@ -303,7 +306,7 @@ describe("BrowserSection review fixes", () => {
     fireEvent.click(screen.getByRole("button", { name: "Confirm delete profile Work" }));
     await waitFor(() => {
       expect(screen.getByLabelText("Profile name work")).toBeInTheDocument();
-      expect(screen.getByRole("alert")).toHaveTextContent(/Delete profile data \(work\) failed/i);
+      expect(screen.getByRole("alert").querySelector("span")).toHaveTextContent(/Couldn't delete profile data \(work\)\./);
     });
   });
 

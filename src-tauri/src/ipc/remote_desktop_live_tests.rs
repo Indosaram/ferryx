@@ -251,6 +251,7 @@ fn remote_desktop_session_streams_frames_end_to_end() {
             service: PairedHostService::open(client_dir.clone()),
             host_id: "rd-live-e2e".to_owned(),
             generation: crate::scoped_contracts::Epoch(0),
+            share: None,
             on_route: None,
         },
         bridge_stopped,

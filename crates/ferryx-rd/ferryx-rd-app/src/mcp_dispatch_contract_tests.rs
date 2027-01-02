@@ -179,3 +179,90 @@ fn every_advertised_tool_has_a_successful_dispatch_contract() {
         }
     }
 }
+
+fn call(backend: &Arc<RecordedBackend>, name: &str, arguments: Value) -> Value {
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}});
+    let response = handle_mcp_message(
+        &request.to_string(),
+        backend.clone(),
+        &mut InputStateTracker::default(),
+        &mut (0.0, 0.0),
+    )
+    .unwrap();
+    serde_json::from_str(&response).unwrap()
+}
+
+#[test]
+fn rejected_calls_carry_a_reason_and_next() {
+    let backend = Arc::new(RecordedBackend {
+        accepted: Mutex::new(Vec::new()),
+        fail_on: None,
+    });
+    for (name, arguments, reason) in [
+        (
+            "remote_key_press",
+            json!({"key":"NoSuchKey"}),
+            "unknown_key",
+        ),
+        ("remote_hotkey", json!({"keys":[]}), "empty_hotkey"),
+        (
+            "remote_type_text",
+            json!({"text":"a".repeat(2049)}),
+            "action_too_large",
+        ),
+        ("remote_key_press", json!({}), "invalid_request"),
+        ("remote_no_such_tool", json!({}), "unknown_tool"),
+    ] {
+        let response = call(&backend, name, arguments);
+        let error = &response["error"];
+        assert_eq!(error["code"], -32602, "{response}");
+        assert!(error["message"].is_string(), "{response}");
+        assert_eq!(error["data"]["reason"], reason);
+        assert!(
+            !error["data"]["next"].as_array().unwrap().is_empty(),
+            "{response}"
+        );
+        assert!(error["data"].get("applied").is_none(), "{response}");
+    }
+    assert!(backend.accepted.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn failed_typing_reports_reason_and_applied_on_both_entry_points() {
+    // "ab" is four key events and the Hangul that follows is the first to fail.
+    let arguments = json!({"text":"ab한","delay_ms":0});
+    let backend = Arc::new(RecordedBackend {
+        accepted: Mutex::new(Vec::new()),
+        fail_on: Some(InputEventType::UnicodeChar),
+    });
+    let blocking = call(&backend, "remote_type_text", arguments.clone());
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"remote_type_text","arguments":arguments}});
+    let cancellable = dispatch::handle_mcp_message_cancellable(
+        &request.to_string(),
+        backend,
+        &mut InputStateTracker::default(),
+        &mut (0.0, 0.0),
+    )
+    .await
+    .unwrap();
+    let cancellable: Value = serde_json::from_str(&cancellable).unwrap();
+    for response in [blocking, cancellable] {
+        let result = &response["result"];
+        assert_eq!(result["isError"], true, "{response}");
+        assert_eq!(result["content"][0]["text"], "fixture transmission failure");
+        assert_eq!(result["data"]["reason"], "backend_error");
+        assert_eq!(result["data"]["applied"], 4);
+        let next = result["data"]["next"].as_array().unwrap();
+        assert!(
+            next.last()
+                .unwrap()
+                .as_str()
+                .unwrap()
+                .contains("character 2 "),
+            "{response}"
+        );
+        let text: Value =
+            serde_json::from_str(result["content"][1]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(text, result["data"]);
+    }
+}

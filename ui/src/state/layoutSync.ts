@@ -1472,6 +1472,8 @@ export type LayoutSyncLoop = {
   localChanged: () => void;
   /** The owner's session list changed: a pane in it may still need a tab. */
   panesChanged: () => void;
+  /** Breaks a parked long-poll and reads the document fresh without an `after` revision. */
+  readAgain: () => void;
   /** Publishes now; resolves once this publish settled. */
   flush: () => Promise<void>;
   revision: () => number;
@@ -1486,6 +1488,8 @@ export type LayoutSyncLoop = {
    * hand-over waits for this, but not without a bound, before it reads `memory`.
    */
   settled: () => Promise<void>;
+  /** True while the loop has not read the document yet and the owner has not refused it permanently. */
+  isAwaitingRead: () => boolean;
 };
 
 /** Which session each leaf of a document names. */
@@ -2038,10 +2042,16 @@ export function mergeLayouts({
     // Also where the owner puts that session, under whatever id it has now.
     .flatMap(({ leafId, session }) => [...(SHARED_LEAF_IDS.has(leafId) ? [] : [leafId]), `${OWNER_PANE_PREFIX}${session}`])
     .filter((id) => !mineLeafIds.has(id)));
+  // A browser, file or other non-session pane has no session id: when this window had its leaf and it is gone here,
+  // it stays closed even if another desktop moved that leaf to another tab.
+  const closedPaneLeafIds = new Set([...hadLeaves.values()]
+    .filter((leaf) => Boolean(leaf.paneKind) && !SHARED_LEAF_IDS.has(leaf.leafId) && !mineLeafIds.has(leaf.leafId))
+    .map((leaf) => leaf.leafId));
   // One that is still here was not closed, whatever id the document has for it: its session can have had
   // another place before, and the owner gave it a new id since.
   const closedHere = (key: string, leaf: SharedLeaf) => !mineLeaves.has(key)
     && ((contested.has(key) ? won : hadLeaves).has(key) || closedSessions.has(sessionOf(leaf))
+      || (Boolean(leaf.paneKind) && closedPaneLeafIds.has(leaf.leafId))
       || (closedLeafIds.has(leaf.leafId) && !hadLeaves.has(key) && Boolean(sessionOf(leaf)) && !hadSessions.has(sessionOf(leaf))));
 
   /** This window's leaf where it says more than the document's: a change here, or a missing id. */
@@ -2090,7 +2100,9 @@ export function mergeLayouts({
       || (leaf.paneKind ? !theirLeafIds.has(leaf.leafId)
         : sessionOf(leaf) === sessionOf(known) && !theirSessions.has(sessionOf(leaf))))) continue;
     if (nameless(leaf)) held.add(key);
-    else if (leaf.paneKind) added.add(key);
+    else if (leaf.paneKind) {
+      if (!stayingLeafIds.has(leaf.leafId)) added.add(key);
+    }
     else {
       const session = sessionOf(leaf);
       if (placedByWindow.has(session) || (baseSessions.has(session) && !theirSessions.has(session))) continue;
@@ -2887,6 +2899,8 @@ export function createLayoutSyncLoop({
   // The document may have changed in any way since, so the first read asks for whatever it is, as
   // does the one after a document that could not be judged.
   let unread = true;
+  /** Set by `readAgain()` and cleared only when a fresh read (`after === null`) is sent. */
+  let freshReadDue = false;
 
   type Rebased = {
     merged: MergedLayout;
@@ -3490,18 +3504,34 @@ export function createLayoutSyncLoop({
   async function pollOnce(): Promise<"news" | "same" | "unjudged" | "late"> {
     const held = known;
     // An edit waits for this answer while the owner is out of reach, so that is no long poll.
-    const after = unread || !isReached ? null : held?.revision ?? null;
+    const fresh = unread || freshReadDue || !isReached || held === null;
+    const after = fresh ? null : held.revision;
+    if (freshReadDue) {
+      freshReadDue = false;
+      unread = true;
+    }
     let doc: SharedLayout | "again" | null;
     try {
-      doc = await Promise.race([transport.get(after), new Promise<"again">((resolve) => { readAgain = () => resolve("again"); })]);
-      readAgain = null;
-      if (doc === "again") {
-        unread = true;
-        return "unjudged";
+      const request = transport.get(after);
+      if (after === null) {
+        // A fresh read is never dropped; if readAgain() fires while it is out, freshReadDue stays
+        // set so one more fresh read runs after this one finishes.
+        doc = await request;
+      } else {
+        // Only a parked long-poll is broken; silence any late rejection so it does not surface
+        // unhandled errors.
+        request.catch(() => {});
+        doc = await Promise.race([request, new Promise<"again">((resolve) => { readAgain = () => resolve("again"); })]);
+        readAgain = null;
+        if (doc === "again") {
+          unread = true;
+          return "unjudged";
+        }
       }
     } catch (error) {
-      if (!stopped) fail(error);
+      readAgain = null;
       if (isOwnerUnreached(error)) isReached = false;
+      if (!stopped) fail(error);
       missedPanes = true;
       return "unjudged";
     }
@@ -3566,7 +3596,7 @@ export function createLayoutSyncLoop({
       // bounded pause keeps a broken transport from spinning.
       const outcome = await pollOnce();
       // Read again at once, it may say nothing new: the next read waits for news at the owner.
-      let isWaiting = outcome !== "news" && outcome !== "late" && !(wasLate && outcome === "same");
+      let isWaiting = !freshReadDue && outcome !== "news" && outcome !== "late" && !(wasLate && outcome === "same");
       wasLate = outcome === "late";
       while (isWaiting && !stopped) {
         await pause();
@@ -3612,12 +3642,20 @@ export function createLayoutSyncLoop({
     stop() {
       stopped = true;
       clearWaits();
+      readAgain?.();
       paused?.();
     },
     localChanged,
     panesChanged,
+    readAgain() {
+      if (stopped) return;
+      freshReadDue = true;
+      readAgain?.();
+      paused?.();
+    },
     flush,
     revision: () => known?.revision ?? 0,
     memory,
+    isAwaitingRead: () => known === null && (!isReached || !failing.has("document")),
   };
 }

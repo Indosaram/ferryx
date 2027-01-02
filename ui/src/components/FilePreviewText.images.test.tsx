@@ -44,10 +44,12 @@ describe("desktop document images", () => {
     expect(invoke).not.toHaveBeenCalled();
   });
 
-  it("shows why a request failed", async () => {
+  it("shows a plain fallback instead of raw request error text", async () => {
     vi.mocked(invoke).mockRejectedValue({ message: "not referenced" });
     render(<Images handle="one" src="a.png" />);
-    expect(await screen.findByTestId("document-image-error")).toHaveTextContent("not referenced");
+    const errorEl = await screen.findByTestId("document-image-error");
+    expect(errorEl).toHaveTextContent(/Image unavailable/);
+    expect(errorEl).not.toHaveTextContent("not referenced");
   });
 
   it("revokes the old URL on a new document and never paints it again", async () => {

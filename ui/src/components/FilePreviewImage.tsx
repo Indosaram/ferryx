@@ -29,6 +29,7 @@ import { cn } from "../lib/cn";
 import { copyPreviewImageToClipboard, formatPreviewBytes, rasterizeElementToPngBase64 } from "../lib/filePreviewExtras";
 import { FILE_PREVIEW_ZOOM } from "../lib/filePreviewTypes";
 import type { FilePreviewImageProps } from "../lib/filePreviewTypes";
+import { toastError } from "../lib/toastError";
 
 /**
  * Bounded read-only image viewport.
@@ -297,8 +298,8 @@ export function FilePreviewImage({
       setCopiedImage(true);
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => setCopiedImage(false), 1500);
-    } catch {
-      toast.error("Could not copy image to clipboard.");
+    } catch (error) {
+      toastError(error, "Could not copy image to clipboard.");
     }
   }, [payload.handle, payload.mediaType]);
 
@@ -563,10 +564,11 @@ export function FilePreviewImage({
         data-testid="file-preview-image-unsupported"
         className="flex h-full w-full flex-col items-center justify-center gap-3 bg-background p-6 text-center"
       >
-        <p className="text-sm font-medium text-foreground">This image format cannot be previewed</p>
+        <p className="text-sm font-medium text-foreground">
+          This image format cannot be previewed
+        </p>
         <p className="max-w-sm text-xs text-muted-foreground">
-          {payload.displayName} ({formatPreviewBytes(payload.byteLength)}) is not one of the supported PNG, JPEG, GIF or
-          WebP images. Open it externally to view it.
+          {`${payload.displayName} (${formatPreviewBytes(payload.byteLength)}) is not one of the supported PNG, JPEG, GIF or WebP images. Open it externally to view it.`}
         </p>
         <div className="flex items-center gap-2">
           <ActionButton label="Open externally" icon={<ExternalLink className="size-3.5" />} onClick={onExternalOpen} />

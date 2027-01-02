@@ -419,11 +419,12 @@ describe("sshHosts library and useSshHosts hook", () => {
         def.reject(new Error("Network IPC failure"));
       });
 
-      expect(screen.getByTestId("error-1")).toHaveTextContent("Network IPC failure");
+      expect(screen.getByTestId("error-1")).toHaveTextContent("Couldn't load your SSH computers.");
+      expect(screen.getByTestId("error-1")).not.toHaveTextContent("Network IPC failure");
       expect(screen.getByTestId("loading-1")).toHaveTextContent("idle");
     });
 
-    it("surfaces the message from structured IPC error objects instead of [object Object]", async () => {
+    it("surfaces a plain sentence from structured IPC error objects instead of raw message or [object Object]", async () => {
       const def = deferred<SshHost[]>();
       invokeMock.mockReturnValueOnce(def.promise);
 
@@ -439,7 +440,8 @@ describe("sshHosts library and useSshHosts hook", () => {
         });
       });
 
-      expect(screen.getByTestId("error-1")).toHaveTextContent("failed to write ssh store");
+      expect(screen.getByTestId("error-1")).toHaveTextContent("Couldn't load your SSH computers.");
+      expect(screen.getByTestId("error-1")).not.toHaveTextContent("failed to write ssh store");
       expect(screen.getByTestId("error-1")).not.toHaveTextContent("[object Object]");
     });
 

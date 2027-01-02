@@ -104,7 +104,10 @@ it.each([
   const hook = renderHook(() => useInactiveProjectWorktrees([project], "local", [], services));
   await act(async () => {});
   expect(isMachineOffline(sshMachineKey("build"))).toBe(isOffline);
-  expect(worktreeListingFailureStore.getState()["ssh:build"]).toBe(failure.message);
+  expect(worktreeListingFailureStore.getState()["ssh:build"]).toBe(
+    "Couldn't load worktrees. Something went wrong. Try again.",
+  );
+  expect(worktreeListingFailureStore.getState()["ssh:build"]).not.toContain(failure.message);
 
   await act(async () => { wake(); });
   expect(services.listWorktrees).toHaveBeenCalledTimes(2);

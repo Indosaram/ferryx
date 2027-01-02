@@ -10,6 +10,7 @@ import {
   MoreHorizontal,
   RotateCcw,
 } from "lucide-react";
+import { ErrorNote } from "./ui/ErrorNote";
 import { toast } from "./ui/sonner";
 
 import type { BrowserPaneDragHandleProps } from "./BrowserToolbar";
@@ -39,8 +40,9 @@ import { getFilePreview, retainFilePreview, subscribeFilePreviews } from "../lib
 import type { FilePreviewOpenRequest, FilePreviewSource, RemotePreviewOrigin } from "../lib/filePreviewTypes";
 import { filePreviewErrorReason } from "../lib/filePreviewTypes";
 import { failureHeadline } from "../lib/filePreviewFailureCopy";
-import { extractIpcErrorMessage } from "../lib/sshHosts";
 import { remoteFileFetchErrorMessage } from "../lib/terminalLinkTarget";
+import { toastError } from "../lib/toastError";
+import { errorDetail, plainError, type PlainError } from "../lib/userFacingError";
 import { openPermissionsSystemSettings, revealPath } from "../lib/tauri";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { handleContextMenuKeyDown, openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from "../lib/contextMenu";
@@ -61,6 +63,21 @@ function revealFileLabel(): string {
 
 function fileBaseName(path: string): string {
   return path.split(/[\\/]/).pop() || path;
+}
+
+function toastRemoteOrIpcError(error: unknown, lead: string): void {
+  const specific = remoteFileFetchErrorMessage(error);
+  if (specific) {
+    const detail = errorDetail(error);
+    toast.error(
+      specific,
+      detail
+        ? { action: { label: "Copy details", onClick: () => void copyTextToClipboard(detail) } }
+        : undefined,
+    );
+    return;
+  }
+  toastError(error, lead);
 }
 
 export type FilePreviewPaneProps = {
@@ -184,7 +201,7 @@ function FilePreviewPaneBody({
   const [structuredState, setStructuredState] = useState<
     | { status: "idle" }
     | { status: "loading" }
-    | { status: "ready"; payload: FilePreviewStructuredPayload; loadingEntry?: boolean; entryError?: string | null }
+    | { status: "ready"; payload: FilePreviewStructuredPayload; loadingEntry?: boolean; entryError?: PlainError | null }
     | { status: "failed" }
   >({ status: "idle" });
 
@@ -299,7 +316,10 @@ function FilePreviewPaneBody({
               ? {
                   ...prev,
                   loadingEntry: false,
-                  entryError: extractIpcErrorMessage(err, "Could not preview archive entry."),
+                  entryError: plainError(
+                    err,
+                    "Couldn't preview this archive entry.",
+                  ),
                 }
               : prev,
           );
@@ -426,7 +446,7 @@ function FilePreviewPaneBody({
             label: revealFileLabel(),
             onClick: () => {
               void revealPath(localPath).catch((err) => {
-                toast.error(extractIpcErrorMessage(err, "Could not reveal file."));
+                toastError(err, "Couldn't reveal the file.");
               });
             },
           }
@@ -445,7 +465,7 @@ function FilePreviewPaneBody({
         notifyDownloadSaved(result.localPath, result.remotePath, false);
       }
     } catch (error) {
-      toast.error(remoteFileFetchErrorMessage(error) ?? extractIpcErrorMessage(error, "Could not download the remote file."));
+      toastRemoteOrIpcError(error, "Couldn't download the remote file.");
     } finally {
       setIsDownloading(false);
     }
@@ -460,7 +480,7 @@ function FilePreviewPaneBody({
     try {
       chosenPath = await pickSaveAsPath(defaultName);
     } catch (error) {
-      toast.error(extractIpcErrorMessage(error, "Could not open save dialog."));
+      toastError(error, "Couldn't open the save dialog.");
       return;
     }
     if (!chosenPath) return;
@@ -471,7 +491,7 @@ function FilePreviewPaneBody({
         notifyDownloadSaved(result.localPath, result.remotePath, true);
       }
     } catch (error) {
-      toast.error(remoteFileFetchErrorMessage(error) ?? extractIpcErrorMessage(error, "Could not save the remote file."));
+      toastRemoteOrIpcError(error, "Couldn't save the remote file.");
     } finally {
       setIsDownloading(false);
     }
@@ -491,7 +511,7 @@ function FilePreviewPaneBody({
           setLoadedForPath(resolvedLocalPath);
         })
         .catch((error) => {
-          toast.error(extractIpcErrorMessage(error, "Could not open the file."));
+          toastError(error, "Couldn't load apps for this file.");
           setAppsData({ apps: [], supportsChooser: false });
           setLoadedForPath(resolvedLocalPath);
         })
@@ -507,7 +527,7 @@ function FilePreviewPaneBody({
       try {
         await openWithApp(resolvedLocalPath, appId);
       } catch (error) {
-        toast.error(extractIpcErrorMessage(error, "Could not open the file."));
+        toastError(error, "Couldn't open the file.");
       }
     },
     [resolvedLocalPath],
@@ -521,7 +541,7 @@ function FilePreviewPaneBody({
     try {
       await controller.openExternal();
     } catch (error) {
-      toast.error(remoteFileFetchErrorMessage(error) ?? extractIpcErrorMessage(error, "Could not open the file."));
+      toastRemoteOrIpcError(error, "Couldn't open the file.");
     } finally {
       openingExternalRef.current = false;
       setIsOpeningExternal(false);
@@ -535,7 +555,7 @@ function FilePreviewPaneBody({
     try {
       await printCurrentWebview(root);
     } catch (error) {
-      toast.error(extractIpcErrorMessage(error, "Could not print preview."));
+      toastError(error, "Couldn't print the preview.");
     }
   }, []);
 
@@ -569,13 +589,13 @@ function FilePreviewPaneBody({
             void copyTextToClipboard(displayPath).then(
               (ok) => {
                 if (ok) toast.success("Path copied to clipboard");
-                else toast.error("Failed to copy to clipboard");
+                else toast.error("Couldn't copy the path to the clipboard.");
               },
-              () => toast.error("Failed to copy to clipboard"),
+              (error) => toastError(error, "Couldn't copy the path to the clipboard."),
             );
           } else if (id === "reveal") {
             void revealPath(resolvedLocalPath).catch((error) => {
-              toast.error(extractIpcErrorMessage(error, "Could not reveal file."));
+              toastError(error, "Couldn't reveal the file.");
             });
           } else if (id === "download") {
             void handleDownloadRemote();
@@ -934,7 +954,10 @@ function FilePreviewPaneBody({
         <p role="status" className="px-3 py-1 text-[12px] text-muted-foreground">Refreshing remote file...</p>
       )}
       {state.status === "ready" && state.refreshFailure && (
-        <p role="alert" className="selectable px-3 py-2 text-[12px] text-foreground">{state.refreshFailure.message}</p>
+        <ErrorNote
+          error={{ text: state.refreshFailure.message, detail: state.refreshErrorDetail ?? null }}
+          className="selectable px-3 py-2 text-[12px] text-foreground"
+        />
       )}
       <div
         className="min-h-0 flex-1 overflow-hidden"
@@ -1002,13 +1025,30 @@ function FilePreviewPaneBody({
             visible={visible}
           />
         ) : state.status === "failed" ? (
+          (() => {
+            const headline = failureHeadline(state.failure.reason);
+            const showMessage = Boolean(state.failure.message) && state.failure.message !== headline;
+            const detail = state.errorDetail ?? null;
+            return (
           <div
             data-testid="file-preview-failure"
             data-reason={state.failure.reason ?? "unknown"}
             className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center"
           >
-            <p className="text-[13px] font-semibold text-foreground">{failureHeadline(state.failure.reason)}</p>
-            <p className="selectable max-w-prose break-words text-[11px] text-muted-foreground">{state.failure.message}</p>
+            {showMessage ? (
+              <>
+                <p className="text-[13px] font-semibold text-foreground">{headline}</p>
+                <ErrorNote
+                  error={{ text: state.failure.message, detail }}
+                  className="selectable max-w-prose text-[11px] text-muted-foreground"
+                />
+              </>
+            ) : (
+              <ErrorNote
+                error={{ text: headline, detail }}
+                className="selectable max-w-prose text-[13px] font-semibold text-foreground"
+              />
+            )}
             {state.failure.details?.fullDiskAccessRequired === true ? (
               <div data-testid="file-preview-fda-explainer" className="flex max-w-prose flex-col items-center gap-2 rounded-md border border-border bg-muted/20 px-4 py-3">
                 <p className="text-[12px] text-foreground">
@@ -1088,6 +1128,8 @@ function FilePreviewPaneBody({
               </button>
             </div>
           </div>
+            );
+          })()
         ) : state.status === "loading" ? (
           <div data-testid="file-preview-loading" className="flex h-full items-center justify-center text-[12px] text-muted-foreground">
             Opening preview…

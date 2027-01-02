@@ -708,7 +708,8 @@ mod tests {
                 .publish(name, b"BEFORE_CURSOR".to_vec())
                 .expect("publish before")
                 .sequence;
-            hub.publish(name, b"DELTA_SUFFIX".to_vec()).expect("publish suffix");
+            hub.publish(name, b"DELTA_SUFFIX".to_vec())
+                .expect("publish suffix");
             // Controller disconnect restores desktop geometry with no output at the new size.
             hub.record_resize(name, 80, 24);
             let attachment = attach(&hub, name, Some(before));
@@ -735,7 +736,8 @@ mod tests {
         hub.publish("gap-sizes", format!("\r\x1b[K\r{PROMPT}").into_bytes());
         hub.record_resize("gap-sizes", 101, 31);
         hub.publish_gap("gap-sizes").expect("publish gap");
-        hub.publish("gap-sizes", b"AFTER_GAP".to_vec()).expect("publish after gap");
+        hub.publish("gap-sizes", b"AFTER_GAP".to_vec())
+            .expect("publish after gap");
         let attachment = attach(&hub, "gap-sizes", Some(0));
         assert!(attachment.snapshot.value.gap.is_some());
         // Rendered replays end with the formatter's closing SGR reset, which draws nothing.
@@ -773,7 +775,8 @@ mod tests {
         }
         big.record_resize("gap-sizes-big", 80, 24);
         big.publish_gap("gap-sizes-big").expect("publish big gap");
-        big.publish("gap-sizes-big", b"AFTER_GAP_BIG".to_vec()).expect("publish after big gap");
+        big.publish("gap-sizes-big", b"AFTER_GAP_BIG".to_vec())
+            .expect("publish after big gap");
         let attachment = attach(&big, "gap-sizes-big", Some(0));
         assert!(attachment.snapshot.value.gap.is_some());
         assert!(attachment.deferred.is_some());
@@ -827,7 +830,10 @@ mod tests {
         hub.record_resize("delta-one", 45, 20);
         let line = "b".repeat(60);
         let at_45 = hub
-            .publish("delta-one", format!("{line}\r\x1b[A\x1b[K{line}").into_bytes())
+            .publish(
+                "delta-one",
+                format!("{line}\r\x1b[A\x1b[K{line}").into_bytes(),
+            )
             .unwrap();
         hub.record_resize("delta-one", 80, 24);
 

@@ -408,7 +408,7 @@ describe("useMailClient", () => {
 
     expect(result.current.authRecoveryError).toEqual({
       emailId: "email-1",
-      message: "core error: Auth error: [AUTHENTICATIONFAILED] Invalid credentials",
+      message: "Failed to load email. You were signed out. Sign in again to continue.",
     });
     expect(onError).not.toHaveBeenCalled();
   });

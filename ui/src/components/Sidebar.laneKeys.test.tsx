@@ -294,6 +294,82 @@ describe("Sidebar drag in a mixed-machine group", () => {
     expect(ladderRows()).toEqual(domRows());
     expect(ladderRows()).toEqual(["daemon:piratetalk|/home/indo/piratetalk"]);
   });
+
+  it("moves whole machine blocks cleanly when showWorktrees is false and sends SSH managed worktrees with ssh: scoped keys", async () => {
+    localStorage.setItem("ferryx.sidebar.showWorktrees", "false");
+    const reorder = vi.fn(async () => undefined);
+    setLaneLifecycleTransport({
+      read: vi.fn(async () => ({ sections: [], revision: 1 })),
+      reorder,
+      importOrder: vi.fn(async () => false),
+      write: vi.fn(async () => { throw new Error("Unexpected lifecycle write"); }),
+      writePinTabs: vi.fn(async () => { throw new Error("Unexpected pin write"); }),
+    });
+
+    const remote = "git@github.com:acme/ferryx.git";
+    const sshProjects: RegisteredProject[] = [
+      { workspaceId: "ferryx", repoRoot: "/local/ferryx", gitRoot: "/local/ferryx", gitRemote: remote },
+      {
+        workspaceId: "ssh:box:ferryx",
+        repoRoot: "/remote/ferryx",
+        gitRoot: "/remote/ferryx",
+        gitRemote: remote,
+        target: { kind: "ssh", hostId: "box" },
+      },
+    ];
+    const localRoot: Worktree = {
+      path: "/local/ferryx", head: "a", branch: "main", bare: false, detached: false, locked: null, prunable: null,
+    };
+    const localManaged: Worktree = {
+      path: "/local/ferryx/.ferryx-worktrees/ferryx/feat", head: "b", branch: "ferryx/ferryx/feat",
+      bare: false, detached: false, locked: null, prunable: null,
+    };
+    const sshRoot: Worktree = {
+      workspaceId: "ssh:box:ferryx", path: "/remote/ferryx", head: "c", branch: "main",
+      bare: false, detached: false, locked: null, prunable: null,
+    };
+    const sshManaged: Worktree = {
+      workspaceId: "ssh:box:ferryx", path: "/remote/ferryx/.ferryx-worktrees/ferryx/feat",
+      head: "d", branch: "ferryx/ferryx/feat", bare: false, detached: false, locked: null, prunable: null,
+    };
+
+    const initialKeys = [
+      "p:ferryx/local/ferryx",
+      "w:ferryx/feat",
+      "p:ssh:box:ferryx/remote/ferryx",
+      "w:ssh:box:ferryx/feat",
+    ];
+    render(
+      <Sidebar
+        projects={sshProjects}
+        activeProjectId="ferryx"
+        worktrees={[localRoot, localManaged]}
+        inactiveProjectWorktrees={{ "ssh:box:ferryx": [sshRoot, sshManaged] }}
+        agents={[]}
+        activePath=""
+        laneOrder={{ ferryx: initialKeys }}
+        onSelectWorktree={vi.fn()}
+        onCreateWorktree={vi.fn()}
+      />,
+    );
+
+    // Drag SSH block root onto Local block root while showWorktrees=false:
+    // Both SSH rows move as one block before both Local rows, and SSH's managed worktree keeps
+    // its distinct `w:ssh:box:ferryx/feat` key rather than colliding with `w:ferryx/feat`.
+    const active: DragData = { type: "sidebar-worktree", workspaceId: "ferryx", worktreePath: sshRoot.path, rowWorkspaceId: "ssh:box:ferryx" };
+    const over: DragData = { type: "sidebar-worktree", workspaceId: "ferryx", worktreePath: localRoot.path };
+    await act(async () => {
+      dndHarness.props!.onDragStart!({ active: { data: { current: active } } });
+      dndHarness.props!.onDragEnd!({ active: { data: { current: active } }, over: { data: { current: over } } });
+    });
+
+    expect(reorder).toHaveBeenCalledExactlyOnceWith("ferryx", [
+      "p:ssh:box:ferryx/remote/ferryx",
+      "w:ssh:box:ferryx/feat",
+      "p:ferryx/local/ferryx",
+      "w:ferryx/feat",
+    ]);
+  });
 });
 
 const AIR_KEY = `${AIR_MACHINE}/ferryx`;

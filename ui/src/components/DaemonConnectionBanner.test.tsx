@@ -38,69 +38,58 @@ describe("DaemonConnectionBanner", () => {
     expect(DAEMON_CONNECTION_COPY.DAEMON_UNAVAILABLE).toBeUndefined();
   });
 
-  it.each(["DAEMON_BUSY", "HOST_UNAVAILABLE", "DAEMON_RETIRING", "DAEMON_DETACH_UNAVAILABLE"])(
-    "renders specific copy for %s instead of the raw message",
+  it.each(["HOST_UNAVAILABLE", "DAEMON_BUSY", "DAEMON_RETIRING"])(
+    "renders only a compact reconnecting status row for %s in both variants",
     (code) => {
-      render(<DaemonConnectionBanner error={{ code, message: "raw backend text" }} onRetry={vi.fn()} />);
+      for (const variant of ["banner", "toast"] as const) {
+        cleanup();
+        render(
+          <DaemonConnectionBanner
+            variant={variant}
+            error={{ code, message: "raw backend text" }}
+            onRetry={vi.fn()}
+            onDismiss={vi.fn()}
+          />,
+        );
 
-      expect(screen.getByText(DAEMON_CONNECTION_COPY[code].title)).toBeInTheDocument();
-      expect(screen.getByText(DAEMON_CONNECTION_COPY[code].body)).toBeInTheDocument();
-      expect(screen.queryByText("raw backend text")).toBeNull();
-      expect(screen.getByText(code)).toBeInTheDocument();
+        const banner = screen.getByTestId("daemon-connection-banner");
+        expect(banner).toHaveAttribute("role", "status");
+        expect(screen.getByText("Reconnecting…")).toBeInTheDocument();
+        expect(screen.queryByRole("alert")).toBeNull();
+        expect(screen.queryByTestId("daemon-connection-retry")).toBeNull();
+        expect(screen.queryByText("raw backend text")).toBeNull();
+        expect(screen.queryByText(code)).toBeNull();
+        expect(screen.queryByText(DAEMON_CONNECTION_COPY[code])).toBeNull();
+      }
     },
   );
 
-  it("renders HOST_UNAVAILABLE error correctly", () => {
-    const error: ProjectConnectionError = {
-      code: "HOST_UNAVAILABLE",
-      message: "Socket connection refused",
-    };
-    const onRetry = vi.fn();
+  it.each([
+    "DAEMON_DETACH_UNAVAILABLE",
+    "DAEMON_ACCESS_DENIED",
+    "DAEMON_PROTOCOL_MISMATCH",
+    "DAEMON_UPGRADE_REQUIRED",
+  ])(
+    "renders one plain sentence for %s and keeps the code behind Details",
+    (code) => {
+      const onRetry = vi.fn();
+      render(<DaemonConnectionBanner error={{ code, message: "raw backend text" }} onRetry={onRetry} />);
 
-    render(<DaemonConnectionBanner error={error} onRetry={onRetry} />);
+      expect(screen.getByRole("alert")).toBeInTheDocument();
+      expect(screen.getByText(DAEMON_CONNECTION_COPY[code])).toBeInTheDocument();
 
-    expect(screen.getByRole("alert")).toBeInTheDocument();
-    expect(screen.getByTestId("daemon-connection-banner")).toBeInTheDocument();
-    expect(
-      screen.getByText("Ferryx can't reach its background service")
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText(
-        "Your saved tabs and panes are kept. Retry, or quit and reopen Ferryx if this keeps happening."
-      )
-    ).toBeInTheDocument();
-    expect(screen.getByText("HOST_UNAVAILABLE")).toBeInTheDocument();
+      const detail = screen.getByTestId("error-detail");
+      expect(detail).toHaveTextContent(`${code}: raw backend text`);
+      expect(detail.closest("details")).not.toHaveAttribute("open");
+      expect(screen.queryByText(code)).toBeNull();
 
-    const retryBtn = screen.getByTestId("daemon-connection-retry");
-    expect(retryBtn).toBeInTheDocument();
-    fireEvent.click(retryBtn);
-    expect(onRetry).toHaveBeenCalledTimes(1);
-  });
+      const retryBtn = screen.getByTestId("daemon-connection-retry");
+      fireEvent.click(retryBtn);
+      expect(onRetry).toHaveBeenCalledTimes(1);
+    },
+  );
 
-  it("renders DAEMON_PROTOCOL_MISMATCH error correctly", () => {
-    const error: ProjectConnectionError = {
-      code: "DAEMON_PROTOCOL_MISMATCH",
-      message: "Protocol version 4 does not match expected 5",
-    };
-    const onRetry = vi.fn();
-
-    render(<DaemonConnectionBanner error={error} onRetry={onRetry} />);
-
-    expect(screen.getByRole("alert")).toBeInTheDocument();
-    expect(
-      screen.getByText(
-        "The background service is from a different Ferryx version"
-      )
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText(
-        "Running terminals are kept. Quit and reopen Ferryx to finish the update."
-      )
-    ).toBeInTheDocument();
-    expect(screen.getByText("DAEMON_PROTOCOL_MISMATCH")).toBeInTheDocument();
-  });
-
-  it("renders generic/other error code with error.message as body", () => {
+  it("renders generic/other error code with a plain sentence and hides raw details behind Details", () => {
     const error: ProjectConnectionError = {
       code: "PROJECT_NOT_FOUND",
       message: "The requested project path does not exist on disk.",
@@ -110,11 +99,11 @@ describe("DaemonConnectionBanner", () => {
     render(<DaemonConnectionBanner error={error} onRetry={onRetry} />);
 
     expect(screen.getByRole("alert")).toBeInTheDocument();
-    expect(screen.getByText("Couldn't open this project")).toBeInTheDocument();
-    expect(
-      screen.getByText("The requested project path does not exist on disk.")
-    ).toBeInTheDocument();
-    expect(screen.getByText("PROJECT_NOT_FOUND")).toBeInTheDocument();
+    expect(screen.getByText("Couldn't open this project. Something went wrong. Try again.")).toBeInTheDocument();
+
+    const detail = screen.getByTestId("error-detail");
+    expect(detail).toHaveTextContent("PROJECT_NOT_FOUND: The requested project path does not exist on disk.");
+    expect(detail.closest("details")).not.toHaveAttribute("open");
 
     const retryBtn = screen.getByTestId("daemon-connection-retry");
     fireEvent.click(retryBtn);

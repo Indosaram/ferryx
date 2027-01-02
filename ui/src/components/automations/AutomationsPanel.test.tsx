@@ -269,7 +269,8 @@ describe("AutomationsPanel", () => {
 
     const history = screen.getByTestId("cron-run-history");
     expect(within(history).getAllByTestId("cron-run-entry")).toHaveLength(2);
-    expect(within(history).getByText("git fetch timed out")).toBeInTheDocument();
+    expect(within(history).getByRole("alert")).toHaveTextContent("This run failed.");
+    expect(within(history).getByTestId("error-detail")).toHaveTextContent("git fetch timed out");
 
     fireEvent.click(within(jobRow).getByRole("button", { name: "Pause Nightly Triage" }));
     await waitFor(() => {
@@ -320,9 +321,9 @@ describe("AutomationsPanel", () => {
     fireEvent.click(within(jobRow).getByRole("button", { name: "Trigger Nightly Triage" }));
 
     await waitFor(() => {
-      expect(within(screen.getByTestId("cron-job-row")).getByRole("alert")).toHaveTextContent(
-        "hub trigger exploded",
-      );
+      const alert = within(screen.getByTestId("cron-job-row")).getByRole("alert");
+      expect(alert).toHaveTextContent("Couldn't run this job.");
+      expect(within(alert).getByTestId("error-detail")).toHaveTextContent("hub trigger exploded");
     });
 
     const updatedRow = screen.getByTestId("cron-job-row");
@@ -360,9 +361,9 @@ describe("AutomationsPanel", () => {
     fireEvent.click(within(jobRow).getByRole("button", { name: "Trigger Nightly Triage" }));
 
     await waitFor(() => {
-      expect(within(screen.getByTestId("cron-job-row")).getByRole("alert")).toHaveTextContent(
-        "cron runner offline",
-      );
+      const alert = within(screen.getByTestId("cron-job-row")).getByRole("alert");
+      expect(alert).toHaveTextContent("Couldn't run this job.");
+      expect(within(alert).getByTestId("error-detail")).toHaveTextContent("cron runner offline");
     });
 
     const updatedRow = screen.getByTestId("cron-job-row");

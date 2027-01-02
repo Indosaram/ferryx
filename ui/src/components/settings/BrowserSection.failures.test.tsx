@@ -58,19 +58,20 @@ describe("BrowserSection failure handling", () => {
     fireEvent.click(focusBtn);
 
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("Focus failed: This tab is no longer open.");
-    expect(alert).not.toHaveTextContent("BROWSER_NOT_FOUND");
+    expect(alert.querySelector("span")).toHaveTextContent("Couldn't focus that browser tab. This tab is no longer open.");
+    expect(alert.querySelector("span")).not.toHaveTextContent("BROWSER_NOT_FOUND");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("BROWSER_NOT_FOUND");
   });
 
   it("keeps one action's failure when another action succeeds", async () => {
     vi.mocked(listBrowsers).mockRejectedValueOnce({ code: "INTERNAL_ERROR", message: "boom" });
     render(<BrowserSection />);
-    expect(await screen.findByTestId("browser-settings-error")).toHaveTextContent("List browser tabs failed");
+    expect(await screen.findByTestId("browser-settings-error")).toHaveTextContent("Couldn't list browser tabs.");
 
     fireEvent.click(screen.getByRole("switch", { name: "Remember browsing history" }));
     await waitFor(() => expect(library.clearAllBrowserHistory).toHaveBeenCalledTimes(1));
     await act(async () => {});
-    expect(screen.getByTestId("browser-settings-error")).toHaveTextContent("List browser tabs failed");
+    expect(screen.getByTestId("browser-settings-error")).toHaveTextContent("Couldn't list browser tabs.");
   });
 
   it("shows an error alert when resetting settings fails to apply zoom to open tabs", async () => {
@@ -82,6 +83,10 @@ describe("BrowserSection failure handling", () => {
     fireEvent.click(resetBtn);
 
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("could not be applied to every open tab: zoom refused");
+    expect(alert.querySelector("span")).toHaveTextContent(
+      "Settings were reset, but the default zoom could not be applied to every open tab.",
+    );
+    expect(alert.querySelector("span")).not.toHaveTextContent("zoom refused");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("zoom refused");
   });
 });

@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { toast } from "sonner";
+import { toastError } from "./toastError";
 
 import {
   isBuiltInBrowserProfileId,
@@ -132,7 +133,7 @@ export function startBrowserRegistryBridge(
     fetchDeviceNames: fetchSyncDeviceDirectory,
   };
   const onRefusal = options.onRefusal ?? ((refusal: BrowserRegistryRefusal) => {
-    toast.error(refusal.message);
+    toastError(refusal, "Couldn't sync the browser change.");
   });
   const onRemoteTabClosed = (entry: BrowserArchiveEntry, liveBrowserId?: string) => {
     if (liveBrowserId) {

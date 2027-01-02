@@ -329,7 +329,8 @@ describe("WorktreeDeleteDialog", () => {
 
     screen.getByText("orca/ws-main/feature");
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Delete worktree and branch" })); });
-    screen.getByText("GIT_ERROR");
+    expect(screen.getByRole("alert")).toHaveTextContent("Couldn't delete this worktree.");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("GIT_ERROR");
     expect(screen.queryByRole("button", { name: "Archive unmerged worktree" })).not.toBeInTheDocument();
   });
 
@@ -553,7 +554,8 @@ describe("WorktreeDeleteDialog", () => {
     await act(async () => {
       pendingDeletes[0]!.reject({ code: "GIT_ERROR", message: "delete failed", details: {} });
     });
-    screen.getByText("GIT_ERROR");
+    expect(screen.getByRole("alert")).toHaveTextContent("Couldn't delete this worktree.");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("GIT_ERROR");
 
     await act(async () => { fireEvent.click(deleteButton); });
     expect(native.deleteWorktree).toHaveBeenCalledTimes(2);
@@ -596,7 +598,8 @@ describe("WorktreeDeleteDialog", () => {
       failDelete({ code: "GIT_ERROR", message: "delete failed", details: {} });
       await pendingDelete.catch(() => undefined);
     });
-    screen.getByText("GIT_ERROR");
+    expect(screen.getByRole("alert")).toHaveTextContent("Couldn't delete this worktree.");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("GIT_ERROR");
     expect(onDeleted).not.toHaveBeenCalled();
     expect(screen.getByRole("button", { name: "Close delete dialog" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled();
@@ -685,7 +688,8 @@ describe("WorktreeDeleteDialog", () => {
 
     const notice = await screen.findByTestId("worktree-delete-preview-error");
     expect(notice).toHaveAttribute("data-error-kind", "remote-git-status");
-    expect(notice).toHaveTextContent("SSH_UNAVAILABLE");
+    expect(notice).toHaveTextContent("Couldn't reach the remote computer over SSH.");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("SSH_UNAVAILABLE");
     // No merge row at all: unknown state must not read as clean, let alone merged.
     expect(screen.queryByText("Merge state")).not.toBeInTheDocument();
     expect(screen.queryByText("Merged")).not.toBeInTheDocument();

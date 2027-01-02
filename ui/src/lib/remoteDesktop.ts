@@ -3,6 +3,7 @@ import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { toIpcError } from "./tauri";
 import type { StructuredIpcError } from "./types";
+import { userFacingError } from "./userFacingError";
 
 /** Remote desktop (ferryx-rd) bridge. Every command exists only in builds with the
  * `remote-desktop` feature except `cmd_rd_supported`, which callers check first. */
@@ -101,8 +102,13 @@ export type RdDisplayModes = {
   modes: RdDisplayMode[];
 };
 
+/** Who may send input. At most one viewer owns it; `ownerId` is null while nobody does. */
+export type RdControlOwner = { ownerId: string | null; isYou: boolean };
+
 export type RdSessionMeta = {
   route: string;
+  /** Named reason for `route` (a fallback or an upgrade); absent from a backend that gives none. */
+  routeReason?: string | null;
   hostName: string;
   hostOs?: "macos" | "windows" | "linux" | null;
   displays: RdDisplayInfo[];
@@ -123,6 +129,8 @@ export type RdSessionMeta = {
   inputAllowed?: boolean;
   /** The host cannot inject input at all, so allowing it there would change nothing. */
   inputUnavailable?: boolean;
+  /** The host's latest `ControlOwnerChanged`; null or missing when it never sent one. */
+  controlOwner?: RdControlOwner | null;
   audioAvailable: boolean;
   audioMuted: boolean;
   displayModes: RdDisplayModes[];
@@ -297,6 +305,8 @@ export type RdConnectOptions = {
   viewportHeight?: number;
   audioMuted?: boolean;
   audioVolume?: number;
+  /** The joined share to open, in place of this device's own Machine grant. */
+  shareGrantId?: string;
 };
 export type RdStreamOptionsUpdate = {
   playoutMode?: RdPlayoutMode;
@@ -509,6 +519,13 @@ export function uint8ArrayToBlob(bytes: Uint8Array, type: string): Blob {
   return new Blob([part], { type });
 }
 
+function parseControlOwner(value: unknown): RdControlOwner | null {
+  if (!value || typeof value !== "object") return null;
+  const { ownerId, isYou } = value as Record<string, unknown>;
+  if (typeof isYou !== "boolean") return null;
+  return { ownerId: typeof ownerId === "string" && ownerId !== "" ? ownerId : null, isYou };
+}
+
 export function parseRdFrameMessage(frame: ArrayBuffer | Uint8Array | number[]): RdFrameMessage {
   const bytes = toBytes(frame);
   if (bytes.byteLength < 1) throw new Error("remote desktop frame is empty");
@@ -592,6 +609,7 @@ export function parseRdFrameMessage(frame: ArrayBuffer | Uint8Array | number[]):
       kind: "meta",
       meta: {
         route: typeof r.route === "string" ? r.route : "relay",
+        routeReason: typeof r.routeReason === "string" ? r.routeReason : null,
         hostName: typeof r.hostName === "string" ? r.hostName : "",
         hostOs,
         displays,
@@ -613,6 +631,7 @@ export function parseRdFrameMessage(frame: ArrayBuffer | Uint8Array | number[]):
         clipboardAllowed: r.clipboardAllowed === true,
         inputAllowed: r.inputAllowed !== false,
         inputUnavailable: r.inputUnavailable === true,
+        controlOwner: parseControlOwner(r.controlOwner),
         audioAvailable: r.audioAvailable === true,
         audioMuted: r.audioMuted === true,
         displayModes: parseDisplayModes(r.displayModes),
@@ -732,6 +751,8 @@ export function rdMetaRendersSame(prev: RdSessionMeta | null, next: RdSessionMet
     prev.clipboardAllowed === next.clipboardAllowed &&
     prev.inputAllowed === next.inputAllowed &&
     prev.inputUnavailable === next.inputUnavailable &&
+    prev.controlOwner?.ownerId === next.controlOwner?.ownerId &&
+    prev.controlOwner?.isYou === next.controlOwner?.isYou &&
     prev.audioAvailable === next.audioAvailable &&
     prev.audioMuted === next.audioMuted &&
     prev.displayModeError === next.displayModeError &&
@@ -1027,6 +1048,15 @@ export function rdSurfaceDetach(rdSessionId: string): Promise<void> {
 
 export function rdInput(rdSessionId: string, events: RdInputEvent[]): Promise<void> {
   return rdInvoke<void>("cmd_rd_input", { rdSessionId, events });
+}
+
+/** Asks the host to make this viewer the input owner; the new owner arrives in the next meta. */
+export function rdTakeControl(rdSessionId: string): Promise<{ granted: boolean; ownerId: string }> {
+  return rdInvoke<{ granted: boolean; ownerId: string }>("cmd_rd_take_control", { rdSessionId });
+}
+
+export function rdReleaseControl(rdSessionId: string): Promise<{ released: boolean }> {
+  return rdInvoke<{ released: boolean }>("cmd_rd_release_control", { rdSessionId });
 }
 
 let activeInputCaptureOwner: symbol | null = null;
@@ -1365,7 +1395,7 @@ export async function onRdHostHandoffChanged(
   });
 }
 
-const RD_ERROR_MESSAGES: Record<string, string> = {
+export const RD_ERROR_MESSAGES: Record<string, string> = {
   RD_UNSUPPORTED: "Remote desktop is not available in this build.",
   RD_HOST_OFFLINE: "The machine is offline or unreachable.",
   RD_HOST_DISABLED: "Remote desktop hosting is turned off on that machine.",
@@ -1379,11 +1409,16 @@ const RD_ERROR_MESSAGES: Record<string, string> = {
   RD_NOT_FOUND: "The remote desktop session no longer exists.",
   RD_CONNECT_FAILED: "Could not connect to the remote desktop.",
   RD_HOST_START_FAILED: "That machine's remote desktop host could not start.",
+  RD_SHARE_REFUSED: "That share has ended or belongs to another device.",
+  RD_SHARE_RELAY_REQUIRED: "A shared desktop opens only through the relay.",
+  RD_SHARE_UNSUPPORTED: "The remote desktop service on that machine cannot host shares.",
 };
 
 /** User-facing text for a structured RD error, matched by code only. */
 export function rdErrorMessage(error: StructuredIpcError): string {
-  return RD_ERROR_MESSAGES[error.code] ?? error.message;
+  return RD_ERROR_MESSAGES[error.code] ?? userFacingError(error, {
+    lead: "Couldn't complete the remote desktop action.",
+  });
 }
 
 /**

@@ -48,7 +48,7 @@ describe('MailOnboardingLifecycle readiness', () => {
     lifecycle.destroy();
   });
 
-  it('surfaces the backend OAuth refusal instead of the generic unavailable message', async () => {
+  it('returns the plain unavailable message instead of raw backend OAuth refusal prose', async () => {
     const beginOAuth = vi.fn<MailOnboardingApi['beginOAuth']>()
       .mockResolvedValue({ok: false, state: '', errorJson: 'missing client_id for provider gmail'});
     const api: MailOnboardingApi = {
@@ -74,7 +74,7 @@ describe('MailOnboardingLifecycle readiness', () => {
 
     const result = await lifecycle.beginOAuth('gmail');
 
-    expect(result).toEqual({ok: false, errorMessage: 'missing client_id for provider gmail'});
+    expect(result).toEqual({ok: false, errorMessage: 'OAuth is unavailable. Try IMAP instead.'});
 
     lifecycle.destroy();
   });

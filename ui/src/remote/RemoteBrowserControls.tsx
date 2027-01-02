@@ -28,6 +28,8 @@ import {
 import { MobileSheet } from "./chat/MobileSheet";
 import type { BrowserErrorDetails } from "./browserProtocol";
 import type { RemoteDriverState } from "./useRemoteBrowserDriver";
+import { ErrorNote } from "../components/ui/ErrorNote";
+import { plainError, type PlainError } from "../lib/userFacingError";
 
 export const FORBIDDEN_APP_CHROME_KEYS = new Set([
   "tabclose",
@@ -136,6 +138,7 @@ export const RemoteBrowserControls: React.FC<RemoteBrowserControlsProps> = ({
   const [claimConfirming, setClaimConfirming] = useState(false);
   const [evalScript, setEvalScript] = useState("");
   const [evalResult, setEvalResult] = useState<string | null>(null);
+  const [evalError, setEvalError] = useState<PlainError | null>(null);
   const [evalLoading, setEvalLoading] = useState(false);
   const [localRefusal, setLocalRefusal] = useState<RemoteInputRefusal | null>(null);
   const activeRefusal = propRefusal ?? localRefusal;
@@ -276,7 +279,11 @@ export const RemoteBrowserControls: React.FC<RemoteBrowserControlsProps> = ({
       };
       setLocalRefusal(refusal);
       onRefusal?.(refusal);
-      setEvalResult(`Refused: eval script too large (${scriptBytes} bytes > 32 KiB limit)`);
+      setEvalResult(null);
+      setEvalError({
+        text: "This script is too large to run (limit 32 KiB).",
+        detail: `${scriptBytes} bytes (max 32768)`,
+      });
       return;
     }
     setEvalConfirming(true);
@@ -287,6 +294,7 @@ export const RemoteBrowserControls: React.FC<RemoteBrowserControlsProps> = ({
     if (!isDriving || !evalScript.trim() || !onEval) return;
     setEvalLoading(true);
     setEvalResult(null);
+    setEvalError(null);
     try {
       const res = await onEval(evalScript);
       setEvalResult(typeof res === "object" ? JSON.stringify(res, null, 2) : String(res));
@@ -305,7 +313,7 @@ export const RemoteBrowserControls: React.FC<RemoteBrowserControlsProps> = ({
         setLocalRefusal(refusal);
         onRefusal?.(refusal);
       }
-      setEvalResult(`Error: ${msg}`);
+      setEvalError(plainError(err, "Couldn't run the script."));
     } finally {
       setEvalLoading(false);
     }
@@ -313,17 +321,13 @@ export const RemoteBrowserControls: React.FC<RemoteBrowserControlsProps> = ({
 
   const focus = BROWSER_FOCUS_RING;
   const iconBtn = `flex items-center justify-center rounded bg-chat-surface-raised hover:bg-chat-surface-hover text-chat-foreground disabled:opacity-40 disabled:cursor-not-allowed transition-colors ${focus} ${
-    phone ? "size-11" : "size-7"
-  }`;
+    phone ? "size-11" : "size-7"}`;
   const secondaryBtn = `rounded border border-chat-border bg-chat-surface-raised hover:bg-chat-surface-hover text-chat-foreground font-medium disabled:opacity-40 disabled:cursor-not-allowed transition-colors ${focus} ${
-    phone ? "min-h-11 px-4 text-sm" : "px-2 py-1 text-xs"
-  }`;
+    phone ? "min-h-11 px-4 text-sm" : "px-2 py-1 text-xs"}`;
   const primaryBtn = `rounded bg-chat-primary text-chat-primary-foreground hover:brightness-110 font-medium disabled:opacity-40 disabled:cursor-not-allowed transition-colors ${focus} ${
-    phone ? "min-h-11 px-4 text-sm" : "px-2 py-1 text-xs"
-  }`;
+    phone ? "min-h-11 px-4 text-sm" : "px-2 py-1 text-xs"}`;
   const inputCls = `rounded bg-chat-screen border border-chat-border text-chat-foreground disabled:opacity-50 disabled:cursor-not-allowed ${focus} ${
-    phone ? "min-h-11 px-3 text-base" : "px-1.5 py-1 text-xs"
-  }`;
+    phone ? "min-h-11 px-3 text-base" : "px-1.5 py-1 text-xs"}`;
 
   const navButtons = (
     <div className="flex items-center gap-1">
@@ -409,16 +413,14 @@ export const RemoteBrowserControls: React.FC<RemoteBrowserControlsProps> = ({
       data-testid="remote-browser-driver-badge"
       role="status"
       className={`rounded px-2 py-0.5 text-xs font-medium bg-chat-surface-raised ${
-        phone ? "sr-only" : ""
-      } ${
+        phone ? "sr-only" : ""} ${
         driverState === "driving"
           ? "text-status-success"
           : driverState === "claiming"
           ? "text-status-warning"
           : driverState === "occupied" || driverState === "revoked"
           ? "text-chat-danger"
-          : "text-chat-foreground-secondary"
-      }`}
+          : "text-chat-foreground-secondary"}`}
     >
       {driverLabel}
     </span>
@@ -543,8 +545,7 @@ export const RemoteBrowserControls: React.FC<RemoteBrowserControlsProps> = ({
           onClick={() => dispatchKeypress(key)}
           aria-label={Icon ? label : undefined}
           className={`flex items-center justify-center rounded border border-chat-border bg-chat-surface-raised hover:bg-chat-surface-hover text-chat-foreground-secondary text-xs font-mono disabled:opacity-40 disabled:cursor-not-allowed transition-colors ${focus} ${
-            phone ? "min-h-11 min-w-11 px-3" : "px-1.5 py-0.5"
-          }`}
+            phone ? "min-h-11 min-w-11 px-3" : "px-1.5 py-0.5"}`}
         >
           {Icon ? <Icon className="size-4" aria-hidden="true" /> : label}
         </button>
@@ -601,8 +602,7 @@ export const RemoteBrowserControls: React.FC<RemoteBrowserControlsProps> = ({
           onClearRefusal?.();
         }}
         className={`shrink-0 flex items-center justify-center rounded text-chat-foreground-secondary hover:text-chat-foreground hover:bg-chat-surface-hover transition-colors ${focus} ${
-          phone ? "size-11" : "size-7"
-        }`}
+          phone ? "size-11" : "size-7"}`}
         aria-label="Dismiss notice"
       >
         <X className="size-4" aria-hidden="true" />
@@ -753,14 +753,20 @@ export const RemoteBrowserControls: React.FC<RemoteBrowserControlsProps> = ({
             </div>
           )}
 
-          {evalResult && (
+          {evalError ? (
+            <ErrorNote
+              error={evalError}
+              data-testid="remote-browser-eval-result"
+              className="p-1.5 bg-chat-surface rounded border border-chat-border text-xs text-chat-danger max-h-32 overflow-y-auto"
+            />
+          ) : evalResult ? (
             <div
               data-testid="remote-browser-eval-result"
               className="p-1.5 bg-chat-surface rounded border border-chat-border text-xs font-mono text-chat-foreground max-h-32 overflow-y-auto whitespace-pre-wrap break-all"
             >
               {evalResult}
             </div>
-          )}
+          ) : null}
         </div>
       )}
     </div>

@@ -657,7 +657,10 @@ describe("commands", () => {
     expect(error).toMatchObject({ code: "RD_HOST_DISABLED" });
     expect(invoke).toHaveBeenCalledWith("cmd_rd_host_set", { enabled: true, allowInput: false, allowClipboard: false, allowMicrophone: false });
     expect(rdErrorMessage({ code: "RD_HOST_DISABLED", message: "x" })).toMatch(/turned off/);
-    expect(rdErrorMessage({ code: "OTHER", message: "raw message" })).toBe("raw message");
+    const other = rdErrorMessage({ code: "OTHER", message: "raw message" });
+    expect(other).not.toContain("raw message");
+    expect(other).not.toContain("OTHER");
+    expect(other).toMatch(/remote desktop/i);
   });
 
   it("invokes special key, stream options, clipboard, audio mute and keyframe commands", async () => {
@@ -823,6 +826,7 @@ describe("commands", () => {
     expect(rdMetaRendersSame(base, { ...clone(), rttMs: null })).toBe(false);
     expect(rdMetaRendersSame(base, { ...clone(), fps: 59 })).toBe(false);
     expect(rdMetaRendersSame(base, { ...clone(), inputAllowed: false })).toBe(false);
+    expect(rdMetaRendersSame(base, { ...clone(), controlOwner: { ownerId: null, isYou: false } })).toBe(false);
     expect(rdMetaRendersSame(base, { ...clone(), displayModeError: "unsupported" })).toBe(false);
 
     const diffDisplay = clone();

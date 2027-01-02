@@ -147,6 +147,8 @@ describe("FilePreviewText source view", () => {
     expect(props.onFailure).toHaveBeenCalledWith(
       expect.objectContaining({ reason: null, details: null }),
     );
+    const reported = (props.onFailure as ReturnType<typeof vi.fn>).mock.calls[0]?.[0] as { message: string };
+    expect(reported.message).not.toContain("denied");
   });
 
   it("offers no Markdown toggle for plain text", () => {

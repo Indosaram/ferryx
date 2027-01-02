@@ -25,7 +25,8 @@ vi.mock("react-i18next", () => ({
 }));
 
 const mockToast = vi.fn();
-vi.mock("../../components/ui/Toast", () => ({
+vi.mock("../../components/ui/Toast", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../components/ui/Toast")>()),
   useToast: () => ({ toast: mockToast }),
 }));
 
@@ -130,9 +131,12 @@ describe("useCalendarClient RSVP reply event listeners", () => {
       });
     });
 
-    expect(sonnerToast.error).toHaveBeenCalledWith(
-      "calendar.rsvpToast.failedTitle",
-      expect.objectContaining({ description: expect.any(String) }),
+    expect(mockToast).toHaveBeenCalledWith(
+      "error",
+      expect.objectContaining({
+        summary: expect.not.stringContaining("Auth token expired"),
+        detail: expect.stringContaining("Auth token expired"),
+      }),
     );
   });
 

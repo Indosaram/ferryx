@@ -38,12 +38,16 @@ export function documentTabs(layout) {
     kind: tab.kind,
     label: unnumbered(tab.label) || 'Terminal',
     givenName: tab.customLabel || null,
+    pinned: tab.pinned === true,
     sessions: leavesOf(tab.paneTree).map((leaf) => leaf.backendSessionId).filter(Boolean),
     urls: leavesOf(tab.paneTree).map((leaf) => leaf.url).filter(Boolean),
   }));
 }
 
-/** A desktop shows every tab, in order, under the name a person gave it, and a terminal without one under its automatic name. */
+/**
+ * A desktop shows every tab, in order, under the name a person gave it, and a terminal without one
+ * under its automatic name; the strip on screen also marks the pinned ones.
+ */
 export function desktopDifferences(expected, shown) {
   const differences = [];
   const wanted = expected.map((tab) => tab.id);
@@ -58,8 +62,22 @@ export function desktopDifferences(expected, shown) {
     }
     const title = row && otherTitle(tab, row);
     if (title) differences.push(`title of ${tab.id}: ${title}`);
+    if (row && row.pinned !== undefined && row.pinned !== tab.pinned) {
+      differences.push(`pin of ${tab.id}: document ${tab.pinned}, shown ${row.pinned}`);
+    }
   }
   return differences;
+}
+
+/**
+ * The prompt a terminal ends with while nothing runs, whole: every row it wraps over, back to a blank
+ * row or to the word the content comparison printed.
+ */
+export function lastPromptLine(text) {
+  const rows = text.split('\n').map((row) => row.trimEnd());
+  const last = rows.findLastIndex((row) => row !== '');
+  const above = rows.slice(0, last + 1).findLastIndex((row) => row === '' || /^shown-\d+-everywhere$/.test(row));
+  return rows.slice(above + 1, last + 1).join('');
 }
 
 /**

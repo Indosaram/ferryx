@@ -69,7 +69,8 @@ describe("delete dialog missing paired owner", () => {
       }} onClose={vi.fn()} onDeleted={vi.fn()} />);
     });
     expect(native.previewWorktreeDelete).not.toHaveBeenCalled();
-    expect(screen.getByText("PAIRED_OWNER_REQUIRED")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("This worktree belongs to a paired computer that isn't available here.");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("PAIRED_OWNER_REQUIRED");
     expect(screen.getByRole("button", { name: "Delete remote worktree" })).toBeDisabled();
     expect(native.deleteWorktree).not.toHaveBeenCalled();
     expect(native.deleteWorktreeDestructive).not.toHaveBeenCalled();
@@ -123,7 +124,8 @@ describe("delete dialog with the paired owner present", () => {
       render(<WorktreeDeleteDialog project={pairedProject} worktree={pairedWorktree} onClose={vi.fn()} onDeleted={vi.fn()} />);
     });
 
-    expect(await screen.findByText("PAIRED_HOST_UNAVAILABLE")).toBeInTheDocument();
+    expect(await screen.findByRole("alert")).toHaveTextContent("That computer is offline.");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("PAIRED_HOST_UNAVAILABLE");
     expect(screen.getByRole("button", { name: "Delete remote worktree" })).toBeDisabled();
     expect(native.previewWorktreeDelete).not.toHaveBeenCalled();
     expect(native.deleteWorktree).not.toHaveBeenCalled();

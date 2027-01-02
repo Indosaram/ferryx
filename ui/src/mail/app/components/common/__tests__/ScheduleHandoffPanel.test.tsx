@@ -6,7 +6,10 @@ import type { SendLaterItem } from "../../../types";
 import { ScheduleHandoffPanel } from "../ScheduleHandoffPanel";
 
 const { toast } = vi.hoisted(() => ({ toast: vi.fn() }));
-vi.mock("../../ui/Toast", () => ({ useToast: () => ({ toast }) }));
+vi.mock("../../ui/Toast", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../ui/Toast")>();
+  return { ...actual, useToast: () => ({ toast }) };
+});
 vi.mock("../../ui/ConfirmDialog", () => ({ useConfirm: () => async () => true }));
 
 const row = (over: Partial<SendLaterItem> = {}): SendLaterItem => ({

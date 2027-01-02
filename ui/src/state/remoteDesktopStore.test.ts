@@ -130,6 +130,28 @@ describe("remoteDesktopStore", () => {
     expect(store.getSession("host-1")).toMatchObject({ status: "connecting", rdSessionId: "rd-2", error: undefined });
   });
 
+  it("opens a share in place of the live session and keeps it until the host refuses it", async () => {
+    const { store, services, pending } = harness();
+    const shares = () => vi.mocked(services.connect).mock.calls.map((call) => call[3]?.shareGrantId);
+    const own = store.connect("host-1", "Studio");
+    pending.get("host-1")!.resolve({ rdSessionId: "rd-1" });
+    await own;
+
+    const shared = store.connect("host-1", "Studio", "ab12");
+    expect(services.disconnect).toHaveBeenCalledWith("rd-1");
+    pending.get("host-1")!.resolve({ rdSessionId: "rd-2" });
+    await shared;
+    await store.connect("host-1", "Studio", "ab12");
+    expect(shares()).toEqual([undefined, "ab12"]);
+
+    await store.disconnect("host-1");
+    const ended = store.connect("host-1", "Studio");
+    pending.get("host-1")!.reject({ code: "RD_SHARE_REFUSED", message: "ended" });
+    await ended;
+    void store.connect("host-1", "Studio");
+    expect(shares()).toEqual([undefined, "ab12", "ab12", undefined]);
+  });
+
   it("disconnects only through the explicit action, once per session", async () => {
     const { store, services, pending, channels } = harness();
     const started = store.connect("host-1", "Studio");

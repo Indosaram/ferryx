@@ -2,6 +2,7 @@ use std::{net::UdpSocket, sync::mpsc, thread, time::Duration};
 
 use ferryx_rd_app::{
     ClientSession, PairingRecord, PairingStore, ReconnectState, SessionConfig, SessionEvent,
+    StreamLink,
 };
 use ferryx_rd_net::{PskIdentity, TlsPskServer};
 use ferryx_rd_proto::{
@@ -131,11 +132,13 @@ fn passive_session_reconnects_after_transport_loss() {
     let address = listener.local_addr().unwrap();
     let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
     let (connected_tx, connected_rx) = mpsc::channel();
+    let (return_tx, return_rx) = mpsc::channel();
     let (end_tx, end_rx) = mpsc::channel();
     let host = thread::spawn(move || {
         let mut first = listener.accept().unwrap();
         ack(&mut first, Capabilities::AUTHENTICATED_UDP_REGISTRATION);
         drop(first);
+        return_rx.recv_timeout(Duration::from_secs(10)).unwrap();
         let mut second = listener.accept().unwrap();
         ack(
             &mut second,
@@ -163,7 +166,31 @@ fn passive_session_reconnects_after_transport_loss() {
     session
         .connect_with_pairing(PairingRecord::new("id", "fixture", key.to_vec(), 0))
         .unwrap();
+    let live = session.stream_path().unwrap();
+    assert_eq!(live.link, StreamLink::Connected);
+    assert_eq!(live.update.reason, "direct tunnel");
+    let mut viewer = session.subscribe_stream_path();
     let mut runtime = session.spawn_tcp_runtime().unwrap();
+    // The host stays away until the drop was published, so the state cannot be skipped.
+    let held = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let dropped = viewer.wait_for(|state| {
+                state
+                    .as_ref()
+                    .is_some_and(|state| state.link == StreamLink::Reconnecting)
+            });
+            tokio::time::timeout(Duration::from_secs(10), dropped)
+                .await
+                .unwrap()
+                .unwrap()
+                .clone()
+        })
+        .unwrap();
+    assert_eq!(held.update, live.update);
+    return_tx.send(()).unwrap();
     connected_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     let event = runtime
         .events()
@@ -178,6 +205,7 @@ fn passive_session_reconnects_after_transport_loss() {
         session.session_info().unwrap().reconnect,
         ReconnectState::Reconnected
     );
+    assert_eq!(session.stream_path(), Some(live));
     runtime.stop().unwrap();
     end_tx.send(()).unwrap();
     host.join().unwrap();

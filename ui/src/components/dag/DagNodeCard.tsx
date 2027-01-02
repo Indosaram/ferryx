@@ -2,6 +2,7 @@ import React, { useEffect, useRef } from "react";
 import { copyTextToClipboard } from "../../lib/clipboard";
 import { handleContextMenuKeyDown, openContextMenu, type NativeMenuEntry, type NativeMenuPoint } from "../../lib/contextMenu";
 import type { DagNodeSnapshot, DagNodeState } from "../../lib/dagTypes";
+import { userFacingError } from "../../lib/userFacingError";
 import { formatDurationMs, formatRouteText, getNodeStateGlyph } from "./dagViewUtils";
 
 export type DagNodeCardProps = {
@@ -143,8 +144,7 @@ export function DagNodeCard({
       }}
       style={style}
       className={`group relative flex flex-col justify-between overflow-hidden rounded-lg border p-2 text-xs select-none ${
-        onClick ? "cursor-pointer hover:border-foreground/40 hover:shadow-sm" : ""
-      } ${appearance.card} ${criticalPathClass} ${selectedClass}`}
+        onClick ? "cursor-pointer hover:border-foreground/40 hover:shadow-sm" : ""} ${appearance.card} ${criticalPathClass} ${selectedClass}`}
     >
       <div className="flex items-center justify-between gap-1.5 min-w-0">
         <div className="flex items-center gap-1.5 min-w-0 flex-1">
@@ -196,7 +196,7 @@ export function DagNodeCard({
         ) : node.error ? (
           <span
             className="shrink-0 inline-flex items-center rounded border border-rose-500/40 bg-rose-500/15 px-1 py-0.5 text-[9px] font-medium text-rose-500"
-            title={node.error.message}
+            title={userFacingError(node.error, { lead: "This step failed." })}
           >
             error
           </span>

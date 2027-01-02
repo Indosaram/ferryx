@@ -2,11 +2,13 @@ import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { listen } from '../../../events';
 import * as api from '../../../api';
-import { MailCallError } from '../../../mail_errors';
+import { MailCallError, mailPlainError } from '../../../mail_errors';
 import { localizedOAuthError } from '../../../utils/oauthErrors';
-import { useToast } from '../../ui/Toast';
+import { errorToastMessage, useToast } from '../../ui/Toast';
 import { Button } from '../../ui';
 import { ArrowLeft, AlertTriangle } from 'lucide-react';
+import { ErrorNote } from '../../../../../components/ui/ErrorNote';
+import { errorDetail, type PlainError } from '../../../../../lib/userFacingError';
 
 interface OAuthStepProps {
   readonly provider: 'gmail' | 'outlook';
@@ -17,7 +19,7 @@ interface OAuthStepProps {
 export function OAuthStep({ provider, onBack, onSuccess }: OAuthStepProps) {
   const { t } = useTranslation();
   const [authenticating, setAuthenticating] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | string | null>(null);
   const { toast } = useToast();
   const onSuccessRef = useRef(onSuccess);
   onSuccessRef.current = onSuccess;
@@ -59,7 +61,7 @@ export function OAuthStep({ provider, onBack, onSuccess }: OAuthStepProps) {
         }
       } catch (err) {
         if (cancelled) return;
-        setError(err instanceof Error ? err.message : t('onboarding.addFailed'));
+        setError(mailPlainError(err, t('onboarding.addFailed')));
         setAuthenticating(false);
       }
     }).then((fn) => {
@@ -93,9 +95,14 @@ export function OAuthStep({ provider, onBack, onSuccess }: OAuthStepProps) {
       // listener before the user even sees the consent screen.
     } catch (err) {
       const localized = err instanceof MailCallError ? localizedOAuthError(err.code) : null;
-      const message = localized ?? (err instanceof Error ? err.message : t('onboarding.oauthFailed'));
-      setError(message);
-      toast('error', message);
+      if (localized) {
+        setError({ text: localized, detail: errorDetail(err) });
+        toast('error', errorToastMessage(err, localized));
+      } else {
+        const lead = t('onboarding.oauthFailed');
+        setError(mailPlainError(err, lead));
+        toast('error', errorToastMessage(err, lead));
+      }
       setAuthenticating(false);
     }
   }
@@ -153,9 +160,9 @@ export function OAuthStep({ provider, onBack, onSuccess }: OAuthStepProps) {
       )}
 
       {error && (
-        <div className="flex items-center gap-2 rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive mt-4">
-          <AlertTriangle className="w-4 h-4" />
-          {error}
+        <div className="mt-4 flex items-start gap-2 rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+          <ErrorNote error={error} className="text-sm" />
         </div>
       )}
     </div>

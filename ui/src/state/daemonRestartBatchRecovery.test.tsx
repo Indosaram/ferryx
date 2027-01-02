@@ -199,7 +199,7 @@ describe("Daemon restart batch recovery & fresh shell fallback", () => {
     expect(sessions.a.backendSessionId).toBe("backend-newer");
     await vi.waitFor(() => expect(services.closeTerminal).toHaveBeenCalledWith("backend-batch-a"));
     await vi.waitFor(() => expect(services.closeTerminal).toHaveBeenCalledWith("backend-batch-b"));
-    expect(sessions.c.backendUnavailableReason).toBe("spawn refused");
+    expect(sessions.c.backendUnavailableReason).toBe("Something went wrong. Try again.");
 
     // "d" was not covered by the batch result; it must be retryable rather than stuck in-flight.
     await act(async () => { await result.current.ensureSessionBackends(["d"]); });

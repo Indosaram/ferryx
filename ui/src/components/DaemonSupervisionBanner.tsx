@@ -67,10 +67,23 @@ export function DaemonSupervisionBanner({ refreshKey }: DaemonSupervisionBannerP
       <div
         role="alert"
         data-testid="daemon-supervision-banner"
-        className="flex items-center gap-2 bg-destructive px-4 py-2 text-[12px] font-medium text-destructive-foreground"
+        style={{ paddingLeft: "calc(1rem + var(--workspace-traffic-light-clearance, 0px))" }}
+        className="flex items-start gap-2 bg-destructive px-4 py-2 text-[12px] font-medium text-destructive-foreground"
       >
-        <AlertTriangle className="size-3.5 shrink-0" />
-        <span>{banner}</span>
+        <AlertTriangle aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" />
+        <div className="min-w-0 flex-1">
+          <span>
+            The background service stopped and didn't restart automatically. Quit and reopen Ferryx to start it again.
+          </span>
+          <details className="mt-1 text-[11px] font-normal text-destructive-foreground/80">
+            <summary className="w-fit cursor-pointer select-none">
+              Details
+            </summary>
+            <p data-testid="error-detail" className="mt-1 whitespace-pre-wrap break-all font-mono">
+              {banner}
+            </p>
+          </details>
+        </div>
       </div>
     );
   }
@@ -79,10 +92,13 @@ export function DaemonSupervisionBanner({ refreshKey }: DaemonSupervisionBannerP
       <div
         role="status"
         data-testid="daemon-deferred-update-banner"
+        style={{ paddingLeft: "calc(1rem + var(--workspace-traffic-light-clearance, 0px))" }}
         className="flex items-center gap-2 border-b border-border bg-card px-4 py-2 text-[12px] font-medium text-foreground"
       >
-        <Clock className="size-3.5 shrink-0 text-status-warning" />
-        <span>{deferredUpdateBanner}</span>
+        <Clock aria-hidden="true" className="size-3.5 shrink-0 text-status-warning" />
+        <span>
+          An update is ready and will finish once your current work completes.
+        </span>
       </div>
     );
   }

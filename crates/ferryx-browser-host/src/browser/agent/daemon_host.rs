@@ -6,8 +6,8 @@
 //!   `screenshot`, `console`, `network`, `dialogs`, `downloads`, `cookies`, `storage`, and
 //!   `viewport` through the unified engine CDP backend (never opening a debug port).
 //! - Refuses window-only ops (`focus`, `native_input`, `tab_activate`, `open_file`,
-//!   `open_inbound_url`, `remote_attach`, `extensions`, `vault`) with typed `UNSUPPORTED` and
-//!   `details: { "reason": "headless" }`.
+//!   `open_inbound_url`, `open_remote_desktop_share`, `remote_attach`, `extensions`, `vault`)
+//!   with typed `UNSUPPORTED` and `details: { "reason": "headless" }`.
 //! - Also powers [`execute_headless_remote_command`] for [`HeadlessBrowserBackend`], replacing
 //!   the headless command subset's private scripts so there is one automation path, not two.
 
@@ -123,6 +123,7 @@ impl DaemonBrowserAgentHost {
             | BrowserCliRequest::TabSwitch { .. }
             | BrowserCliRequest::OpenFile { .. }
             | BrowserCliRequest::OpenInboundUrl { .. }
+            | BrowserCliRequest::OpenRemoteDesktopShare { .. }
             | BrowserCliRequest::RemoteAttach { .. }
             | BrowserCliRequest::Extensions { .. }
             | BrowserCliRequest::Vault { .. } => headless_unsupported_response(),
@@ -2849,6 +2850,11 @@ mod tests {
             },
             BrowserCliRequest::OpenInboundUrl {
                 url: "https://example.com".into(),
+            },
+            BrowserCliRequest::OpenRemoteDesktopShare {
+                host_id: "h".into(),
+                label: "Studio".into(),
+                grant_id: "ab12".into(),
             },
         ];
 

@@ -204,6 +204,7 @@ async fn expected_local_capabilities(server: &DaemonServer) -> Vec<&'static str>
     capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_MIC_CAPABILITY);
     #[cfg(feature = "remote-desktop")]
     capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_AGENT_CAPABILITY);
+    capabilities.push(crate::daemon::protocol::REMOTE_DESKTOP_SHARE_CAPABILITY);
     // Mirrors GetCapabilities: vaultBrokerV1 is present when the broker holds its writer lock
     // (enabled via FERRYX_VAULT_HOME in tests) and absent when disabled or stopped.
     if server.vault.is_ready() {

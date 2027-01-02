@@ -1,17 +1,19 @@
 /**
- * Turns any error the remote client can catch into one sentence a phone user can act on.
+ * Turns any error a surface can catch into one sentence a person can act on.
  *
  * Raw transport messages, provider payloads, error codes and session ids never reach the
  * screen: callers branch on the typed `code` for logic and render only this text.
- * The original error stays available to diagnostics through `console`/telemetry at the
- * call site; this helper is presentation only.
+ * `plainError` keeps the original as `detail`, which a surface shows only behind "Details".
  */
 
-import { hubOnlyResumeText, LAUNCH_PROFILE_HUB_ONLY } from "../lib/rolePanes";
+import { hubOnlyResumeText, LAUNCH_PROFILE_HUB_ONLY } from "./rolePanes";
+import { isSupervisorConnectionFailure } from "./supervisorConnection";
 
 export interface UserFacingErrorOptions {
   /** What the user was trying to do, e.g. "open this worktree". Lowercase, no trailing period. */
   action?: string;
+  /** The whole first sentence, already in the app's language; replaces `action`. */
+  lead?: string;
 }
 
 type CodeCopy = { message: string; hint?: string };
@@ -70,6 +72,9 @@ const CODE_COPY: Record<string, CodeCopy> = {
   BROWSER_ENGINE_NOT_INSTALLED: { message: "That computer has no background browser installed." },
   DAEMON_UPDATE_REQUIRED: { message: "Ferryx's background service is still the older version.", hint: "It updates once its sessions end." },
   BROWSER_INVALID_REFERENCE: { message: "That page element is no longer there.", hint: "Refresh the page view and try again." },
+  PERMISSION_DENIED: { message: "Ferryx doesn't have permission to do that.", hint: "Check the access and try again." },
+  INVALID_REQUEST: { message: "That value can't be used.", hint: "Check it and try again." },
+  INVALID_ARGUMENT: { message: "That value can't be used.", hint: "Check it and try again." },
 };
 
 const HTTP_COPY: Array<[number, number, string]> = [
@@ -146,15 +151,42 @@ export function userFacingCode(error: unknown): string | null {
 export function userFacingError(error: unknown, options: UserFacingErrorOptions = {}): string {
   // A role conversation resumed outside its hub: say what to do instead, in the app's language.
   if (readCode(error) === LAUNCH_PROFILE_HUB_ONLY) return hubOnlyResumeText();
-  const lead = options.action ? `Couldn't ${options.action}.` : "";
+  const lead = options.lead ?? (options.action ? `Couldn't ${options.action}.` : "");
   const code = userFacingCode(error);
   let body: CodeCopy;
   if (code && CODE_COPY[code]) {
     body = CODE_COPY[code];
+  } else if (isSupervisorConnectionFailure(error)) {
+    body = {
+      message: "Ferryx is reconnecting.",
+      hint: "Try again in a moment.",
+    };
   } else if (code === "SERVER") {
-    body = { message: "Something went wrong on our side.", hint: "Try again in a moment." };
+    body = {
+      message: "Something went wrong on our side.",
+      hint: "Try again in a moment.",
+    };
   } else {
     body = { message: "Something went wrong.", hint: "Try again." };
   }
   return [lead, body.message, body.hint].filter(Boolean).join(" ");
+}
+
+/** An error as a surface keeps it: the sentence it shows, and the original for "Details". */
+export interface PlainError {
+  readonly text: string;
+  readonly detail: string | null;
+}
+
+/** The original code and message, for "Details" and for copying into a report; never shown first. */
+export function errorDetail(error: unknown): string | null {
+  const code = readCode(error);
+  const message = readMessage(error).trim();
+  if (code && message && !message.startsWith(code)) return `${code}: ${message}`;
+  return message || code;
+}
+
+/** `lead` says what did not work, as a whole sentence in the app's language. */
+export function plainError(error: unknown, lead: string): PlainError {
+  return { text: userFacingError(error, { lead }), detail: errorDetail(error) };
 }

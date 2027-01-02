@@ -138,8 +138,8 @@ describe("DagNodeInspector", () => {
       />,
     );
 
-    expect(screen.getByText("task_error")).toBeInTheDocument();
-    expect(screen.getByText("Child turn exited abnormally")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("This step failed.");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("task_error: Child turn exited abnormally");
   });
 
   describe("remote synthetic project keys", () => {
@@ -183,8 +183,10 @@ describe("DagNodeInspector", () => {
         />,
       );
 
-      expect(screen.getByText("task_error")).toBeInTheDocument();
-      expect(screen.getByText("Remote child turn exited abnormally")).toBeInTheDocument();
+      expect(screen.getByRole("alert")).toHaveTextContent("This step failed.");
+      expect(screen.getByTestId("error-detail")).toHaveTextContent(
+        "task_error: Remote child turn exited abnormally",
+      );
 
       fireEvent.click(screen.getByRole("tab", { name: /prompt/i }));
       expect(

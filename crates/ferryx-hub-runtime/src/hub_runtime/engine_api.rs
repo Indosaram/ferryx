@@ -575,9 +575,9 @@ pub async fn supervisor_memory(
 /// Capability a daemon advertises once it serves `DaemonRequest::SupervisorReadV1`.
 pub const SUPERVISOR_READ_CAPABILITY: &str = "supervisorReadV1";
 
-/// Lifecycle storage on this daemon's own hub only (never forwards). Used by remote
-/// endpoints (`POST /api/v1/supervisor/lane-lifecycle`, `GET /api/v1/workspace/sidebar`) so a
-/// forwarded request never loops back out of a standby.
+/// Lifecycle storage on this daemon's own hub only (never forwards). Used by the remote peer
+/// endpoint (`POST /api/v1/supervisor/lane-lifecycle`) so a forwarded request never loops back out
+/// of a standby. (`GET /api/v1/workspace/sidebar` uses a bounded [`lane_lifecycle`] read.)
 ///
 /// A successful write (`apply`, `order`, `pin-tabs`, `identities`) publishes the fresh model as
 /// `panel.lanes`, so every desktop sees it at once instead of at the next PR sync pass: the
@@ -588,7 +588,11 @@ pub async fn lane_lifecycle_local(
     operation: &str,
     body: Value,
 ) -> Result<(u16, Value), ferryx_hub::supervisor::request::RequestFailure> {
-    ensure_open().await;
+    if lifecycle_writes(operation) {
+        ensure_open_now().await;
+    } else {
+        ensure_open().await;
+    }
     if let Some(refusal) = standby_refusal() {
         return Err(refusal);
     }
@@ -631,11 +635,7 @@ pub async fn forward_lane_lifecycle_with(
     body: Value,
 ) -> Result<(u16, Value), ferryx_hub::supervisor::request::RequestFailure> {
     use ferryx_hub::supervisor::request::RequestFailure;
-    let mut body = body;
-    if let Some(obj) = body.as_object_mut() {
-        obj.entry("supervisorId".to_owned())
-            .or_insert_with(|| Value::String(super::hosted_bot_or_default().as_str().to_owned()));
-    }
+    let supervisor_id = Some(super::hosted_bot_or_default().as_str().to_owned());
     let envelope = link
         .forward(
             holder,
@@ -644,6 +644,7 @@ pub async fn forward_lane_lifecycle_with(
             crate::paired_host::client::Operation::LaneLifecycle {
                 operation: operation.to_owned(),
                 body,
+                supervisor_id,
             },
         )
         .await?;

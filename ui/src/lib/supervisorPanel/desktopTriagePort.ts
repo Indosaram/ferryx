@@ -48,7 +48,11 @@ export function desktopTriageReply(request: AgentControlRequest<unknown>, value:
 /** A refused operation keeps the daemon's wire code (`REQUEST_CONFLICT`, ...). */
 export function desktopTriageFailure(error: unknown): AgentControlSendResult {
   if (missingCommand(error)) {
-    return { ok: false, code: "UNSUPPORTED", message: "This build of Ferryx can't triage sessions yet." };
+    return {
+      ok: false,
+      code: "UNSUPPORTED",
+      message: "This build of Ferryx can't triage sessions yet.",
+    };
   }
   if (isStructuredIpcError(error)) return { ok: false, code: error.code, message: error.message };
   return { ok: false, code: "SEND_FAILED", message: error instanceof Error ? error.message : String(error) };

@@ -4,7 +4,7 @@ import { AlertTriangle, Monitor, ShieldQuestion } from "lucide-react";
 import {
   decideVaultApproval,
   describeRequester,
-  describeVaultError,
+  extractVaultError,
   fulfillVaultNeed,
   listVaultApprovals,
   listVaultMachines,
@@ -18,6 +18,7 @@ import {
   type VaultHttpPurpose,
   type VaultNeed,
 } from "../lib/vault";
+import { errorDetail, plainError, type PlainError } from "../lib/userFacingError";
 import {
   draftFromForm,
   formFromNeed,
@@ -33,6 +34,7 @@ import {
   type RemoteApprovalOffer,
 } from "../lib/remoteApprovals";
 import { Button } from "./ui/button";
+import { ErrorNote } from "./ui/ErrorNote";
 
 type VaultItemName = Awaited<ReturnType<VaultApprovalSource["items"]>>[number];
 
@@ -88,7 +90,7 @@ export function VaultApprovalCard({
   const [items, setItems] = useState<VaultItemName[]>([]);
   const [machines, setMachines] = useState<VaultMachineNames>({});
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -101,7 +103,11 @@ export function VaultApprovalCard({
           setPending(next);
         },
         (failure: unknown) => {
-          if (!cancelled) setError(describeVaultError(failure));
+          if (!cancelled) {
+            setError(
+              approvalError(failure, "Couldn't load pending approvals."),
+            );
+          }
         },
       );
     // Subscribe before the first read so a request arriving in between is not missed.
@@ -208,7 +214,15 @@ export function VaultApprovalCard({
       })
         .then(
           () => setRemotePending((list) => list.filter((item) => item.approvalId !== remoteCurrent.approvalId)),
-          (failure: unknown) => setError(describeVaultError(failure)),
+          (failure: unknown) =>
+            setError(
+              approvalError(
+                failure,
+                approve
+                  ? "Couldn't approve that request."
+                  : "Couldn't reject that request.",
+              ),
+            ),
         )
         .finally(() => setBusy(false));
     };
@@ -325,9 +339,7 @@ export function VaultApprovalCard({
             ) : null}
 
             {error ? (
-              <p role="alert" data-testid="vault-approval-error" className="mt-1 break-words text-[11px] text-destructive">
-                {error}
-              </p>
+              <ErrorNote error={error} data-testid="vault-approval-error" className="mt-1 text-[11px]" />
             ) : null}
 
             <div className="mt-3 flex flex-wrap justify-end gap-2">
@@ -382,7 +394,16 @@ export function VaultApprovalCard({
       interpreterApproved: approve && isInterpreter ? true : undefined,
       grant: approve && maxUses > 1 ? { ttlSecs, maxUses } : undefined,
     })
-      .then(settled, (failure: unknown) => setError(describeVaultError(failure)))
+      .then(settled, (failure: unknown) =>
+        setError(
+          approvalError(
+            failure,
+            approve
+              ? "Couldn't approve that request."
+              : "Couldn't reject that request.",
+          ),
+        ),
+      )
       .finally(() => setBusy(false));
   };
 
@@ -496,9 +517,7 @@ export function VaultApprovalCard({
           ) : null}
 
           {error ? (
-            <p role="alert" data-testid="vault-approval-error" className="mt-1 break-words text-[11px] text-destructive">
-              {error}
-            </p>
+            <ErrorNote error={error} data-testid="vault-approval-error" className="mt-1 text-[11px]" />
           ) : null}
 
           {approveBlocker}
@@ -553,7 +572,7 @@ function NeedForm({
   const [form, setForm] = useState<VaultItemForm>(() => formFromNeed(need));
   const [existingId, setExistingId] = useState("");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
 
   const save = () => {
     if (busy) return;
@@ -561,7 +580,11 @@ function NeedForm({
     setError(null);
     void source
       .fulfill(approvalId, existingId ? { itemId: existingId } : { item: draftFromForm(form) })
-      .then(onDone, (failure: unknown) => setError(describeVaultError(failure)))
+      .then(onDone, (failure: unknown) =>
+        setError(
+          approvalError(failure, "Couldn't save that item to the vault."),
+        ),
+      )
       .finally(() => {
         setForm((current) => ({ ...current, secret: "" }));
         setBusy(false);
@@ -587,11 +610,7 @@ function NeedForm({
         </select>
       ) : null}
       {existingId ? null : <VaultItemFields form={form} onChange={setForm} />}
-      {error ? (
-        <p role="alert" className="break-words text-[11px] text-destructive">
-          {error}
-        </p>
-      ) : null}
+      {error ? <ErrorNote error={error} className="text-[11px]" /> : null}
       <div className="flex justify-end">
         <Button
           type="button"
@@ -665,5 +684,44 @@ function describePurpose(purpose: VaultPurpose | null): string {
       return `Fill one saved login on ${purpose.origin}.`;
     case "ssh_askpass":
       return `Answer one SSH password prompt for ${purpose.host}.`;
+  }
+}
+
+function approvalError(failure: unknown, lead: string): PlainError {
+  switch (extractVaultError(failure).code) {
+    case "USER_CANCELLED":
+    case "PRESENCE_DENIED":
+    case "APPROVAL_PRESENCE_DENIED":
+      return {
+        text: "Approval was cancelled.",
+        detail: errorDetail(failure),
+      };
+    case "APPROVAL_NOT_FOUND":
+      return {
+        text: "This request is no longer waiting.",
+        detail: errorDetail(failure),
+      };
+    case "APPROVER_NOT_FOUND":
+      return {
+        text: "This phone is not accepted on the computer yet.",
+        detail: errorDetail(failure),
+      };
+    case "SECRET_NOT_FOUND":
+      return {
+        text: "This phone's signing key is missing. Set up this phone again.",
+        detail: errorDetail(failure),
+      };
+    case "BROKER_UNAVAILABLE":
+      return {
+        text: "The vault service is not available right now.",
+        detail: errorDetail(failure),
+      };
+    case "VAULT_UNAVAILABLE":
+      return {
+        text: "The vault needs the desktop app.",
+        detail: errorDetail(failure),
+      };
+    default:
+      return plainError(failure, lead);
   }
 }

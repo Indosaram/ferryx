@@ -16,6 +16,7 @@ import {
   type UnifiedSupervisorClient,
   type UnifiedSupervisorView,
 } from "./unifiedSupervisor";
+import { userFacingError } from "./userFacingError";
 
 /** The subset of goal actions a spoken control word may produce. */
 export type VoiceControl = "pause" | "resume" | "cancel" | "approve";
@@ -379,8 +380,13 @@ export async function answerVoiceTurn(input: {
     const payload = intent.action === "pause" || intent.action === "cancel" ? { reason: "by voice" } : {};
     const result = await input.client.request(goalEnvelope("desktop", intent.goal, intent.action, payload));
     if (result.kind === "error") {
+      const speech = result.code === "REVISION_CONFLICT"
+        ? "That goal changed while you spoke. Please try again."
+        : userFacingError(result, {
+            lead: `Couldn't ${CONTROL_VERB[intent.action]} that goal.`,
+          });
       return {
-        speech: `The ${CONTROL_VERB[intent.action]} was refused: ${result.code}. ${result.message}`,
+        speech,
         // A stale revision means the goal moved; the caller refetches.
         mutated: result.code === "REVISION_CONFLICT",
         transcript,
@@ -393,7 +399,13 @@ export async function answerVoiceTurn(input: {
     submitEnvelope(newRequestId("desktop", "submit"), input.projectId, { text: transcript, doneWhen: "", verifier: "" }),
   );
   if (result.kind === "error") {
-    return { speech: `The supervisor refused it: ${result.code}. ${result.message}`, mutated: false, transcript };
+    return {
+      speech: userFacingError(result, {
+        lead: "Couldn't send that request to the supervisor.",
+      }),
+      mutated: false,
+      transcript,
+    };
   }
   const receipt = parseSubmitReceipt(result.value);
   const admitted = receipt.outcome === "admitted" || receipt.outcome === "awaiting_owner";

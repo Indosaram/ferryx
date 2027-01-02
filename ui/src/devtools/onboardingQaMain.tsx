@@ -44,7 +44,7 @@ const viewParam = params.get("view") ?? "wizard";
 const platformParam = (params.get("platform") ?? "macos").toLowerCase();
 const stepParam = parseInt(params.get("step") ?? "0", 10);
 const initialStepIndex = Number.isNaN(stepParam) ? 0 : stepParam;
-const codeParam = params.get("code") ?? "DAEMON_UNAVAILABLE";
+const codeParam = params.get("code") ?? "HOST_UNAVAILABLE";
 const grantedParam = params.get("granted") === "1";
 // ?cli=installed | unsupported; anything else is the not-installed fixture.
 const cliParam = params.get("cli");

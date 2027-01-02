@@ -115,13 +115,16 @@ const SYNC_ERROR_TEXT: Record<string, string> = {
   SYNC_LOCAL_STORAGE: "Sync data on this device couldn't be read or written.",
   SYNC_LOCK_HELD: "Another Ferryx process is currently syncing this device.",
   BROWSER_SYNC_PAUSED_OLD_APP: "Sync is paused while an older Ferryx app is open.",
-  DAEMON_UPGRADE_REQUIRED: "Update the Ferryx daemon to use unified machine removal.",
+  DAEMON_UPGRADE_REQUIRED: "Update the Ferryx background service to use unified machine removal.",
   VAULT_PRESENCE_DENIED: "Confirmation was cancelled or timed out.",
 };
 
-/** Plain words for a sync error code, or the code itself when it has none. */
+/** Plain words for a sync error code; unknown codes fall back to a generic sentence. */
 export function browserSyncErrorText(code: string): string {
-  return SYNC_ERROR_TEXT[code] ?? code;
+  return (
+    SYNC_ERROR_TEXT[code] ??
+    "Couldn't sync browser data. Try again."
+  );
 }
 
 export type SidebarSyncAttentionKind =

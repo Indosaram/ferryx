@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
 
 import { Button } from "../../ui/button";
+import { ErrorNote } from "../../ui/ErrorNote";
 import { Switch } from "../../ui/switch";
-import { AlertText, MicroButton } from "../primitives";
+import { MicroButton } from "../primitives";
+import { errorDetail, plainError, type PlainError } from "../../../lib/userFacingError";
 import {
   extractVaultError,
   getVaultMcpRegistrations,
@@ -19,7 +21,7 @@ export function VaultMcpSection() {
   const [pending, setPending] = useState<string | null>(null);
   const [installingDetected, setInstallingDetected] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | string | null>(null);
   const [loaded, setLoaded] = useState(false);
 
   const load = () => {
@@ -30,7 +32,8 @@ export function VaultMcpSection() {
         setRegistrations(next);
         setLoaded(true);
       },
-      (failure: unknown) => setError(describe(failure)),
+      (failure: unknown) =>
+        setError(mcpError(failure, "Couldn't load agent registrations.")),
     );
   };
 
@@ -43,7 +46,9 @@ export function VaultMcpSection() {
         setLoaded(true);
       },
       (failure: unknown) => {
-        if (!cancelled) setError(describe(failure));
+        if (!cancelled) {
+          setError(mcpError(failure, "Couldn't load agent registrations."));
+        }
       },
     );
     return () => {
@@ -65,9 +70,20 @@ export function VaultMcpSection() {
         const listed = await getVaultMcpRegistrations();
         setRegistrations(listed);
         const left = enabled ? null : listed.find((item) => item.agent === agent)?.legacyConfigPath;
-        if (left) setError(`Couldn't remove the old entry from ${left}. Check that the file can be written.`);
+        if (left) {
+          setError(
+            `Couldn't remove the old entry from ${left}. Check that the file can be written.`,
+          );
+        }
       })
-      .catch((failure: unknown) => setError(describe(failure)))
+      .catch((failure: unknown) =>
+        setError(
+          mcpError(
+            failure,
+            "Couldn't update that agent's vault access.",
+          ),
+        ),
+      )
       .finally(() => setPending(null));
   };
 
@@ -87,14 +103,21 @@ export function VaultMcpSection() {
           setNotice("No supported agent installations were detected on this computer.");
         }
         if (result.failed.length > 0) {
-          setError(
-            result.failed
-              .map((entry) => `${entry.agent}: ${entry.code}: ${entry.error}`)
-              .join("; "),
-          );
+          const agents = result.failed.map((entry) => entry.agent).join(", ");
+          setError({
+            text: `Couldn't register ferryx-vault for: ${agents}.`,
+            detail: result.failed.map((entry) => `${entry.agent}: ${entry.code}: ${entry.error}`).join("\n"),
+          });
         }
       })
-      .catch((failure: unknown) => setError(describe(failure)))
+      .catch((failure: unknown) =>
+        setError(
+          mcpError(
+            failure,
+            "Couldn't install vault access for detected agents.",
+          ),
+        ),
+      )
       .finally(() => setInstallingDetected(false));
   };
 
@@ -125,7 +148,7 @@ export function VaultMcpSection() {
         <div data-testid="vault-mcp-unloaded" className="text-[13px]">
           {error ? (
             <>
-              <AlertText className="break-words">{error}</AlertText>
+              <ErrorNote error={error} className="text-[13px]" />
               <MicroButton
                 type="button"
                 variant="outline"
@@ -188,16 +211,35 @@ export function VaultMcpSection() {
           );
         })
       )}
-      {loaded && error ? (
-        <AlertText>
-          {error}
-        </AlertText>
-      ) : null}
+      {loaded && error ? <ErrorNote error={error} className="text-[13px]" /> : null}
     </div>
   );
 }
 
-function describe(failure: unknown): string {
-  const { code, message } = extractVaultError(failure);
-  return message === code ? code : `${code}: ${message}`;
+function mcpError(failure: unknown, lead: string): PlainError {
+  switch (extractVaultError(failure).code) {
+    case "CONFIG_UNPARSABLE":
+      return {
+        text: "Couldn't read that agent's configuration file. Check that it's valid JSON and try again.",
+        detail: errorDetail(failure),
+      };
+    case "METHOD_NOT_AVAILABLE":
+    case "DAEMON_UPGRADE_REQUIRED":
+      return {
+        text: "This version of Ferryx doesn't support agent registration yet. Update Ferryx and try again.",
+        detail: errorDetail(failure),
+      };
+    case "BROKER_UNAVAILABLE":
+      return {
+        text: "The vault service is not available right now.",
+        detail: errorDetail(failure),
+      };
+    case "VAULT_UNAVAILABLE":
+      return {
+        text: "The vault needs the desktop app.",
+        detail: errorDetail(failure),
+      };
+    default:
+      return plainError(failure, lead);
+  }
 }

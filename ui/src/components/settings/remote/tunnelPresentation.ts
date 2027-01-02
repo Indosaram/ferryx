@@ -41,13 +41,13 @@ export const TUNNEL_STALE_BADGE_CLASSES = "border-status-warning/50 text-status-
 export const TUNNEL_FAILURE_REASONS: Record<TunnelFailureCode, string> = {
   port_in_use: "The local port is already in use.",
   host_unreachable: "The SSH host could not be reached.",
-  auth_failed: "The host rejected the SSH credentials.",
+  auth_failed: "The host rejected the SSH sign-in details.",
   host_key_rejected: "The host key changed or is not trusted.",
   channel_failed: "The forwarding channel failed.",
   unsupported_platform: "This platform cannot forward ports.",
   unsupported_config: "The host's SSH configuration is not supported.",
   daemon_unavailable: "The background service is not available.",
-  credential_unavailable: "The stored credential could not be read.",
+  credential_unavailable: "The saved sign-in details could not be read.",
   host_changed: "The machine's connection details changed.",
 };
 

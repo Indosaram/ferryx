@@ -17,6 +17,7 @@ import { captureLayoutRecords, withLayoutRecords } from "./layoutMemories";
 import {
   applySharedLayout,
   applySharedLayoutToState,
+  canonicalJson,
   createLayoutSyncLoop,
   decodeSharedLayout,
   ownerLayoutSessions,
@@ -34,6 +35,8 @@ import {
   unshownSharedTabs,
   wireWorktreeKey,
   worktreePathDigest,
+  withAnswer,
+  withMine,
   withShown,
   withUnshownTabs,
   type LayoutSyncLoop,
@@ -1301,6 +1304,32 @@ describe("a browser pane moved to another tab and back while the put is on its w
     const closed = [paneTab("a"), paneTab("b")];
     expect(placesOf(mergeLayouts({ base: before, seen: before, mine: before, theirs: closed }).tabs)).toEqual([]);
     expect(placesOf(mergeLayouts({ base: before, seen: before, mine: before, theirs: moved }).tabs)).toEqual(["tab-b"]);
+  });
+
+  it("stays closed when closed here while another window moved it, without closing moved or unseen panes", () => {
+    const closed = [paneTab("a"), paneTab("b")];
+    expect(placesOf(mergeLayouts({ base: before, seen: before, mine: closed, theirs: moved }).tabs)).toEqual([]);
+
+    const file: SharedPane = { type: "leaf", leafId: "leaf-file", backendSessionId: "", paneKind: "file", fileRelPath: "a.ts" };
+    const withFile = [paneTab("a", split(pane("a"), file))];
+    const movedFile = [paneTab("a"), paneTab("b", file)];
+    expect(mergeLayouts({ base: withFile, seen: withFile, mine: [paneTab("a")], theirs: movedFile }).tabs).toEqual([paneTab("a")]);
+
+    // Never shown here: must not be closed.
+    expect(placesOf(mergeLayouts({ base: closed, seen: closed, mine: closed, theirs: moved }).tabs)).toEqual(["tab-b"]);
+    // Moved here to another tab rather than closed: must not be closed.
+    const movedHere = [paneTab("a"), paneTab("b"), paneTab("c", browser)];
+    expect(placesOf(mergeLayouts({ base: before, seen: before, mine: movedHere, theirs: moved }).tabs)).toContain("tab-b");
+    // Shared default leaf ids in another tab are distinct panes, not the closed one.
+    const sharedFileA: SharedPane = { type: "leaf", leafId: "leaf-init", backendSessionId: "", paneKind: "file", fileRelPath: "a.ts" };
+    const sharedFileB: SharedPane = { type: "leaf", leafId: "leaf-init", backendSessionId: "", paneKind: "file", fileRelPath: "b.ts" };
+    expect(mergeLayouts({ base: [paneTab("a", sharedFileA)], seen: [paneTab("a", sharedFileA)], mine: [], theirs: [paneTab("b", sharedFileB)] }).tabs)
+      .toEqual([paneTab("b", sharedFileB)]);
+  });
+
+  it("stays in one tab when moved to different tabs in two windows", () => {
+    const movedHere = [paneTab("a"), paneTab("b"), paneTab("c", browser)];
+    expect(placesOf(mergeLayouts({ base: before, seen: before, mine: movedHere, theirs: moved }).tabs)).toEqual(["tab-b"]);
   });
 });
 
@@ -4385,5 +4414,188 @@ describe("the panes shown since the last document", () => {
     for (let index = 0; index < 300; index += 1) shown = withShown(shown, [], [paneTab(`${index}`)]);
     expect(shown).toHaveLength(256);
     expect([shown[0]![1], shown.at(-1)![1]]).toEqual(["44", "299"]);
+  });
+});
+
+describe("readAgain", () => {
+  const browserTab = (id: string): SharedTab => ({
+    id, kind: "browser", label: id, pinned: false, paneTree: null,
+    content: { paneKind: "browser", url: `https://${id}.test/` },
+  });
+
+  it("never drops an in-flight fresh read so steady 300 ms events with 400 ms reads still show the new tab", async () => {
+    vi.useFakeTimers();
+    try {
+      let stored: SharedLayout = { ...emptyDoc(1), tabs: [browserTab("initial")] };
+      let local: SharedTab[] = [];
+      const applied: SharedLayout[] = [];
+      const loop = createLayoutSyncLoop({
+        isPaired: false,
+        transport: {
+          get: async (after) => {
+            if (after === null) {
+              return await new Promise<SharedLayout>((resolve) => {
+                setTimeout(() => resolve(stored), 400);
+              });
+            }
+            return await new Promise<SharedLayout>(() => {});
+          },
+          put: async (base, tabs) => ({ layout: { ...emptyDoc(base + 1), tabs }, conflict: false }),
+        },
+        readLocal: () => local,
+        applyRemote: (doc) => {
+          local = doc.tabs;
+          applied.push(doc);
+        },
+      });
+      void loop.start();
+      await vi.advanceTimersByTimeAsync(400);
+      expect(applied.at(-1)?.tabs.map((t) => t.id)).toEqual(["initial"]);
+
+      stored = { ...emptyDoc(2), tabs: [browserTab("initial"), browserTab("steady")] };
+      // Steady 300 ms events while each fresh read takes 400 ms: the fresh read must finish and show.
+      loop.readAgain();
+      await vi.advanceTimersByTimeAsync(300);
+      loop.readAgain();
+      await vi.advanceTimersByTimeAsync(150);
+      expect(applied.at(-1)?.tabs.map((t) => t.id)).toEqual(["initial", "steady"]);
+      loop.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps a restart notice received while adopt() awaits so the next read is fresh", async () => {
+    let stored: SharedLayout = { ...emptyDoc(1), startId: "s1", tabs: [browserTab("before")] };
+    let local: SharedTab[] = [];
+    const adoptStarted = deferred<void>();
+    const adoptRelease = deferred<void>();
+    const secondRead = deferred<number | null>();
+    const showedRestarted = deferred<SharedLayout>();
+    let gets = 0;
+    let applies = 0;
+    const loop = createLayoutSyncLoop({
+      isPaired: false,
+      transport: {
+        get: async (after) => {
+          gets += 1;
+          if (gets === 2) secondRead.resolve(after);
+          if (after === null) return stored;
+          return await new Promise<SharedLayout>(() => {});
+        },
+        put: async (base, tabs) => ({ layout: { ...emptyDoc(base + 1), tabs }, conflict: false }),
+      },
+      readLocal: () => local,
+      applyRemote: async (doc) => {
+        applies += 1;
+        if (applies === 1) {
+          adoptStarted.resolve();
+          await adoptRelease.promise;
+        }
+        local = doc.tabs;
+        if (doc.tabs.some((t) => t.id === "restarted")) showedRestarted.resolve(doc);
+      },
+    });
+    void loop.start();
+    await adoptStarted.promise;
+    // The stream reconnects while adopt() is still awaiting; adopt() finishing must not clear it.
+    stored = { ...emptyDoc(1), startId: "s2", tabs: [browserTab("restarted")] };
+    loop.readAgain();
+    adoptRelease.resolve();
+    expect(await secondRead.promise).toBeNull();
+    const shown = await showedRestarted.promise;
+    expect(shown.tabs.map((t) => t.id)).toEqual(["restarted"]);
+    loop.stop();
+  });
+
+  it("retries a fresh read after a failed or empty fresh read following readAgain", async () => {
+    vi.useFakeTimers();
+    try {
+      let stored: SharedLayout = { ...emptyDoc(1), startId: "s1", tabs: [browserTab("before")] };
+      let local: SharedTab[] = [];
+      const afters: Array<number | null> = [];
+      const adoptStarted = deferred<void>();
+      const adoptRelease = deferred<void>();
+      const loop = createLayoutSyncLoop({
+        isPaired: false,
+        transport: {
+          get: async (after) => {
+            afters.push(after);
+            if (afters.length === 1) return stored;
+            if (afters.length === 2) throw new Error("transient");
+            if (afters.length === 3) return null;
+            return after === null ? stored : await new Promise<SharedLayout>(() => {});
+          },
+          put: async (base, tabs) => ({ layout: { ...emptyDoc(base + 1), tabs }, conflict: false }),
+        },
+        readLocal: () => local,
+        applyRemote: async (doc) => {
+          if (local.length === 0) { adoptStarted.resolve(); await adoptRelease.promise; }
+          local = doc.tabs;
+        },
+      });
+      void loop.start();
+      await adoptStarted.promise;
+      stored = { ...emptyDoc(1), startId: "s2", tabs: [browserTab("restarted")] };
+      loop.readAgain();
+      adoptRelease.resolve();
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(afters.slice(0, 4)).toEqual([null, null, null, null]);
+      expect(local.map((t) => t.id)).toEqual(["restarted"]);
+      loop.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("the values a window remembers as replaced", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  const named = (customLabel: string): SharedTab => ({ ...web("a"), customLabel });
+  const memoryOf = (tabs: SharedTab[]): LayoutSyncMemory => ({
+    known: { ...emptyDoc(1), tabs }, seen: null, unanswered: [], mine: tabs, doubted: new Set(), named: new Set(),
+  });
+  /** What the replaced `field` of the tabs was, after the edits that made `edits` of `first`, one by one. */
+  const formerly = (field: string, first: SharedTab, ...edits: SharedTab[]) => edits
+    .reduce((memory, tab) => withMine(memory, [tab]), memoryOf([first]))
+    .replaced?.filter(([, name]) => name === field).map(([, , value]) => value) ?? [];
+
+  it("keeps more than the last former value of a tab", () => {
+    expect(formerly("label", web("a", "one"), web("a", "two"), web("a", "three"))).toEqual(["one", "two"]);
+  });
+
+  it("does not remember the former titles of a terminal, which nobody gave", () => {
+    expect(formerly("label", paneTab("a"), { ...paneTab("a"), label: "vim" })).toEqual([]);
+  });
+
+  it("remembers what a put whose answer was lost replaced", () => {
+    const sent = [named("new")];
+    const memory = { ...memoryOf([named("old")]), unanswered: [{ revision: 2, tabs: canonicalJson(sent), mine: sent }] };
+    expect(withAnswer(memory, { ...emptyDoc(2), tabs: sent })?.replaced).toContainEqual(["a", "customLabel", "old"]);
+  });
+
+  it("takes a value it replaced for older in the first document it meets after a restart", async () => {
+    // An older daemon names no start, so the first document continues the empty one read before it.
+    let stored: SharedLayout = { ...emptyDoc(1), tabs: [named("between")] };
+    const one = windowOn(ownerMock(), [named("new")], undefined, {
+      isPaired: false,
+      resume: {
+        known: emptyDoc(0), seen: [named("first")], unanswered: [], mine: [named("new")], doubted: new Set(), named: new Set(),
+        replaced: [["a", "customLabel", "first"], ["a", "customLabel", "between"]],
+      },
+      transport: {
+        get: async () => stored,
+        put: async (base, tabs) => {
+          if (base !== stored.revision) return { layout: stored, conflict: true };
+          stored = { ...stored, revision: base + 1, tabs };
+          return { layout: stored, conflict: false };
+        },
+      },
+    });
+    await one.loop.syncOnce();
+    expect(stored.tabs).toEqual([named("new")]);
+    one.loop.stop();
   });
 });

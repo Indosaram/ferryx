@@ -13,6 +13,8 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 
+import { SupervisorReconnecting } from "./supervisorPanel/SupervisorReconnecting";
+import { ErrorNote } from "./ui/ErrorNote";
 import { cn } from "../lib/cn";
 import { copyTextToClipboard } from "../lib/clipboard";
 import {
@@ -23,6 +25,8 @@ import {
 } from "../lib/filePreviewExtras";
 import type { RemotePreviewOrigin } from "../lib/filePreviewTypes";
 import { findPreviewMatches, splitPreviewLines } from "../lib/previewMarkdown";
+import { isSupervisorConnectionFailure } from "../lib/supervisorConnection";
+import { plainError, type PlainError } from "../lib/userFacingError";
 
 const SLICE_STEP_BYTES = 256 * 1024;
 const FOLLOW_INTERVAL_MS = 2000;
@@ -51,8 +55,9 @@ export function FilePreviewLargeText({
 }: FilePreviewLargeTextProps) {
   const [slice, setSlice] = useState<FilePreviewSliceResponse | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [pollWarning, setPollWarning] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
+  const [pollWarning, setPollWarning] = useState<PlainError | null>(null);
+  const [reconnecting, setReconnecting] = useState(false);
   const [following, setFollowing] = useState(false);
   const [wordWrap, setWordWrap] = useState(true);
   const [query, setQuery] = useState("");
@@ -105,13 +110,20 @@ export function FilePreviewLargeText({
         setSlice(result);
         setError(null);
         setPollWarning(null);
+        setReconnecting(false);
       } catch (err) {
         if (seq !== seqRef.current) return;
-        const msg = err instanceof Error ? err.message : "Could not load file slice.";
         if (silent) {
-          setPollWarning(msg);
+          if (isSupervisorConnectionFailure(err)) {
+            setReconnecting(true);
+            setPollWarning(null);
+          } else {
+            setReconnecting(false);
+            setPollWarning(plainError(err, "Live refresh paused."));
+          }
         } else {
-          setError(msg);
+          setReconnecting(false);
+          setError(plainError(err, "Couldn't load this part of the file."));
         }
       } finally {
         if (seq === seqRef.current) setLoading(false);
@@ -365,16 +377,19 @@ export function FilePreviewLargeText({
         </div>
       </div>
 
-      {pollWarning && slice ? (
-        <div role="status" className="border-b border-amber-500/20 bg-amber-500/10 px-3 py-1 text-[11px] text-amber-200">
-          Live refresh paused: {pollWarning}
+      {reconnecting && following && slice ? (
+        <div className="border-b border-border bg-muted/30 px-3 py-1">
+          <SupervisorReconnecting />
         </div>
+      ) : pollWarning && slice ? (
+        <ErrorNote
+          error={pollWarning}
+          className="border-b border-amber-500/20 bg-amber-500/10 px-3 py-1 text-[11px] text-amber-200"
+        />
       ) : null}
 
       {error ? (
-        <div role="alert" className="p-4 text-xs text-destructive">
-          {error}
-        </div>
+        <ErrorNote error={error} className="p-4 text-xs" />
       ) : loading && !slice ? (
         <div className="flex flex-1 items-center justify-center text-xs text-muted-foreground">
           Loading file slice…

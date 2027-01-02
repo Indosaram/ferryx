@@ -42,7 +42,8 @@ describe("SetupChecklist", () => {
     expect(container.querySelectorAll(".animate-spin")).toHaveLength(0);
     expect(screen.getByTestId("setup-checklist-core")).toHaveAttribute("data-state", "blocked");
     expect(screen.getByTestId("setup-checklist-core")).toHaveTextContent("Needs attention:");
-    expect(screen.getByTestId("setup-checklist-core-detail")).toHaveTextContent("MHC_X");
+    expect(screen.getByTestId("setup-checklist-core-detail")).toHaveTextContent("Failing");
+    expect(screen.getByTestId("setup-checklist-core-detail")).not.toHaveTextContent("MHC_X");
   });
 
   it("puts the adopt action on the earlier-jobs row only while jobs wait", () => {

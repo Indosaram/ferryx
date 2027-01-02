@@ -282,7 +282,10 @@ describe("NativeTerminalPane remote file drop integration", () => {
 
     await waitFor(() => {
       expect(toastMocks.error).toHaveBeenCalledWith(
-        expect.stringContaining("File exceeds 30 MiB"),
+        "Couldn't upload the dropped files. Something went wrong. Try again.",
+        expect.objectContaining({
+          action: expect.objectContaining({ label: "Copy details" }),
+        }),
       );
     });
 

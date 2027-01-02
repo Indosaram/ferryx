@@ -61,6 +61,10 @@ pub struct RdSessionStats {
     pub capture_to_present_us: Option<LatencyStats>,
     #[serde(serialize_with = "serialize_optional_latency")]
     pub input_to_draw_submit_us: Option<LatencyStats>,
+    #[serde(serialize_with = "serialize_optional_latency")]
+    pub viewer_decode_wait_us: Option<LatencyStats>,
+    #[serde(serialize_with = "serialize_optional_latency")]
+    pub viewer_presentation_hold_us: Option<LatencyStats>,
     pub audio_video_source_offset_us: Option<i64>,
 }
 
@@ -239,6 +243,10 @@ impl RdTelemetry {
             network_us: receiver.as_ref().and_then(|r| r.network_us),
             capture_to_present_us: receiver.as_ref().and_then(|r| r.capture_to_present_us),
             input_to_draw_submit_us: receiver.as_ref().and_then(|r| r.input_to_draw_submit_us),
+            viewer_decode_wait_us: receiver.as_ref().and_then(|r| r.viewer_decode_wait_us),
+            viewer_presentation_hold_us: receiver
+                .as_ref()
+                .and_then(|r| r.viewer_presentation_hold_us),
             audio_video_source_offset_us: receiver
                 .as_ref()
                 .and_then(|r| r.audio_video_source_offset_us),
@@ -422,6 +430,8 @@ mod tests {
             network_us: Some(stats_of(5, 6, 7, 8)),
             capture_to_present_us: Some(stats_of(9, 10, 11, 12)),
             input_to_draw_submit_us: Some(stats_of(13, 14, 15, 16)),
+            viewer_decode_wait_us: Some(stats_of(17, 18, 19, 20)),
+            viewer_presentation_hold_us: Some(stats_of(21, 22, 23, 24)),
             audio_video_source_offset_us: Some(-1_500),
             ..ReceiverSnapshot::default()
         };
@@ -438,6 +448,11 @@ mod tests {
             merged.input_to_draw_submit_us,
             Some(stats_of(13, 14, 15, 16))
         );
+        assert_eq!(merged.viewer_decode_wait_us, Some(stats_of(17, 18, 19, 20)));
+        assert_eq!(
+            merged.viewer_presentation_hold_us,
+            Some(stats_of(21, 22, 23, 24))
+        );
         assert_eq!(merged.audio_video_source_offset_us, Some(-1_500));
 
         let absent = telemetry.snapshot(None, start);
@@ -448,6 +463,8 @@ mod tests {
         assert_eq!(absent.network_us, None);
         assert_eq!(absent.capture_to_present_us, None);
         assert_eq!(absent.input_to_draw_submit_us, None);
+        assert_eq!(absent.viewer_decode_wait_us, None);
+        assert_eq!(absent.viewer_presentation_hold_us, None);
         assert_eq!(absent.audio_video_source_offset_us, None);
     }
 

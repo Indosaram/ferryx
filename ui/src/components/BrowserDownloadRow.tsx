@@ -1,6 +1,22 @@
 import { AlertCircle, CheckCircle2, ExternalLink, Folder, Pause, Play, RotateCw, X, XCircle } from "lucide-react";
 import type { DownloadRecord } from "../lib/browserTauri";
-import { downloadFailureLabel } from "../lib/browserSystem";
+import type { PlainError } from "../lib/userFacingError";
+import { ErrorNote } from "./ui/ErrorNote";
+
+function plainDownloadFailureLabel(failure: string | null | undefined): string {
+  switch (failure) {
+    case "diskFull":
+      return "Disk full";
+    case "accessDenied":
+      return "Folder not writable";
+    case "network":
+      return "Network error";
+    case "server":
+      return "Server refused";
+    default:
+      return "Failed";
+  }
+}
 
 export function sanitizeDownloadFilename(raw: string): string {
   if (!raw || typeof raw !== "string") return "download";
@@ -35,7 +51,7 @@ export interface BrowserDownloadRowProps {
   record: DownloadRecord;
   /** The finished file is gone from disk. */
   missing?: boolean;
-  actionError?: string;
+  actionError?: PlainError | string;
   onClearError?: (id: string) => void;
   onCancel: (id: string) => void;
   /** Pause (true) or resume (false). */
@@ -107,7 +123,7 @@ export function BrowserDownloadRow({
               data-testid={`download-failure-${item.id}`}
               data-failure={item.failure ?? undefined}
             >
-              {downloadFailureLabel(item.failure, item.error)}
+              {plainDownloadFailureLabel(item.failure)}
             </span>
           ) : isCancelled ? (
             <span className="rounded bg-muted px-1 py-0.2 text-[10px] text-muted-foreground">Cancelled</span>
@@ -128,8 +144,8 @@ export function BrowserDownloadRow({
         ) : null}
 
         {actionError ? (
-          <div className="mt-0.5 flex items-center justify-between gap-2 text-[10px] text-destructive">
-            <span>{actionError}</span>
+          <div className="mt-0.5 flex items-start justify-between gap-2">
+            <ErrorNote error={actionError} className="min-w-0 flex-1 text-[10px]" />
             {onClearError ? (
               <button
                 type="button"

@@ -4,7 +4,9 @@
 import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { ErrorNote } from "../../components/ui/ErrorNote";
 import { toIpcError } from "../../lib/tauri";
+import { errorDetail, type PlainError } from "../../lib/userFacingError";
 import { Button } from "../common/ui/button";
 import {
   AlertComputerContext,
@@ -61,7 +63,7 @@ export function MailAlertsPane({ pane, api }: { readonly pane: PaneDefinition; r
   const [delivery, setDelivery] = useState<AlertDelivery | null>(null);
   const [attention, setAttention] = useState<readonly string[]>([]);
   const [busy, setBusy] = useState(false);
-  const [problem, setProblem] = useState<{ accountId: string; code: string } | null>(null);
+  const [problem, setProblem] = useState<{ accountId: string; code: string; detail: string | null } | null>(null);
   const sequenceRef = useRef(0);
   // One automatic restore per account and computer while this pane is open.
   const restoredRef = useRef(new Set<string>());
@@ -110,9 +112,9 @@ export function MailAlertsPane({ pane, api }: { readonly pane: PaneDefinition; r
     setProblem(null);
     try {
       const code = await work();
-      if (code) setProblem({ accountId, code });
+      if (code) setProblem({ accountId, code, detail: PROBLEMS.has(code) ? null : code });
     } catch (error) {
-      setProblem({ accountId, code: toIpcError(error).code });
+      setProblem({ accountId, code: toIpcError(error).code, detail: errorDetail(error) });
     }
     await load();
     setBusy(false);
@@ -219,10 +221,12 @@ export function MailAlertsPane({ pane, api }: { readonly pane: PaneDefinition; r
     );
   }
 
-  const failureText = (code: string) =>
-    PROBLEMS.has(code)
-      ? t(`mailAlerts.problem.${code}`, { computer: computer?.label ?? "" })
-      : t("mailAlerts.problem.other", { code });
+  const failureError = (item: { code: string; detail: string | null }): PlainError => ({
+    text: PROBLEMS.has(item.code)
+      ? t(`mailAlerts.problem.${item.code}`, { computer: computer?.label ?? "" })
+      : t("mailAlerts.problem.other"),
+    detail: item.detail,
+  });
 
   const emailsOf = (ids: readonly string[]) =>
     overview.accounts.filter((account) => account.mode !== "off" && ids.includes(account.accountId))
@@ -257,7 +261,7 @@ export function MailAlertsPane({ pane, api }: { readonly pane: PaneDefinition; r
           </p>
         ) : null}
         {overview.removedPending ? <p className="text-xs leading-5 text-muted-foreground">{t("mailAlerts.removalPending")}</p> : null}
-        {problem && !problem.accountId ? <p role="alert" className="text-sm text-destructive">{failureText(problem.code)}</p> : null}
+        {problem && !problem.accountId ? <ErrorNote error={failureError(problem)} className="text-sm" /> : null}
         {overview.accounts.length === 0 ? <p className="text-sm text-muted-foreground">{t("mailAlerts.noAccounts")}</p> : null}
         {overview.accounts.map((account) => {
           const chosen = account.computer;
@@ -341,7 +345,7 @@ export function MailAlertsPane({ pane, api }: { readonly pane: PaneDefinition; r
                   ) : null}
                 </div>
                 {problem?.accountId === account.accountId ? (
-                  <p role="alert" className="text-xs text-destructive">{failureText(problem.code)}</p>
+                  <ErrorNote error={failureError(problem)} />
                 ) : null}
               </div>
             </SectionCard>

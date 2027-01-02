@@ -10,7 +10,9 @@ import {
 import * as api from "../../api";
 import { deleteOrConfirmPermanent } from "../../delete_flow";
 import type { EmailDetail, ComposeEmailRequest } from "../../types";
-import { useToast } from "../ui/Toast";
+import { errorToastMessage, useToast } from "../ui/Toast";
+import { ErrorNote } from "../../../../components/ui/ErrorNote";
+import type { PlainError } from "../../../../lib/userFacingError";
 import { useConfirm } from "../ui/ConfirmDialog";
 import { Avatar } from "../ui/Avatar";
 import { EmailDetailSkeleton } from "../ui/Skeleton";
@@ -27,7 +29,7 @@ import { useSettings } from "../../hooks/useSettings";
 import { EmailBodyView } from "../layout/EmailBodyView";
 import { UndoSendToast } from "../common/UndoSendToast";
 import { queueUndoableSend, undoQueuedSend } from "../../undo_send";
-import { mailErrorMessage } from "../../mail_errors";
+import { mailPlainError } from "../../mail_errors";
 import { useTranslation } from "react-i18next";
 import { fetchReplyThreading } from "../../hooks/useQuickReply";
 import { AddressPopover } from "../email/AddressPopover";
@@ -52,7 +54,7 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
   const { undoSendDelay } = useSettings();
   const [emailDetail, setEmailDetail] = useState<EmailDetail | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | string | null>(null);
 
   const [quickReplyText, setQuickReplyText] = useState("");
   const [quickReplySending, setQuickReplySending] = useState(false);
@@ -86,9 +88,9 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
       }
     } catch (err) {
       if (background) {
-        toast("error", mailErrorMessage(err, t("reader.loadFailed")));
+        toast("error", errorToastMessage(err, t("reader.loadFailed")));
       } else {
-        setError(mailErrorMessage(err, t("reader.loadFailed")));
+        setError(mailPlainError(err, t("reader.loadFailed")));
       }
     } finally {
       setLoading(false);
@@ -124,7 +126,7 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
       };
       void openCompose(payload);
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : t("reader.replyFailed"));
+      toast("error", errorToastMessage(err, t("reader.replyFailed")));
     }
   };
 
@@ -149,7 +151,7 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
       };
       void openCompose(payload);
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : t("reader.forwardFailed"));
+      toast("error", errorToastMessage(err, t("reader.forwardFailed")));
     }
   };
 
@@ -174,7 +176,7 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
       void emitMailUpdated(emailDetail.email.id, "delete");
       closeSelf();
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : t("reader.deleteFailed"));
+      toast("error", errorToastMessage(err, t("reader.deleteFailed")));
     }
   };
 
@@ -189,7 +191,7 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
       );
       void emitMailUpdated(emailDetail.email.id, "toggleStar");
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : t("reader.starFailed"));
+      toast("error", errorToastMessage(err, t("reader.starFailed")));
     }
   };
 
@@ -221,7 +223,7 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
       toast("success", t("reader.replySent"));
       void emitMailUpdated(email.id, "send");
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : t("reader.sendReplyFailed"));
+      toast("error", errorToastMessage(err, t("reader.sendReplyFailed")));
     } finally {
       setQuickReplySending(false);
     }
@@ -247,7 +249,7 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
       setQuickReplyText(pending.text);
       toast("success", t("reader.sendCancelled"));
     } catch (err) {
-      toast("error", mailErrorMessage(err, t("reader.undoFailed")));
+      toast("error", errorToastMessage(err, t("reader.undoFailed")));
     }
   }
 
@@ -265,7 +267,10 @@ export function ReaderWindow({ emailId }: ReaderWindowProps) {
     return (
       <div className="flex h-screen flex-col items-center justify-center bg-background text-foreground">
         <div className="absolute inset-x-0 top-0 h-8" data-tauri-drag-region />
-        <p role="alert" className="max-w-sm px-6 text-center text-sm text-destructive">{error ?? t("reader.notFound")}</p>
+        <ErrorNote
+          error={error ?? t("reader.notFound")}
+          className="max-w-sm px-6 text-center text-sm"
+        />
         <div className="mt-4 flex items-center gap-2">
           <button
             type="button"

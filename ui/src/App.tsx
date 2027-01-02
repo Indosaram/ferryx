@@ -1,5 +1,5 @@
 import { exit as exitApp } from "@tauri-apps/plugin-process";
-import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps } from "react";
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type CSSProperties } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 import { STARTUP_TIMEOUT_MS } from "./lib/startupTimeout";
@@ -58,7 +58,9 @@ import {
   loadCollapseOverrides,
   loadWorktreeOrder,
   saveActivityMode,
+  subscribeSidebarPersistence,
   type ActivityMode,
+  type WorktreeOrder,
 } from "./lib/sidebarPersistence";
 import { deduplicateSidebarProjects } from "./components/sidebar/sidebarDedup";
 import { projectDisplayLabel } from "./components/sidebar/sidebarLabels";
@@ -81,6 +83,7 @@ import { browserTabNavigation } from "./lib/browserTabNavigation";
 import { useBrowserLibrarySync } from "./lib/browserLibrarySync";
 import { listen } from "@tauri-apps/api/event";
 import { CLI_OPEN_FILE_EVENT, parseCliOpenFilePayload } from "./lib/cliOpenFile";
+import { CLI_OPEN_RD_SHARE_EVENT, parseCliOpenRdSharePayload } from "./lib/cliOpenRdShare";
 import { registerBuiltInBrowserLinkOpener, registerWorktreePathOpener } from "./lib/linkRouting";
 import {
   adoptCliBrowserSession,
@@ -170,6 +173,9 @@ import { setSupervisorChatLink } from "./lib/supervisorChatLink";
 import { SupervisorTerminalView } from "./components/supervisorChat/SupervisorTerminalView";
 import { supervisorViewHandlers, supervisorViewTakes } from "./lib/supervisorViewShortcuts";
 import { isMachineUnreachable, projectConnectFailureCopy, recoveryReasonCopy, spawnFailureReason } from "./lib/recoveryReasonCopy";
+import { isSupervisorConnectionFailure, RECONNECT_RETRY_MS, reconnectingText } from "./lib/supervisorConnection";
+import { toastError } from "./lib/toastError";
+import { userFacingError } from "./lib/userFacingError";
 import { machineLossCount, machineRefusalCount, machineSuccessCount, noteMachineAnswered, noteMachineAsked, noteMachineFailure, onMachineReturned, pairedMachineKey, sshMachineKey } from "./lib/machineContact";
 import { watchSshPaneContact } from "./state/sshPaneContact";
 import { usePairedHostReachability } from "./lib/pairedHostReachability";
@@ -184,7 +190,7 @@ import { useTipAndStarNag } from "./state/useTipAndStarNag";
 import { GettingStartedChecklist } from "./components/onboarding/GettingStartedChecklist";
 import { SetupProgressPanel } from "./components/onboarding/SetupProgressPanel";
 import { buildSetupProgress } from "./lib/setupProgress";
-import { DaemonConnectionBanner } from "./components/DaemonConnectionBanner";
+import { DAEMON_RECONNECTING_CODES, DaemonConnectionBanner } from "./components/DaemonConnectionBanner";
 import { DaemonSupervisionBanner } from "./components/DaemonSupervisionBanner";
 import { RemoteDesktopConsentDialog } from "./components/settings/remote/RemoteDesktopHostSection";
 import { GlobalRemoteDesktopCanvas, liveRemoteDesktopSessionCount } from "./components/remoteDesktop/GlobalRemoteDesktopCanvas";
@@ -285,7 +291,7 @@ import {
 } from "./lib/tauri";
 import * as tauriApi from "./lib/tauri";
 import { dagRemoteWatchTargets, useDagWatchLifecycle } from "./lib/useDagWatchLifecycle";
-import { extractIpcErrorMessage, getCachedSshHosts, useSshHosts } from "./lib/sshHosts";
+import { getCachedSshHosts, useSshHosts } from "./lib/sshHosts";
 import { useTailscaleTargetsByHost } from "./lib/tailscaleDiscovery";
 import { createPairedDaemonProjectAdapter } from "./lib/pairedDaemonProject";
 import { isUnadoptedPane, retryUnadoptedPane, settleExitedPairedPane, settleLostPairedPane } from "./lib/pairedPaneRebind";
@@ -347,6 +353,13 @@ import { useDesktopSidebarPublisher } from "./lib/desktopSidebarSync";
 import { useOwnerPaneMarks, useParkedSnapshots } from "./state/useOwnerPaneMarks";
 import type { LaneLifecycleState, LanePullRequestView, SidebarLaneLifecycle } from "./lib/sidebarPersistence";
 import { worktreeLifecycleIdentity, type LaneOwner } from "./lib/sidebarPersistence";
+import {
+  loadWorktreeOrderOutbox,
+  overlayOutboxOnLaneOrder,
+  subscribeWorktreeOrderOutbox,
+  worktreeOrderAlertText,
+  type WorktreeOrderOutboxMap,
+} from "./lib/worktreeOrderOutbox";
 import { laneOwnerLookup } from "./lib/accountProjectIdentity";
 import {
   isTerminalTab,
@@ -357,14 +370,15 @@ import {
   type WorkspaceTab,
   type Worktree,
 } from "./lib/types";
-import { registerWindowCloseGuard, startUpdatePolling } from "./lib/updater";
+import { startUpdatePolling } from "./lib/updater";
+import { useWindowCloseGuard } from "./lib/useWindowCloseGuard";
 import { maybeShowWindowsStoreMigrationNotice } from "./lib/windowsStoreMigration";
 import { collectLeafIds, findLeaf, type PaneDirection, type PaneView } from "./state/paneTree";
 import { usePendingWorktree } from "./state/pendingWorktree";
 import { openCreatedWorktree, type WorktreeSetupIo } from "./lib/worktreeSetup";
 import { findDirectionalLeafId, type PaneFocusDirection } from "./state/paneGeometry";
 import { clearDeletedSessions } from "./state/deletedWorktrees";
-import { moveClosedWindowPanes } from "./state/closedWindow";
+import { moveClosedWindowPanes, type MovedProject } from "./state/closedWindow";
 import { ensureBrowserSessionOnShow, useBrowserSessionHydration } from "./state/browserSessionHydration";
 import { markBrowserSessionFailure } from "./state/browserSessionFailures";
 import { getWorkspaceRestoreStatus, isWorkspaceUnread, preloadWorkspaceSnapshots, useWorkspaceRestore } from "./state/workspaceRestore";
@@ -378,7 +392,7 @@ import { useWorkspaceRuntime } from "./state/workspaceRuntime";
 import { useLayoutSync, usePairedLayoutAdapter } from "./state/useLayoutSync";
 import { useParkedLayoutSync } from "./state/useParkedLayoutSync";
 import { useUnsavedPanes } from "./state/useUnsavedPanes";
-import { captureLayoutRecords, saveLayoutNow, setLayoutSaver, withLayoutRecords } from "./state/layoutMemories";
+import { captureLayoutRecords, onLayoutRead, saveLayoutNow, setLayoutSaver, withLayoutRecords } from "./state/layoutMemories";
 import { listPairedProjectWorktrees, readyPairedHost } from "./state/pairedProjectWorktrees";
 import { useMailUnreadCount } from "./mail/unreadStore";
 import { useMailShellMonitor } from "./mail/useMailShellMonitor";
@@ -582,6 +596,15 @@ function registrationCooldownMs(failures: number): number {
   return Math.min(30_000 * 2 ** Math.max(0, failures - 2), 120_000);
 }
 
+function isDaemonReconnectingCode(code: string | undefined): boolean {
+  return code !== undefined && DAEMON_RECONNECTING_CODES.has(code);
+}
+
+/** How long to wait before retrying a local background-service registration that is still reconnecting. */
+function daemonReconnectDelayMs(failures: number): number {
+  return Math.min(RECONNECT_RETRY_MS * 2 ** Math.max(0, failures - 1), 30_000);
+}
+
 type RemoteRetryState = {
   workspaceId: string;
   failures: number;
@@ -625,11 +648,12 @@ function formatIpcErrorSummary(error: { code: string; message: string }): string
 // Terminals in a project whose registration failed cannot spawn (WORKSPACE_NOT_FOUND), so
 // the failure is shown with its reason and a retry instead of only reaching the console.
 export function reportLocalRegistrationFailure(project: RegisteredProject, error: unknown): void {
+  if (isDaemonReconnectingCode(toIpcError(error).code)) return;
   const name = project.repoRoot.split(/[\\/]/).filter(Boolean).pop() ?? project.workspaceId;
-  const reason = extractIpcErrorMessage(error, "UNKNOWN");
+  const summary = userFacingError(error);
   toast.error(`Couldn't open project "${name}"`, {
     id: `local-registration:${project.workspaceId}`,
-    description: `New terminals in this project will fail until it registers. ${reason}`,
+    description: `New terminals in this project won't open until it connects. ${summary}`,
     duration: Infinity,
     action: {
       label: "Retry",
@@ -2029,6 +2053,7 @@ function WorkspaceApp({
     beginLaneLifecycle,
     cancelLaneLifecycle,
     refreshLaneLifecycles,
+    reorderWorktrees,
   } = useWorkspaceStore({
     workspaceId: activeProject.workspaceId,
     registeredProjects: projects,
@@ -2036,15 +2061,56 @@ function WorkspaceApp({
     subscription: "structure",
   });
   useDesktopQueueMigration(state.sessions);
-  const { laneOrder, laneLifecycles } = useLaneLifecycleModel(state.laneOrder, state.laneLifecycle, state.lanePinnedTabs, state.lanePullRequests, state.lanePending);
-  const laneOrderRef = useRef(laneOrder);
-  laneOrderRef.current = laneOrder;
-  const laneLifecyclesRef = useRef(laneLifecycles);
-  laneLifecyclesRef.current = laneLifecycles;
+  const { laneOrder: confirmedLaneOrder, laneLifecycles } = useLaneLifecycleModel(state.laneOrder, state.laneLifecycle, state.lanePinnedTabs, state.lanePullRequests, state.lanePending);
   // Rows are keyed by their owning machine only once the holder answered with key format 2.
   const laneOwners = renderedLaneOwners(state);
   const laneOwnersRef = useRef(laneOwners);
   laneOwnersRef.current = laneOwners;
+  const sidebarProjectGroups = useMemo(() => {
+    const deduped = deduplicateSidebarProjects(projects, sshHosts, remoteHostState, liveSshWorkspaceIds);
+    return groupProjects(deduped);
+  }, [liveSshWorkspaceIds, projects, remoteHostState, sshHosts]);
+  const [fallbackLocalOrder, setFallbackLocalOrder] = useState<WorktreeOrder>(() => loadWorktreeOrder());
+  const [fallbackOutbox, setFallbackOutbox] = useState<WorktreeOrderOutboxMap>(() => loadWorktreeOrderOutbox());
+  useEffect(() => {
+    const unsubLocal = subscribeSidebarPersistence(() => {
+      setFallbackLocalOrder(loadWorktreeOrder());
+    });
+    const unsubOutbox = subscribeWorktreeOrderOutbox(() => {
+      setFallbackOutbox(loadWorktreeOrderOutbox());
+    });
+    return () => {
+      unsubLocal();
+      unsubOutbox();
+    };
+  }, []);
+  const effectiveOutbox = state.laneOrderOutbox ?? fallbackOutbox;
+  const effectiveLifecycleStates = useMemo(() => {
+    if (!laneLifecycles) return state.laneLifecycle;
+    const states: Record<string, LaneLifecycleState> = { ...(state.laneLifecycle ?? {}) };
+    for (const [key, entry] of Object.entries(laneLifecycles)) {
+      states[key] = entry.state;
+    }
+    return states;
+  }, [laneLifecycles, state.laneLifecycle]);
+  const laneOrder = useMemo(
+    () => overlayOutboxOnLaneOrder(
+      confirmedLaneOrder,
+      effectiveOutbox,
+      sidebarProjectGroups,
+      laneOwnerLookup(laneOwners),
+      effectiveLifecycleStates,
+    ),
+    [confirmedLaneOrder, effectiveLifecycleStates, effectiveOutbox, laneOwners, sidebarProjectGroups],
+  );
+  const laneOrderError = useMemo(() => worktreeOrderAlertText(effectiveOutbox), [effectiveOutbox]);
+  const localWorktreeOrder = state.localWorktreeOrder ?? fallbackLocalOrder;
+  const localWorktreeOrderRef = useRef(localWorktreeOrder);
+  localWorktreeOrderRef.current = localWorktreeOrder;
+  const laneOrderRef = useRef(laneOrder);
+  laneOrderRef.current = laneOrder;
+  const laneLifecyclesRef = useRef(laneLifecycles);
+  laneLifecyclesRef.current = laneLifecycles;
   const [sidebarOpenMachines, setSidebarOpenMachines] = useState<ReadonlySet<string>>(() => new Set());
   const sidebarOpenMachinesRef = useRef(sidebarOpenMachines);
   sidebarOpenMachinesRef.current = sidebarOpenMachines;
@@ -2120,7 +2186,7 @@ function WorkspaceApp({
         await resetWorktreeAgentState(worktree.path);
         toast.success("Agent state reset");
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : "Failed to reset agent state");
+        toastError(err, "Couldn't reset the agent state.");
       }
     },
     [resetWorktreeAgentState],
@@ -2459,7 +2525,9 @@ function WorkspaceApp({
     }
     setRegisteredProjectId(null);
     suppressedRegistrationRuntimeErrorRef.current = null;
-    setRegistrationError(null);
+    // While the background service is away the notice spins on through each attempt.
+    setRegistrationError((current) =>
+      current?.workspaceId === activeProject.workspaceId && isDaemonReconnectingCode(current.code) ? current : null);
     const isPlaceholder =
       projects.length === 1 &&
       projects[0].workspaceId === DEFAULT_WORKSPACE_ID &&
@@ -2507,6 +2575,7 @@ function WorkspaceApp({
           });
           return;
         }
+        setRegistrationError(null);
         // The backend owns one workspace ID per canonical root and returns the
         // existing project when this root is already registered under another
         // ID, so adopt that ID instead of keeping a stale alias.
@@ -2650,7 +2719,7 @@ function WorkspaceApp({
       if (!isPaused || isMachineBack || hasSucceededSince) void refreshWorktreesRef.current({ allowCreate: false });
       return;
     }
-    if (isPaused || retryState?.dismissed) return;
+    if ((!isMachineBack && isPaused) || retryState?.dismissed) return;
     setRegistrationAttempt((attempt) => attempt + 1);
   }, []);
   useEffect(() => {
@@ -2659,12 +2728,22 @@ function WorkspaceApp({
     return () => window.removeEventListener("focus", onFocus);
   }, [retryRegistration]);
 
-  // Nothing announces that an SSH machine is back, so one that did not answer is asked again after
-  // the same cooldown the focus retry keeps.
+  // Nothing announces that an SSH machine or the local background service is back, so one that did
+  // not answer is asked again automatically after a capped backoff.
   useEffect(() => {
-    if (activeProject.target?.kind !== "ssh" || registrationError?.workspaceId !== activeProject.workspaceId ||
-        !isMachineUnreachable(registrationError)) return;
-    const timer = setTimeout(retryRegistration, registrationCooldownMs(registrationRetryStateRef.current?.failures ?? 1));
+    if (registrationError?.workspaceId !== activeProject.workspaceId) return;
+    const isSshUnreachable =
+      activeProject.target?.kind === "ssh" && isMachineUnreachable(registrationError);
+    const isLocalDaemonReconnecting =
+      activeProject.target?.kind !== "ssh" &&
+      activeProject.target?.kind !== "pairedDaemon" &&
+      isDaemonReconnectingCode(registrationError.code);
+    if (!isSshUnreachable && !isLocalDaemonReconnecting) return;
+    const failures = registrationRetryStateRef.current?.failures ?? 1;
+    const delayMs = isLocalDaemonReconnecting
+      ? daemonReconnectDelayMs(failures)
+      : registrationCooldownMs(failures);
+    const timer = setTimeout(() => retryRegistration(isLocalDaemonReconnecting), delayMs);
     return () => clearTimeout(timer);
   }, [activeProject.target?.kind, activeProject.workspaceId, registrationError, retryRegistration]);
 
@@ -4230,18 +4309,15 @@ function WorkspaceApp({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [registeredProjectId, activeProject.workspaceId, workspaceRestoreStatus]);
 
-  useEffect(() => {
-    const unregister = registerWindowCloseGuard(async () => {
-      const snapshot = stateRef.current;
-      const target = activeProjectRef.current;
-      const isSwitching = snapshot.workspaceId !== undefined && snapshot.workspaceId !== target.workspaceId;
-      await Promise.all([
-        isSwitching ? undefined : persistSession(target.workspaceId, target.repoRoot, snapshot),
-        ...saveParkedNowRef.current(),
-      ]);
-    });
-    return unregister;
-  }, [persistSession]);
+  useWindowCloseGuard(async () => {
+    const snapshot = stateRef.current;
+    const target = activeProjectRef.current;
+    const isSwitching = snapshot.workspaceId !== undefined && snapshot.workspaceId !== target.workspaceId;
+    await Promise.all([
+      isSwitching ? undefined : persistSession(target.workspaceId, target.repoRoot, snapshot),
+      ...saveParkedNowRef.current(),
+    ]);
+  });
 
   // Saves are scheduled off this key, so it has to carry the agent resume identity too: `/new`
   // rotates providerSession without touching the backend id or the lifecycle, and a rotation that
@@ -5189,9 +5265,7 @@ function WorkspaceApp({
             adopt(project.workspaceId);
           })
           .catch((error: unknown) =>
-            toast.error("Could not open this session's folder as a project", {
-              description: error instanceof Error ? error.message : String(error),
-            }),
+            toastError(error, "Couldn't open this session's folder as a project."),
           );
         return;
       }
@@ -6076,7 +6150,7 @@ function WorkspaceApp({
       activeWorktrees: current.worktrees,
       activeWorktreePath: current.activeWorktreePath,
       inactiveProjectWorktrees: inactiveProjectWorktreesRef.current,
-      worktreeOrder: view?.worktreeOrder ?? loadWorktreeOrder(),
+      worktreeOrder: view?.worktreeOrder ?? localWorktreeOrderRef.current,
       collapsedGroupIds,
       showWorktrees,
       openMachines: view?.openMachines ?? sidebarOpenMachinesRef.current,
@@ -6167,7 +6241,7 @@ function WorkspaceApp({
   }, []);
   // Settings > Remote hands one machine to Remote Desktop mode: connect it in the keep-alive store
   // and switch the shell there instead of opening a worktree tab that would unmount on switch.
-  const handleOpenRemoteDesktop = useCallback((hostId: string, label: string) => {
+  const handleOpenRemoteDesktop = useCallback((hostId: string, label: string, shareGrantId?: string) => {
     dropQueuedSelection();
     if (activeRemoteHostRef.current) return;
     settingsOnboardingResumeRef.current = null;
@@ -6176,7 +6250,7 @@ function WorkspaceApp({
     setSettingsRemoteContext(undefined);
     setRemoteDesktopHostId(hostId);
     selectActivityMode("remoteDesktop");
-    void remoteDesktopStore.connect(hostId, label);
+    void remoteDesktopStore.connect(hostId, label, shareGrantId);
   }, [dropQueuedSelection, selectActivityMode]);
   // Settings > Remote hands one machine to Add Project; the dialog routes pairedDaemon to its form.
   const handleOpenMachineProject = useCallback((target: MachineProjectTarget) => {
@@ -6418,8 +6492,9 @@ function WorkspaceApp({
   const takenRequestRef = useRef(0);
   const takingOverRef = useRef(false);
   const takeoverWaitingRef = useRef(false);
-  /** Projects of a waiting file (`label/workspaceId`) whose panes were added here already. */
-  const takenProjectsRef = useRef(new Set<string>());
+  const readDuringTakeoverRef = useRef(false);
+  /** Projects of a waiting file (`label/workspaceId`) whose panes/edits were taken over already. */
+  const takenProjectsRef = useRef(new Map<string, MovedProject>());
   /** The open project whose own tabs a waiting file needs restored first. */
   const waitsForRestoreRef = useRef<string | null>(null);
   const orphanedSessionIdsRef = useRef<string[]>([]);
@@ -6444,15 +6519,20 @@ function WorkspaceApp({
     window.addEventListener("focus", retryTakeover);
     window.addEventListener("ferryx:window-focused", retryTakeover);
     const unsubscribe = remoteHostStore.subscribe(retryTakeover);
+    const unsubscribeLayoutRead = onLayoutRead(() => {
+      if (takingOverRef.current) readDuringTakeoverRef.current = true;
+      retryTakeover();
+    });
     return () => {
       disposed = true;
       unlisten?.();
       unsubscribe();
+      unsubscribeLayoutRead();
       window.removeEventListener("focus", retryTakeover);
       window.removeEventListener("ferryx:window-focused", retryTakeover);
     };
   }, [isNativeRuntime, retryTakeover]);
-  useEffect(retryTakeover, [accountProjects.ownProjects, accountProjects.projects, retryTakeover]);
+  useEffect(retryTakeover, [accountProjects.ownProjects, accountProjects.projects, projects, retryTakeover]);
   useEffect(() => {
     const awaited = waitsForRestoreRef.current;
     if (!awaited || (awaited === activeProject.workspaceId && isWorkspaceUnread(awaited))) return;
@@ -6468,6 +6548,7 @@ function WorkspaceApp({
     takingOverRef.current = true;
     takenRequestRef.current = takeoverRequest;
     takeoverWaitingRef.current = false;
+    readDuringTakeoverRef.current = false;
     const orphaned = orphanedSessionIdsRef.current.splice(0);
     const named = new Set<string>();
     const wait = (label: string | null, error?: unknown) => {
@@ -6500,6 +6581,8 @@ function WorkspaceApp({
             // Also at a later start: the file then holds only projects that were not settled. A file
             // without the mark is an older version's, which left them behind for good.
             keepAsleep: (closedNow || saved.closedByUser === true) && !takenProjectsRef.current.has(key),
+            taken: takenProjectsRef.current,
+            takenKey: key,
           },
         );
         if (moved.unknown) {
@@ -6507,17 +6590,19 @@ function WorkspaceApp({
           wait(label);
           return false;
         }
-        takenProjectsRef.current.add(key);
+        takenProjectsRef.current.set(key, moved);
         moved.named.forEach((sessionId) => named.add(sessionId));
         if (moved.changed) {
-          const owner = registered.find((candidate) => candidate.workspaceId === workspaceId) ?? moved.folded!;
+          const owner = registered.find((candidate) => candidate.workspaceId === workspaceId) ?? moved.folded;
+          const snapshot = getWorkspaceSnapshot(workspaceId);
+          if (!owner || !snapshot) return true;
           if (!projectsRef.current.some((candidate) => candidate.workspaceId === workspaceId)) {
             // Added in another window; the save below reads the list before the next render.
             projectsRef.current = [...projectsRef.current, owner];
             savedProjectsRef.current = [...savedProjectsRef.current.filter((candidate) => candidate.workspaceId !== workspaceId), owner];
             addLocalProject(owner);
           }
-          await persistSessionStrict(workspaceId, owner.repoRoot, getWorkspaceSnapshot(workspaceId)!);
+          await persistSessionStrict(workspaceId, owner.repoRoot, snapshot);
         }
         return true;
       };
@@ -6530,8 +6615,19 @@ function WorkspaceApp({
       })));
       const waiting = workspaceIds.filter((_, index) => !taken[index]);
       // Only after the saves: a quit before this line leaves a project in the file whose owner is asked again.
-      if (waiting.length === 0) await discardWindowSession(label);
-      else if (waiting.length < workspaceIds.length) await discardWindowSession(label, waiting);
+      if (waiting.length === 0) {
+        await discardWindowSession(label);
+        const prefix = `${label}/`;
+        for (const key of [...takenProjectsRef.current.keys()]) {
+          if (key.startsWith(prefix)) takenProjectsRef.current.delete(key);
+        }
+      } else if (waiting.length < workspaceIds.length) {
+        await discardWindowSession(label, waiting);
+        const waitingSet = new Set(waiting);
+        for (const workspaceId of workspaceIds) {
+          if (!waitingSet.has(workspaceId)) takenProjectsRef.current.delete(`${label}/${workspaceId}`);
+        }
+      }
     };
     void (async () => {
       for (const closed of await claimClosedWindowSessions()) {
@@ -6550,6 +6646,10 @@ function WorkspaceApp({
         }
         takingOverRef.current = false;
         setTakeoverDone((done) => done + 1);
+        if (takeoverWaitingRef.current && readDuringTakeoverRef.current) {
+          readDuringTakeoverRef.current = false;
+          setTakeoverRequest((request) => request + 1);
+        }
       });
   }, [addLocalProject, dispatchToWorkspace, isNativeRuntime, persistSessionStrict, projects.length, startupSettled, takeoverDone, takeoverRequest, workspaceRestoreStatus]);
 
@@ -7776,6 +7876,22 @@ function WorkspaceApp({
     };
   }, [openFilePreviewTab, reportRuntimeError]);
 
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<unknown>(CLI_OPEN_RD_SHARE_EVENT, (event) => {
+      const share = parseCliOpenRdSharePayload(event.payload);
+      if (share) handleOpenRemoteDesktop(share.hostId, share.label, share.grantId);
+    }, { target: currentWindowLabel() }).then((cleanup) => {
+      if (disposed) cleanup();
+      else unlisten = cleanup;
+    }).catch(reportRuntimeError);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [handleOpenRemoteDesktop, reportRuntimeError]);
+
   // Named browser profiles on macOS follow the Chromium engine, which the status read installs
   // from a release bundle; Settings and the sign-in bar announce later installs and removals.
   useEffect(() => {
@@ -7847,7 +7963,9 @@ function WorkspaceApp({
         // The same activation a click on its Browser-mode row runs, so an errored row is brought
         // back before the canvas is asked to show it.
         selectActivityMode("browser");
-        void activateMahoTab(browserStore, resolved.browserId).catch(() => toast.error("Could not restore tab"));
+        void activateMahoTab(browserStore, resolved.browserId).catch((error: unknown) =>
+          toastError(error, "Couldn't restore the tab."),
+        );
         return;
       }
       toast.warning(`Browser tab for ${browserId} is not open in this window.`);
@@ -8526,7 +8644,13 @@ function WorkspaceApp({
     tauriApi.setGlobalHotkey(summonBinding).then(
       (status) => { if (!cancelled) setGlobalHotkeyStatus(hotkeyStatusLabel(status)); },
       (error: unknown) => {
-        if (!cancelled) setGlobalHotkeyStatus(`Unavailable: ${error instanceof Error ? error.message : String(error)}`);
+        if (!cancelled) {
+          setGlobalHotkeyStatus(
+            userFacingError(error, {
+              lead: "Couldn't register the global shortcut.",
+            }),
+          );
+        }
       },
     );
     return () => { cancelled = true; };
@@ -8660,6 +8784,11 @@ function WorkspaceApp({
   const closeAccountProjectSessionsRef = useRef(closeAccountProjectSessions);
   closeAccountProjectSessionsRef.current = closeAccountProjectSessions;
   const activeMachineLabel = activeProjectHostLabel ?? "The machine";
+  const activeRegistrationReconnecting =
+    registrationError?.workspaceId === activeProject.workspaceId &&
+    (isDaemonReconnectingCode(registrationError.code) ||
+      isMachineUnreachable(registrationError) ||
+      isSupervisorConnectionFailure(registrationError));
   const activeRegistrationError = registrationError?.workspaceId === activeProject.workspaceId
     ? projectConnectFailureCopy(registrationError, activeMachineLabel)
     : undefined;
@@ -8688,18 +8817,19 @@ function WorkspaceApp({
     (sshInitializing || Boolean(activeRegistrationError));
 
   // Surface workspace-level errors via the unified Sonner toast stack instead of top banners.
-  // Until the paired machines are read at the start, nothing is known to be unavailable.
+  // Only warn when the background service answered and paired projects are turned off — never for
+  // mere loss of contact while nativeStatus is "unavailable" or still loading.
   const showPairedTerminalsUnavailableToast =
-    !activeRemoteHost && pairedTerminalsUnavailable && pairedInventory.nativeStatus !== undefined;
+    !activeRemoteHost && pairedTerminalsUnavailable && pairedInventory.nativeStatus === "ready";
   useEffect(() => {
     const toastId = "paired-terminals-unavailable";
     if (!showPairedTerminalsUnavailableToast) {
       toast.dismiss(toastId);
       return;
     }
-    toast.warning("Paired daemon terminal support is unavailable.", {
+    toast.warning("Terminals on paired computers are turned off.", {
       id: toastId,
-      description: "Enable paired projects in Settings with a compatible native proxy. Saved tabs and panes are preserved.",
+      description: "Turn on paired projects in Settings to use them. Your saved tabs and panes are kept.",
       duration: Infinity,
     });
     return () => {
@@ -8712,9 +8842,27 @@ function WorkspaceApp({
     activeProject.target?.kind !== "ssh" &&
     activeProject.target?.kind !== "pairedDaemon" &&
     registrationError?.workspaceId === activeProject.workspaceId;
+  const isLocalServiceReconnecting = showLocalRegistrationToast && isDaemonReconnectingCode(registrationError?.code);
+  useEffect(() => {
+    if (!isLocalServiceReconnecting) return;
+    const toastId = "daemon-reconnecting";
+    toast.custom(
+      () => (
+        <DaemonConnectionBanner
+          variant="toast"
+          error={{ code: "HOST_UNAVAILABLE", message: "" }}
+          onRetry={() => triggerManualRegistrationRetryRef.current()}
+        />
+      ),
+      { id: toastId, duration: Infinity },
+    );
+    return () => {
+      toast.dismiss(toastId);
+    };
+  }, [isLocalServiceReconnecting]);
   useEffect(() => {
     const toastId = "daemon-connection-error";
-    if (!showLocalRegistrationToast || !registrationError) {
+    if (!showLocalRegistrationToast || isLocalServiceReconnecting || !registrationError) {
       toast.dismiss(toastId);
       return;
     }
@@ -8762,7 +8910,7 @@ function WorkspaceApp({
       programmaticDismiss = true;
       toast.dismiss(toastId);
     };
-  }, [showLocalRegistrationToast, registrationError]);
+  }, [showLocalRegistrationToast, isLocalServiceReconnecting, registrationError]);
 
   const showDaemonUpgradeToast = !activeRemoteHost && isPrimary && accountProjects.sessionsKept.length > 0;
   useEffect(() => {
@@ -8990,7 +9138,9 @@ function WorkspaceApp({
           setCliInstalled(status.isInstalled);
           toast.success("The ferryx command is ready in your terminal.");
         })
-        .catch(() => toast.error("Could not install the ferryx command."));
+        .catch((error: unknown) =>
+          toastError(error, "Couldn't install the ferryx command."),
+        );
       return;
     }
     if (action === "learn-cmd-j-palette") {
@@ -9101,6 +9251,7 @@ function WorkspaceApp({
           ...(laneOrder ? { laneOrder } : {}),
           ...(laneLifecycles ? { laneLifecycles } : {}),
           ...(laneOwners ? { laneOwners } : {}),
+          localWorktreeOrder,
           ...(sidebarSync ? { syncStatus: sidebarSync } : {}),
         }}
       />
@@ -9160,9 +9311,12 @@ function WorkspaceApp({
           {...(laneOrder ? { laneOrder } : {})}
           {...(laneLifecycles ? { laneLifecycles } : {})}
           {...(laneOwners ? { laneOwners } : {})}
+          localWorktreeOrder={localWorktreeOrder}
+          laneOrderError={laneOrderError}
           {...(sidebarSync ? { syncStatus: sidebarSync } : {})}
           onLaneAction={handleLaneAction}
           onRefreshLaneOrder={refreshLaneLifecycles}
+          onReorderWorktrees={reorderWorktrees}
           onReorderProjects={handleReorderProjects}
           onAddProject={handleOpenAddProject}
           onRemoveProject={setPendingProjectRemove}
@@ -9206,6 +9360,7 @@ function WorkspaceApp({
           activeHostId={remoteDesktopHostId}
           onSelectHost={setRemoteDesktopHostId}
           onOpenBesideTerminal={handleOpenRemoteDesktopBeside}
+          trafficLightClearancePx={isMacPlatform ? MAC_TRAFFIC_LIGHT_OVERHANG : 0}
         />
       ) : null}
 
@@ -9213,6 +9368,11 @@ function WorkspaceApp({
         data-testid="workspace-surface"
         data-slot="sidebar-inset"
         hidden={!workspaceSurfaceVisible}
+        style={
+          isMacPlatform && !isSidebarOpen
+            ? ({ "--workspace-traffic-light-clearance": `${MAC_TRAFFIC_LIGHT_OVERHANG}px` } as CSSProperties)
+            : undefined
+        }
         onPointerDownCapture={handlePaneTouched}
         onKeyDownCapture={(event) => {
           if (!["Shift", "Control", "Alt", "Meta"].includes(event.key)) handlePaneTouched(event);
@@ -9247,7 +9407,12 @@ function WorkspaceApp({
             onExit={exitBroadcast}
           />
         ) : null}
-        {!activeRemoteHost ? <DesktopSupervisorSetupBanner projects={setupProjects} className="mx-3 mt-2" /> : null}
+        {!activeRemoteHost ? (
+          <DesktopSupervisorSetupBanner
+            projects={setupProjects}
+            className={cn("mx-3 mt-2", isMacPlatform && !isSidebarOpen && "ml-9")}
+          />
+        ) : null}
         {activeRemoteHost ? (
           <div className="flex-1 flex flex-col min-h-0 bg-background overflow-hidden">
             <Suspense fallback={null}>
@@ -9271,11 +9436,13 @@ function WorkspaceApp({
         ) : showSshStatus && activeProject.target?.kind === "ssh" ? (
           <SshWorkspaceStatus
             hostLabel={getCachedSshHosts()?.find((host) => host.id === sshHostId)?.label ?? activeProject.target.hostId}
-            message={registeredProjectId !== activeProject.workspaceId ? "Connecting via SSH..."
+            message={!activeSshTabOperation?.error && activeRegistrationReconnecting
+              ? reconnectingText()
+              : registeredProjectId !== activeProject.workspaceId ? "Connecting via SSH..."
               : workspaceRestoreStatus === "idle" || workspaceRestoreStatus === "loading" ? "Restoring workspace..."
               : "Opening terminal..."}
-            error={activeRegistrationError ?? activeSshTabOperation?.error}
-            slowNotice={slowConnectNotice}
+            error={activeSshTabOperation?.error ?? (activeRegistrationReconnecting ? undefined : activeRegistrationError)}
+            slowNotice={!activeSshTabOperation?.error && activeRegistrationReconnecting ? undefined : slowConnectNotice}
             onRetry={() => {
               if (activeSshTabOperation?.error) activeSshTabOperation.retry();
               else triggerManualRegistrationRetry();
@@ -9286,13 +9453,15 @@ function WorkspaceApp({
           <SshWorkspaceStatus
             testId="paired-workspace-status"
             hostLabel={activeProjectHostLabel ?? activeProject.target.hostId}
-            message={registeredProjectId !== activeProject.workspaceId
+            message={!activeSshTabOperation?.error && activeRegistrationReconnecting
+              ? reconnectingText()
+              : registeredProjectId !== activeProject.workspaceId
               ? `Connecting to ${activeProjectHostLabel ?? activeProject.target.hostId}...`
               : workspaceRestoreStatus === "idle" || workspaceRestoreStatus === "loading" ? "Restoring workspace..."
               : "Opening terminal..."}
-            error={activeSshTabOperation ? activeSshTabOperation.error : activeRegistrationError}
-            slowNotice={slowConnectNotice}
-            errorTitle={`Could not connect to ${activeProjectHostLabel ?? activeProject.target.hostId}`}
+            error={activeSshTabOperation ? activeSshTabOperation.error : (activeRegistrationReconnecting ? undefined : activeRegistrationError)}
+            slowNotice={!activeSshTabOperation?.error && activeRegistrationReconnecting ? undefined : slowConnectNotice}
+            errorTitle={`Couldn't connect to ${activeProjectHostLabel ?? activeProject.target.hostId}`}
             settingsLabel="Open Remote Settings"
             onRetry={() => {
               if (activeSshTabOperation?.error) activeSshTabOperation.retry();
@@ -9406,6 +9575,7 @@ function WorkspaceApp({
         activeHostId={remoteDesktopHostId}
         onSelectHost={setRemoteDesktopHostId}
         onOpenBesideTerminal={handleOpenRemoteDesktopBeside}
+        trafficLightClearancePx={isMacPlatform && !isSidebarOpen ? MAC_TRAFFIC_LIGHT_OVERHANG : 0}
       />
       {/* Mounted once Mail mode is visited and kept alive while hidden so drafts, scroll position,
           and unread counts survive switches to other Activity Modes. */}

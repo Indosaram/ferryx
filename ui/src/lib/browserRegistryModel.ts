@@ -8,6 +8,7 @@ import {
   BROWSER_STORE_STORAGE_KEY,
 } from "./storageKeys";
 import type { BrowserRegistryRefusal } from "../state/browserStore";
+import { userFacingError } from "./userFacingError";
 
 /** Daemon event emitted after every committed `registry.sqlite` revision change. */
 export const BROWSER_REGISTRY_CHANGED_EVENT = "browserRegistryChanged";
@@ -539,10 +540,7 @@ export function isDaemonUpgradeRequiredError(error: unknown): boolean {
 
 export function formatRegistryErrorReason(error: unknown): BrowserRegistryRefusal {
   const code = extractRegistryErrorCode(error);
-  const rawMessage = error && typeof error === "object" && "message" in error && typeof (error as { message?: unknown }).message === "string"
-    ? (error as { message: string }).message
-    : "";
-  const message = REGISTRY_ERROR_TEXT[code] ?? (rawMessage || "Something went wrong.");
+  const message = REGISTRY_ERROR_TEXT[code] ?? userFacingError(error, { lead: "Couldn't update browser tabs." });
   return {
     code,
     message,

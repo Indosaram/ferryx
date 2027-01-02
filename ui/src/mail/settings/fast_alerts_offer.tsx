@@ -3,15 +3,17 @@
 import { useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
+import { ErrorNote } from "../../components/ui/ErrorNote";
 import { toIpcError } from "../../lib/tauri";
+import { errorDetail, type PlainError } from "../../lib/userFacingError";
 import type { AccountAlert, MailAlertsApi } from "../mailAlerts";
 import { FastAlertsRow } from "./fast_alerts";
 
 export function FastAlertsOffer({ api, accountId }: { readonly api: MailAlertsApi; readonly accountId: string }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const [account, setAccount] = useState<AccountAlert | null>(null);
   const [busy, setBusy] = useState(false);
-  const [code, setCode] = useState<string | null>(null);
+  const [problem, setProblem] = useState<{ code: string; detail: string | null } | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -28,24 +30,28 @@ export function FastAlertsOffer({ api, accountId }: { readonly api: MailAlertsAp
 
   const change = async (on: boolean, consentVersion?: number) => {
     setBusy(true);
-    setCode(null);
+    setProblem(null);
     try {
-      setCode((await api.setFast(accountId, on, consentVersion)).problem);
+      const refused = (await api.setFast(accountId, on, consentVersion)).problem;
+      if (refused) setProblem({ code: refused, detail: i18n.exists(`mailAlerts.problem.${refused}`) ? null : refused });
     } catch (error) {
-      setCode(toIpcError(error).code);
+      setProblem({ code: toIpcError(error).code, detail: errorDetail(error) });
     }
     await load();
     setBusy(false);
   };
 
+  const problemError: PlainError | null = problem
+    ? {
+        text: t([`mailAlerts.problem.${problem.code}`, "mailAlerts.problem.other"]),
+        detail: problem.detail,
+      }
+    : null;
+
   return (
     <div className="mb-4 space-y-2 text-sm">
       <FastAlertsRow account={account} disabled={busy} onSwitch={(on, version) => void change(on, version)} />
-      {code ? (
-        <p role="alert" className="text-xs text-destructive">
-          {t([`mailAlerts.problem.${code}`, "mailAlerts.problem.other"], { code })}
-        </p>
-      ) : null}
+      <ErrorNote error={problemError} />
     </div>
   );
 }

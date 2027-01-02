@@ -297,7 +297,7 @@ function createParkedLayoutSync(options: () => UseParkedLayoutSyncOptions) {
           continue;
         }
         const ownerId = document.host ? document.project.remoteWorkspaceId : document.workspaceId;
-        if (documentHost === hostId && ownerId === workspaceId && document.worktreeKey === worktreeKey) ask(key, true);
+        if (documentHost === hostId && ownerId === workspaceId && (worktreeKey === null || document.worktreeKey === worktreeKey)) ask(key, true);
       }
       runQueued();
     },

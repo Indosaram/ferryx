@@ -9,8 +9,8 @@ import { useSortable } from "@dnd-kit/sortable";
 import { CSS } from "@dnd-kit/utilities";
 import { Bot, CircleAlert, EyeOff, Globe, GripVertical, Minus, Monitor, PanelRight, X } from "lucide-react";
 import { memo, useEffect, useId, useMemo, useRef } from "react";
-import { toast } from "sonner";
 import { isPrivateBrowserProfileId } from "../../../lib/browserSettings";
+import { toastError } from "../../../lib/toastError";
 import { handleContextMenuKeyDown, type NativeMenuPoint } from "../../../lib/contextMenu";
 import { useBrowserAgentAttachment } from "../../../lib/browserAgentAttach";
 import {
@@ -100,7 +100,7 @@ export const MahoBrowserTabRow = memo(function MahoBrowserTabRow({
             onViewLiveOnMachine: handleViewLive,
           }
         : undefined,
-    }).catch(() => toast.error("Could not open tab menu"));
+    }).catch((error: unknown) => toastError(error, "Couldn't open the tab menu."));
   };
 
   return (
@@ -140,7 +140,7 @@ export const MahoBrowserTabRow = memo(function MahoBrowserTabRow({
         aria-current={active ? "page" : undefined}
         title={errorText ? `${formattedUrl}\n${errorText}` : formattedUrl}
         data-browser-id={tab.browserId}
-        onClick={() => { void activateMahoTab(store, tab.browserId, onActivate).catch(() => toast.error("Could not restore tab")); }}
+        onClick={() => { void activateMahoTab(store, tab.browserId, onActivate).catch((error: unknown) => toastError(error, "Couldn't restore the tab.")); }}
       >
         <span className="maho-row__icon maho-tab-row__icon">
           {tab.faviconUrl ? (
@@ -236,7 +236,7 @@ export const MahoBrowserTabRow = memo(function MahoBrowserTabRow({
             title={unload ? "Unload tab" : "Close tab"}
             onClick={(event) => {
               event.stopPropagation();
-              if (unload) void suspendMahoTab(store, tab.browserId).catch(() => toast.error("Could not unload tab"));
+              if (unload) void suspendMahoTab(store, tab.browserId).catch((error: unknown) => toastError(error, "Couldn't unload the tab."));
               else onClose(tab.browserId);
             }}
           >

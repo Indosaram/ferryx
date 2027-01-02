@@ -18,14 +18,16 @@ vi.mock("../lib/tauri", async (importOriginal) => ({
 }));
 
 import { saveBrowserSettings } from "../lib/browserSettings";
+import { isSessionSleeping, setSessionSleeping } from "../lib/sessionLifecycle";
 import { persistedSessionFingerprint, serializeWorkspaceState } from "../lib/sessionPersistence";
 import { createBrowserPaneContent, type PersistedWorkspaceSession, type RegisteredProject, type Worktree } from "../lib/types";
-import { moveClosedWindowPanes } from "./closedWindow";
+import { moveClosedWindowPanes, type MovedProject } from "./closedWindow";
 import { clearHmrWorkspaceState } from "./hmrWorkspaceState";
 import { createLayoutState } from "./layout";
 import {
   captureLayoutRecords,
   getLayoutMemory,
+  onLayoutRead,
   recallLayoutRecords,
   noteLayoutRemoval,
   runDocumentLoop,
@@ -137,6 +139,7 @@ async function start(saved: PersistedWorkspaceSession | null, { project = X, ena
   const app = {
     state,
     tabs: () => idsOf(state().layout.tabs),
+    dispatch: (action: WorkspaceAction) => view.result.current.dispatchWorkspaceAction(action),
     act: (...steps: (WorkspaceAction | (() => unknown))[]) => act(() => {
       for (const step of steps) {
         if (typeof step === "function") step();
@@ -748,7 +751,7 @@ describe("the unsent edits of a window that was closed", () => {
     main.quit();
   });
 
-  it("give way to this window's own layout and memory", async () => {
+  it("merge into this window's own layout and memory", async () => {
     owner.write([web("a"), web("b"), terminal("t")]);
     const main = await start(null);
     const own = main.save();
@@ -759,9 +762,398 @@ describe("the unsent edits of a window that was closed", () => {
     owner.online = true;
     later.show({ project: X });
     await advance();
-    // Known limit: the close made in the closed window is not merged into them.
-    expect(idsOf(owner.doc().tabs)).toEqual(["a", "b", "t"]);
+    expect(idsOf(owner.doc().tabs)).toEqual(["b", "t"]);
     later.quit();
+  });
+
+  it("keep both the closed window's close and this window's rename", async () => {
+    owner.write([web("a"), web("b"), terminal("t")]);
+    const main = await start(null);
+    owner.online = false;
+    main.act({ type: "RENAME_TAB", tabId: "b", label: "own-name" });
+    await advance(400);
+    const own = main.save();
+    main.quit();
+    const closed = await closedAfter([web("a"), web("b"), terminal("t")], { type: "CLOSE_TAB", tabId: "a" });
+    const later = await start(null, { project: Y });
+    await takeOver(closed, own);
+    owner.online = true;
+    later.show({ project: X });
+    await advance();
+    expect(owner.doc().tabs.map((tab) => [tab.id, tab.label])).toEqual([["b", "own-name"], ["t", "t"]]);
+    later.quit();
+  });
+
+  it("reach the project that is open in the taking-over window", async () => {
+    const closed = await closedAfter(
+      [web("a"), web("b"), terminal("t")],
+      { type: "CLOSE_TAB", tabId: "a" },
+      { type: "RENAME_TAB", tabId: "b", label: "closed-name" },
+      {
+        type: "ADD_TAB_WITH_SESSION",
+        leafId: "leaf-n",
+        tab: { id: "n", label: "n", sessionId: "front-n" },
+        session: {
+          id: "front-n",
+          workspaceId: "x",
+          cwd: `${X.repoRoot}/sub`,
+          worktreePath: X.repoRoot,
+          worktree: null,
+          backendSessionId: "s-agent",
+          lifecycle: "working",
+          processState: "running",
+        },
+      },
+    );
+    owner.online = true;
+    const main = await start(null, { project: X });
+    expect(main.tabs()).toEqual(["a", "b", "t"]);
+
+    const dispatch = (workspaceId: string, action: WorkspaceAction) => {
+      if (workspaceId === "x") main.dispatch(action);
+      else dispatchParked(workspaceId, action);
+    };
+    const result = await act(() =>
+      moveClosedWindowPanes(closed, "x", async () => null, dispatch, {
+        projects: [X, Y],
+        openWorkspaceId: () => "x",
+      }),
+    );
+    expect(result).toMatchObject({ changed: true, unknown: false });
+    expect(main.tabs()).toEqual(["b", "t", "n"]);
+    expect(main.state().layout.tabs.find((tab) => tab.id === "b")?.label).toBe("closed-name");
+
+    await advance();
+    expect(owner.doc().tabs.map((tab) => [tab.id, tab.label])).toEqual([["b", "closed-name"], ["t", "t"], ["n", "n"]]);
+    main.quit();
+  });
+
+  it("use the closed window's base so a tab closed elsewhere does not come back", async () => {
+    const closed = await closedAfter([web("a"), web("b"), web("c")], { type: "CLOSE_TAB", tabId: "a" });
+    owner.online = true;
+    owner.write([web("b")]);
+    const main = await start(null, { project: X });
+    expect(main.tabs()).toEqual(["b"]);
+
+    const dispatch = (workspaceId: string, action: WorkspaceAction) => {
+      if (workspaceId === "x") main.dispatch(action);
+      else dispatchParked(workspaceId, action);
+    };
+    await act(() =>
+      moveClosedWindowPanes(closed, "x", async () => null, dispatch, {
+        projects: [X, Y],
+        openWorkspaceId: () => "x",
+      }),
+    );
+    await advance();
+    expect(main.tabs()).toEqual(["b"]);
+    expect(idsOf(owner.doc().tabs)).toEqual(["b"]);
+    main.quit();
+  });
+
+  it("use the closed window's base so tabs closed elsewhere do not come back when the document is empty", async () => {
+    const closed = await closedAfter([web("a"), web("b"), web("c")], { type: "CLOSE_TAB", tabId: "a" });
+    owner.online = true;
+    owner.write([]);
+    const main = await start(null, { project: X });
+    expect(main.tabs()).toEqual([]);
+
+    const dispatch = (workspaceId: string, action: WorkspaceAction) => {
+      if (workspaceId === "x") main.dispatch(action);
+      else dispatchParked(workspaceId, action);
+    };
+    await act(() =>
+      moveClosedWindowPanes(closed, "x", async () => null, dispatch, {
+        projects: [X, Y],
+        openWorkspaceId: () => "x",
+      }),
+    );
+    await advance();
+    expect(main.tabs()).toEqual([]);
+    expect(idsOf(owner.doc().tabs)).toEqual([]);
+    main.quit();
+  });
+
+  it("use an empty base when the live window has a layout but no sync memory", async () => {
+    const closed = await closedAfter(
+      [web("a"), web("b"), web("c")],
+      { type: "ADD_TAB_WITH_SESSION", tab: { kind: "browser", id: "n", label: "n", browserId: "b-n", url: "https://n.test/" } },
+    );
+    owner.online = true;
+    owner.write([web("z")]);
+    const liveWindow = await start(null);
+    const own = liveWindow.save();
+    liveWindow.quit();
+    delete own.workspaces.x.layoutMemory;
+
+    owner.write([web("a"), web("b"), web("c")]);
+    owner.online = false;
+    const later = await start(null, { project: Y });
+    await takeOver(closed, own);
+    owner.online = true;
+    later.show({ project: X });
+    await advance();
+    expect([...idsOf(owner.doc().tabs)].sort()).toEqual(["a", "b", "c", "n", "z"]);
+    later.quit();
+  });
+
+  it("merge only once per closed window and project when a retry repeats the save", async () => {
+    const closed = await closedAfter(
+      [web("a"), web("b")],
+      { type: "RENAME_TAB", tabId: "b", label: "closed-name" },
+      { type: "ADD_TAB_WITH_SESSION", tab: { kind: "browser", id: "n", label: "n", browserId: "b-n", url: "https://n.test/" } },
+    );
+    const main = await offlineWith([web("a"), web("b")]);
+    const taken = new Map<string, MovedProject>();
+    const dispatch = (workspaceId: string, action: WorkspaceAction) => {
+      if (workspaceId === "x") main.dispatch(action);
+      else dispatchParked(workspaceId, action);
+    };
+    const runTakeOver = () =>
+      act(() =>
+        moveClosedWindowPanes(closed, "x", async () => null, dispatch, {
+          projects: [X, Y],
+          openWorkspaceId: () => "x",
+          taken,
+          takenKey: "ws-1/x",
+        }),
+      );
+
+    expect((await runTakeOver()).changed).toBe(true);
+    expect(main.tabs()).toEqual(["a", "b", "n"]);
+    expect(main.state().layout.tabs.find((tab) => tab.id === "b")?.label).toBe("closed-name");
+
+    // Simulate save failing; in between, the user renames b and closes n locally.
+    main.act({ type: "RENAME_TAB", tabId: "b", label: "here-name" }, { type: "CLOSE_TAB", tabId: "n" });
+    await advance(400);
+
+    expect((await runTakeOver()).changed).toBe(true);
+    expect(main.tabs()).toEqual(["a", "b"]);
+    expect(main.state().layout.tabs.find((tab) => tab.id === "b")?.label).toBe("here-name");
+    main.quit();
+  });
+
+  it("take cwd, title and worktree of an added pane from the closed file and skip ended panes", async () => {
+    const closed = await closedAfter(
+      [web("a"), terminal("t")],
+      {
+        type: "ADD_TAB_WITH_SESSION",
+        leafId: "leaf-n",
+        tab: { id: "n", label: "n", sessionId: "front-n" },
+        session: {
+          id: "front-n",
+          workspaceId: "x",
+          cwd: `${X.repoRoot}/sub`,
+          worktreePath: X.repoRoot,
+          worktree: null,
+          backendSessionId: "s-agent",
+          lifecycle: "working",
+          processState: "running",
+        },
+      },
+      {
+        type: "ADD_TAB_WITH_SESSION",
+        leafId: "leaf-dead",
+        tab: { id: "dead", label: "dead", sessionId: "front-dead" },
+        session: {
+          id: "front-dead",
+          workspaceId: "x",
+          cwd: `${X.repoRoot}/dead`,
+          worktreePath: X.repoRoot,
+          worktree: null,
+          backendSessionId: "s-dead",
+          lifecycle: "working",
+          processState: "running",
+        },
+      },
+    );
+    closed.workspaces.x.activityBySessionId = {
+      ...(closed.workspaces.x.activityBySessionId ?? {}),
+      "front-n": { state: "done", title: "custom-title", isAgent: false },
+    };
+    const ended = Object.values(closed.workspaces.x.terminalSessions).find((session) => session.backendSessionId === "s-dead")!;
+    ended.continuity = { state: "interrupted", owned: false, reason: "endedByOwner" };
+
+    const main = await offlineWith([web("a"), terminal("t")]);
+    const dispatch = (workspaceId: string, action: WorkspaceAction) => {
+      if (workspaceId === "x") main.dispatch(action);
+      else dispatchParked(workspaceId, action);
+    };
+    await act(() =>
+      moveClosedWindowPanes(closed, "x", async () => null, dispatch, {
+        projects: [X, Y],
+        openWorkspaceId: () => "x",
+      }),
+    );
+
+    expect(main.tabs()).toEqual(["a", "t", "n"]);
+    const addedSessionId = main.state().layout.layoutsByTabId.n.sessionIdsByLeafId["leaf-n"];
+    expect(main.state().sessions[addedSessionId]).toMatchObject({
+      backendSessionId: "s-agent",
+      cwd: `${X.repoRoot}/sub`,
+      worktreePath: X.repoRoot,
+    });
+    expect(main.state().activityBySessionId?.[addedSessionId]?.title).toBe("custom-title");
+    main.quit();
+  });
+
+  it("take over a worktree layout and its unsent edits when the live window has no layout of that worktree", async () => {
+    owner.write([web("a")]);
+    const second = await start(null);
+    const { worktreeKey } = await showFeature(second);
+    owner.online = false;
+    second.act(
+      { type: "CLOSE_TAB", tabId: "one" },
+      { type: "RENAME_TAB", tabId: "two", label: "renamed-two" },
+      { type: "ADD_TAB_WITH_SESSION", tab: { kind: "browser", id: "n", label: "n", browserId: "b-n", url: "https://n.test/" } },
+    );
+    await advance(400);
+    const closed = second.save();
+    second.quit();
+
+    owner.online = true;
+    const main = await offlineWith([web("a")]);
+    const dispatch = (workspaceId: string, action: WorkspaceAction) => {
+      if (workspaceId === "x") main.dispatch(action);
+      else dispatchParked(workspaceId, action);
+    };
+    const result = await act(() =>
+      moveClosedWindowPanes(closed, "x", async () => null, dispatch, {
+        projects: [X, Y],
+        openWorkspaceId: () => "x",
+      }),
+    );
+    expect(result).toMatchObject({ changed: true, unknown: false });
+    expect(main.state().worktreeLayouts?.[FEATURE]?.tabs.map((tab) => [tab.id, tab.label])).toEqual([
+      ["two", "renamed-two"],
+      ["n", "n"],
+    ]);
+    expect(getLayoutMemory({ workspaceId: "x", worktreeKey })).not.toBeNull();
+
+    owner.online = true;
+    main.act({ type: "SELECT_WORKTREE", path: FEATURE });
+    await advance();
+    expect(owner.doc("x", worktreeKey).tabs.map((tab) => [tab.id, tab.label])).toEqual([
+      ["two", "renamed-two"],
+      ["n", "n"],
+    ]);
+    main.quit();
+  });
+
+  it("wait for an unread worktree layout while offline so a close and rename hold when the machine returns", async () => {
+    owner.write([web("a")]);
+    const second = await start(null);
+    const { worktreeKey } = await showFeature(second);
+    owner.online = false;
+    second.act(
+      { type: "CLOSE_TAB", tabId: "one" },
+      { type: "RENAME_TAB", tabId: "two", label: "renamed-two" },
+      { type: "ADD_TAB_WITH_SESSION", tab: { kind: "browser", id: "n", label: "n", browserId: "b-n", url: "https://n.test/" } },
+    );
+    await advance(400);
+    const closed = second.save();
+    second.quit();
+
+    owner.online = true;
+    const main = await offlineWith([web("a")]);
+    main.act({ type: "ADD_WORKTREES", worktrees: [row(FEATURE)] }, { type: "SELECT_WORKTREE", path: FEATURE });
+    await advance();
+    expect(main.tabs()).toEqual([]);
+
+    const dispatch = (workspaceId: string, action: WorkspaceAction) => {
+      if (workspaceId === "x") main.dispatch(action);
+      else dispatchParked(workspaceId, action);
+    };
+    const runTakeOver = () =>
+      act(() =>
+        moveClosedWindowPanes(closed, "x", async () => null, dispatch, {
+          projects: [X, Y],
+          openWorkspaceId: () => "x",
+        }),
+      );
+
+    const first = await runTakeOver();
+    expect(first).toMatchObject({ changed: false, unknown: true });
+
+    main.act({
+      type: "ADD_TAB_WITH_SESSION",
+      tab: { kind: "browser", id: "local", label: "local", browserId: "b-local", url: "https://local.test/" },
+    });
+    await advance();
+    expect(main.tabs()).toEqual(["local"]);
+
+    const whileOffline = await runTakeOver();
+    expect(whileOffline).toMatchObject({ changed: false, unknown: true });
+
+    let readCount = 0;
+    const stopRead = onLayoutRead((doc) => {
+      if (doc.workspaceId === "x" && doc.worktreeKey === worktreeKey) readCount += 1;
+    });
+    owner.online = true;
+    await advance();
+    stopRead();
+    expect(readCount).toBeGreaterThan(0);
+
+    const secondAttempt = await runTakeOver();
+    expect(secondAttempt).toMatchObject({ changed: true, unknown: false });
+    await advance();
+    expect(owner.doc("x", worktreeKey).tabs.map((tab) => [tab.id, tab.label])).toEqual([
+      ["two", "renamed-two"],
+      ["n", "n"],
+      ["local", "local"],
+    ]);
+    main.quit();
+  });
+
+  it("keep a closed window's rename on an overlapping tab without sync memory while leaving an untouched tab alone", async () => {
+    const closed = await closedAfter([web("a"), web("b")], { type: "RENAME_TAB", tabId: "b", label: "closed-b" });
+    owner.online = true;
+    owner.write([web("a", "live-a"), web("b", "b")]);
+    const liveWindow = await start(null);
+    const own = liveWindow.save();
+    liveWindow.quit();
+    delete own.workspaces.x.layoutMemory;
+
+    owner.write([web("a"), web("b")]);
+    owner.online = false;
+    const later = await start(null, { project: Y });
+    await takeOver(closed, own);
+    owner.online = true;
+    later.show({ project: X });
+    await advance();
+    expect(owner.doc().tabs.map((tab) => [tab.id, tab.label])).toEqual([
+      ["a", "live-a"],
+      ["b", "closed-b"],
+    ]);
+    later.quit();
+  });
+
+  it("do not mark a running session asleep when a closed clone shares its frontend id", async () => {
+    const closed = await closedAfter([web("a"), terminal("t")], { type: "RENAME_TAB", tabId: "a", label: "renamed-a" });
+    owner.online = true;
+    const main = await offlineWith([web("a"), terminal("t")]);
+    const liveId = main.state().layout.layoutsByTabId.t.sessionIdsByLeafId["leaf-t"];
+    setSessionSleeping(liveId, false);
+    expect(isSessionSleeping(liveId)).toBe(false);
+
+    const oldCloneId = Object.keys(closed.workspaces.x.terminalSessions)[0]!;
+    closed.workspaces.x = JSON.parse(JSON.stringify(closed.workspaces.x).replaceAll(oldCloneId, liveId));
+    closed.workspaces.x.terminalSessions[liveId]!.backendSessionId = null;
+
+    const dispatch = (workspaceId: string, action: WorkspaceAction) => {
+      if (workspaceId === "x") main.dispatch(action);
+      else dispatchParked(workspaceId, action);
+    };
+    await act(() =>
+      moveClosedWindowPanes(closed, "x", async () => null, dispatch, {
+        projects: [X, Y],
+        openWorkspaceId: () => "x",
+      }),
+    );
+
+    expect(main.state().layout.tabs.find((tab) => tab.id === "a")?.label).toBe("renamed-a");
+    expect(isSessionSleeping(liveId)).toBe(false);
+    main.quit();
   });
 });
 

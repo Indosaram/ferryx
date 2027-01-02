@@ -54,14 +54,15 @@ import {
   ensureBrowserWorkspace,
   listTerminalSessions,
   spawnTerminalDetailed,
-  toIpcError,
   type BrowserWorkspaceInfo,
   type SpawnTerminalResult,
   type TerminalSessionSummary,
 } from "../../../lib/tauri";
 import type { TerminalSession } from "../../../lib/types";
+import { plainError, type PlainError } from "../../../lib/userFacingError";
 import { referenceDrafts } from "../../../remote/chat/referenceDraft";
 import type { BrowserStoreTab } from "../../../state/browserStore";
+import { ErrorNote } from "../../ui/ErrorNote";
 const LocalChatPane = lazy(() =>
   import("../../LocalChatPane").then((m) => ({ default: m.LocalChatPane })),
 );
@@ -374,7 +375,7 @@ export function MahoBrowserChatPanel({
   const [booting, setBooting] = useState(true);
   const [noInstalledAgents, setNoInstalledAgents] = useState(false);
   const [spawning, setSpawning] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | string | null>(null);
   const [contextBusy, setContextBusy] = useState(false);
   const [bootAttempt, setBootAttempt] = useState(0);
 
@@ -567,7 +568,7 @@ export function MahoBrowserChatPanel({
       },
       (reason: unknown) => {
         if (cancelled) return;
-        setError(toIpcError(reason).message || "Could not start browser workspace chat.");
+        setError(plainError(reason, "Couldn't start browser workspace chat."));
         setBooting(false);
       },
     );
@@ -597,7 +598,7 @@ export function MahoBrowserChatPanel({
       setActiveSessionId(next.id);
       setViewMode("chat");
     } catch (reason: unknown) {
-      setError(toIpcError(reason).message || "Could not start a new browser chat.");
+      setError(plainError(reason, "Couldn't start a new browser chat."));
     } finally {
       setSpawning(false);
     }
@@ -665,7 +666,7 @@ export function MahoBrowserChatPanel({
         if (controller.signal.aborted) return;
         const target = desktopChatTargetFor(activeSession, identity);
         if (target) referenceDrafts.set(target, instruction);
-        setError(toIpcError(reason).message || "Could not deliver prompt to browser chat.");
+        setError(plainError(reason, "Couldn't send your prompt to browser chat."));
       }
       if (!controller.signal.aborted) {
         handledPendingIdRef.current = pendingPrompt.id;
@@ -675,7 +676,7 @@ export function MahoBrowserChatPanel({
 
     void deliver().catch((reason: unknown) => {
       if (controller.signal.aborted) return;
-      setError(toIpcError(reason).message || "Could not prepare page context.");
+      setError(plainError(reason, "Couldn't read the page context."));
       handledPendingIdRef.current = pendingPrompt.id;
       callbacksRef.current.onPendingPromptHandled?.();
     });
@@ -709,7 +710,7 @@ export function MahoBrowserChatPanel({
         ).catch(() => undefined);
       }
     } catch (reason: unknown) {
-      setError(toIpcError(reason).message || "Could not attach page context.");
+      setError(plainError(reason, "Couldn't attach the page context."));
     } finally {
       setContextBusy(false);
     }
@@ -825,9 +826,9 @@ export function MahoBrowserChatPanel({
       </header>
 
       {error ? (
-        <div role="alert" className="maho-browser-chat__alert" data-testid="maho-browser-chat-error">
+        <div className="maho-browser-chat__alert" data-testid="maho-browser-chat-error">
           <CircleAlert className="size-3.5 shrink-0" aria-hidden="true" />
-          <span className="min-w-0 flex-1 truncate">{error}</span>
+          <ErrorNote error={error} className="min-w-0 flex-1 text-inherit" />
           {activeSession ? (
             <button
               type="button"

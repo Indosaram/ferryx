@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
 
+import { ErrorNote } from "../../ui/ErrorNote";
 import { Input } from "../../ui/input";
-import { AlertText, MicroButton } from "../primitives";
+import { MicroButton } from "../primitives";
+import { errorDetail, plainError, type PlainError } from "../../../lib/userFacingError";
 import {
   connectVaultProvider,
-  describeVaultError,
   disconnectVaultProvider,
+  extractVaultError,
   listVaultProviders,
   lockBitwarden,
   unlockBitwarden,
@@ -21,10 +23,13 @@ export function VaultProvidersSection() {
   const [loading, setLoading] = useState(true);
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
 
   const load = useCallback(
-    () => listVaultProviders().then(setProviders, (failure: unknown) => setError(describeVaultError(failure))),
+    () =>
+      listVaultProviders().then(setProviders, (failure: unknown) =>
+        setError(providerError(failure, "Couldn't load password managers.")),
+      ),
     [],
   );
 
@@ -33,12 +38,12 @@ export function VaultProvidersSection() {
     return () => setPassword("");
   }, [load]);
 
-  const run = (action: () => Promise<void>) => {
+  const run = (action: () => Promise<void>, lead: string) => {
     if (busy) return;
     setBusy(true);
     setError(null);
     void action()
-      .then(load, (failure: unknown) => setError(describeVaultError(failure)))
+      .then(load, (failure: unknown) => setError(providerError(failure, lead)))
       .finally(() => {
         setPassword("");
         setBusy(false);
@@ -68,7 +73,12 @@ export function VaultProvidersSection() {
                   type="button"
                   variant="outline"
                   disabled={busy}
-                  onClick={() => run(() => disconnectVaultProvider(provider.kind))}
+                  onClick={() =>
+                    run(
+                      () => disconnectVaultProvider(provider.kind),
+                      "Couldn't disconnect the password manager.",
+                    )
+                  }
                 >
                   Disconnect
                 </MicroButton>
@@ -76,14 +86,26 @@ export function VaultProvidersSection() {
                 <MicroButton
                   type="button"
                   disabled={busy || !provider.availablePath}
-                  onClick={() => run(() => connectVaultProvider(provider.kind))}
+                  onClick={() =>
+                    run(
+                      () => connectVaultProvider(provider.kind),
+                      "Couldn't connect the password manager.",
+                    )
+                  }
                 >
                   Connect
                 </MicroButton>
               )}
             </div>
             {provider.connected && provider.unlocked === true ? (
-              <MicroButton type="button" variant="outline" disabled={busy} onClick={() => run(lockBitwarden)}>
+              <MicroButton
+                type="button"
+                variant="outline"
+                disabled={busy}
+                onClick={() =>
+                  run(lockBitwarden, "Couldn't lock Bitwarden.")
+                }
+              >
                 Lock
               </MicroButton>
             ) : null}
@@ -92,7 +114,10 @@ export function VaultProvidersSection() {
                 className="flex flex-wrap gap-2"
                 onSubmit={(event) => {
                   event.preventDefault();
-                  run(() => unlockBitwarden(password));
+                  run(
+                    () => unlockBitwarden(password),
+                    "Couldn't unlock Bitwarden.",
+                  );
                 }}
               >
                 <Input
@@ -112,9 +137,36 @@ export function VaultProvidersSection() {
           </div>
         ))}
       </div>
-      {error ? <AlertText>{error}</AlertText> : null}
+      {error ? <ErrorNote error={error} className="text-[13px]" /> : null}
     </div>
   );
+}
+
+function providerError(failure: unknown, lead: string): PlainError {
+  switch (extractVaultError(failure).code) {
+    case "PROVIDER_LOCKED":
+      return {
+        text: "Unlock the password manager first.",
+        detail: errorDetail(failure),
+      };
+    case "NOT_CONNECTED":
+      return {
+        text: "Connect the password manager first.",
+        detail: errorDetail(failure),
+      };
+    case "BROKER_UNAVAILABLE":
+      return {
+        text: "The vault service is not available right now.",
+        detail: errorDetail(failure),
+      };
+    case "VAULT_UNAVAILABLE":
+      return {
+        text: "The vault needs the desktop app.",
+        detail: errorDetail(failure),
+      };
+    default:
+      return plainError(failure, lead);
+  }
 }
 
 function describeState(provider: VaultProvider): string {

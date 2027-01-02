@@ -3453,7 +3453,7 @@ dependencies = [
 
 [[package]]
 name = "ferryx"
-version = "2026.1231.3"
+version = "2027.102.1"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm 0.10.3",
@@ -5014,6 +5014,7 @@ dependencies = [
  "ferryx-foundation",
  "ferryx-hub-proto",
  "ferryx-paired-host",
+ "ferryx-rd-proto",
  "ferryx-remote-core",
  "ferryx-ssh",
  "ferryx-terminal-types",

@@ -387,9 +387,11 @@ export function remoteFileFetchErrorMessage(error: unknown): string | null {
     case "remoteFileMissing":
       return "The remote file does not exist or is not a regular file.";
     case "remoteFileTooLarge":
-      return typeof details.maxBytes === "number"
-        ? `Remote files larger than ${Math.round(details.maxBytes / (1024 * 1024))} MiB cannot be opened.`
-        : "The remote file is too large to open.";
+      if (typeof details.maxBytes === "number") {
+        const mib = Math.round(details.maxBytes / (1024 * 1024));
+        return `Remote files larger than ${mib} MiB cannot be opened.`;
+      }
+      return "The remote file is too large to open.";
     case "invalidRemotePath":
       return "This link does not name a valid path on the remote host.";
     case "remoteCwdUnknown":

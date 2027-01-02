@@ -124,7 +124,9 @@ pub fn initial_project_from_path(
             }));
         }
     } else {
-        canonical
+        // When launched from a subdirectory of a Git checkout (e.g. `src-tauri/` during
+        // `cargo tauri dev` or tests), adopt the checkout's top-level root.
+        crate::manager::git_top_level(&canonical).unwrap_or(canonical)
     };
     register_canonical_project(registry, &target, None)
 }
@@ -143,10 +145,9 @@ pub fn register_canonical_project(
     if let Some(id) = preferred_id {
         WorkspaceRegistry::validate_workspace_id(id).map_err(IpcError::from)?;
     }
-    // `try_new` canonicalizes the root (walking up to the Git top level when
-    // the path lives inside a repository) and falls back to the folder itself
-    // for plain directories, so the uniqueness check below compares
-    // canonical roots.
+    // `try_new` canonicalizes `repo_path` and pins the workspace to that directory
+    // (Git-backed only when `repo_path` itself is a repository root, plain-folder
+    // otherwise), so the uniqueness check below compares canonical roots.
     let manager = WorktreeManager::try_new(repo_path).map_err(IpcError::from)?;
     // A folder with a `.git` that Git could not read keeps its root: it is no plain folder.
     let git_backed = manager.git_backing().unwrap_or(true);

@@ -27,6 +27,7 @@ import {
   type SupervisorPaneFiles,
 } from "../../lib/supervisorPaneChat";
 import { isSupervisorConnectionFailure } from "../../lib/supervisorConnection";
+import { plainError, type PlainError } from "../../lib/userFacingError";
 import type { VoiceCallPort } from "../../lib/voiceCall";
 import { setSupervisorChatLink, useSupervisorChatLink } from "../../lib/supervisorChatLink";
 import { confirmStopSupervisor, type SupervisorSessionOutcome, type SupervisorSessionVerb } from "../../lib/supervisorSession";
@@ -39,6 +40,7 @@ import { DesktopChatPane } from "../DesktopChatPane";
 import { SupervisorColumn, SupervisorPane } from "../supervisorPanel/SupervisorFrame";
 import { SupervisorReconnecting } from "../supervisorPanel/SupervisorReconnecting";
 import { Button } from "../ui/button";
+import { ErrorNote } from "../ui/ErrorNote";
 import { modelLabel, pickerHarnesses, resolveEffort } from "./SupervisorModelPicker";
 import { SupervisorHistory } from "./SupervisorHistory";
 import { SyncedMemoryDrawer } from "./SyncedMemoryDrawer";
@@ -76,6 +78,8 @@ export type SupervisorChatSurfaceProps = {
   readonly hostId?: string;
   /** The surface around the chat has lost the supervisor; the chat finds out on its own too. */
   readonly reconnecting?: boolean;
+  /** Last error from the surrounding surface while reconnecting; update/pair refusals show an action instead of a spinner. */
+  readonly reconnectingError?: unknown;
   readonly readOnly?: boolean;
   /** Supervisor events (questions, live handling, automatic actions) merged into the feed by time. */
   readonly feed?: readonly ChatFeedEntry[];
@@ -140,6 +144,7 @@ export function SupervisorChatSurface({
   voicePort = null,
   hostId,
   reconnecting = false,
+  reconnectingError,
   readOnly = false,
   feed = EMPTY_FEED,
   sidebarHeader,
@@ -169,17 +174,31 @@ export function SupervisorChatSurface({
   const [focusRequest, setFocusRequest] = useState(linked?.[1] ?? null);
   const [records, setRecords] = useState<readonly SupervisorMessageRecord[]>([]);
   const [files, setFiles] = useState<SupervisorPaneFiles>("away");
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | string | null>(null);
   // The last read of the sessions, or of the open one's transcript, got no answer. Both are asked again on a timer.
   const [unanswered, setUnanswered] = useState(false);
+  const [unansweredError, setUnansweredError] = useState<unknown>(null);
   const [transcriptLost, setTranscriptLost] = useState(false);
   const away = reconnecting || unanswered;
   const spinning = away || transcriptLost;
+  const spinError = reconnectingError ?? unansweredError;
   /** What a refused request says. One that only lost the supervisor says nothing: the spinner does. */
-  const refuse = useCallback((refused: { readonly code: string; readonly message: string }) => {
-    if (isSupervisorConnectionFailure(refused)) setUnanswered(true);
-    else setError(refused.message);
-  }, []);
+  const refuse = useCallback(
+    (refused: { readonly code: string; readonly message: string; readonly details?: unknown }, lead?: string) => {
+      if (isSupervisorConnectionFailure(refused)) {
+        setUnansweredError(refused);
+        setUnanswered(true);
+      } else {
+        setError(
+          plainError(
+            refused,
+            lead ?? "The supervisor couldn't do that.",
+          ),
+        );
+      }
+    },
+    [],
+  );
   const [refresh, setRefresh] = useState(0);
   const [historyOpen, setHistoryOpen] = useState(Boolean(threadId) && linked === null);
   const [memoryOpen, setMemoryOpen] = useState(false);
@@ -218,8 +237,13 @@ export function SupervisorChatSurface({
       const failed = !list.ok ? list.error : !sent.ok ? sent.error : null;
       // Only a device that may not read says so: any other failed read is made again until it lands.
       const refused = failed !== null && (failed.code === "FORBIDDEN" || failed.code === "UNAUTHORIZED");
+      setUnansweredError(failed !== null && !refused ? failed : null);
       setUnanswered(failed !== null && !refused);
-      setError(refused ? failed.message : null);
+      setError(
+        refused
+          ? plainError(failed, "Couldn't open supervisor chat.")
+          : null,
+      );
     };
     setRecords([]);
     void read();
@@ -238,7 +262,7 @@ export function SupervisorChatSurface({
     void client.listHarnesses().then((result) => {
       if (!live) return;
       if (result.ok) setHarnesses(result.value.harnesses);
-      else refuse(result.error);
+      else refuse(result.error, "Couldn't load the available agents.");
     });
     return () => {
       live = false;
@@ -371,7 +395,7 @@ export function SupervisorChatSurface({
 
   const openSession = async () => {
     const result = await client.supervisorOpenSession(`${labels.sessionName} ${sessions.filter((s) => s.kind === "owner").length + 1}`);
-    if (!result.ok) return refuse(result.error);
+    if (!result.ok) return refuse(result.error, "Couldn't open a new session.");
     setSelected(result.value.session);
     onShowChat?.();
     setRefresh((value) => value + 1);
@@ -379,7 +403,7 @@ export function SupervisorChatSurface({
 
   const choose = async (next: { agent: string; model: string | null; effort: string | null }) => {
     const result = await client.supervisorChoose(selected, next);
-    if (!result.ok) return refuse(result.error);
+    if (!result.ok) return refuse(result.error, "Couldn't change the agent or model.");
     setRefresh((value) => value + 1);
   };
 
@@ -493,7 +517,14 @@ export function SupervisorChatSurface({
     if (!supervisorSession) return;
     if (verb === "stop" && !(await confirmStopSupervisor())) return;
     const outcome = await supervisorSession(verb);
-    if (!outcome.ok) refuse(outcome.error);
+    if (!outcome.ok) {
+      refuse(
+        outcome.error,
+        verb === "stop"
+          ? "Couldn't stop the supervisor."
+          : "Couldn't start the supervisor.",
+      );
+    }
     setRefresh((value) => value + 1);
   };
 
@@ -518,7 +549,7 @@ export function SupervisorChatSurface({
       <div className="flex flex-col gap-1 px-3 py-1.5 text-xs">
         {banner}
         {readOnly ? <p role="status" data-testid="chat-readonly" className="text-chat-foreground-secondary">{labels.readOnly}</p> : null}
-        {error ? <p role="alert" data-testid="chat-session-error" className="text-chat-danger">{error}</p> : null}
+        {error ? <ErrorNote error={error} data-testid="chat-session-error" className="text-chat-danger" /> : null}
       </div>
     ) : null;
   // The spinner comes and goes by itself, so it floats over the feed instead of pushing it down.
@@ -529,7 +560,7 @@ export function SupervisorChatSurface({
         {lines}
         {spinning ? (
           <div className="pointer-events-none relative z-10 h-0 group-has-[[data-chat-reconnecting]]/supervisor:hidden">
-            <SupervisorReconnecting className="absolute left-1/2 top-2 -translate-x-1/2 rounded-full border border-chat-border bg-chat-surface-raised px-3 py-1 shadow-sm" />
+            <SupervisorReconnecting className="pointer-events-auto absolute left-1/2 top-2 -translate-x-1/2 rounded-full border border-chat-border bg-chat-surface-raised px-3 py-1 shadow-sm" error={spinError} />
           </div>
         ) : null}
       </>
@@ -601,7 +632,7 @@ export function SupervisorChatSurface({
                 // While the supervisor is away an empty transcript means "not read", not "a new chat".
                 spinning ? (
                   <div data-testid="chat-empty-state" data-chat-reconnecting className="flex flex-1">
-                    <SupervisorReconnecting fill />
+                    <SupervisorReconnecting fill error={spinError} />
                   </div>
                 ) : undefined
               }

@@ -243,7 +243,7 @@ describe("chat design contract", () => {
       <ChatDensityProvider value="desktop">
         <ComposerPrimaryControls {...baseProps} density="desktop" />
         <ChatHostRefusalBanner
-          refusal={{ hostId: "h1", hostLabel: "studio", cause: "unreachable" }}
+          refusal={{ hostId: "h1", hostLabel: "studio", cause: "repairRequired" }}
           onRetry={vi.fn()}
           onShowTerminal={vi.fn()}
         />
@@ -255,6 +255,7 @@ describe("chat design contract", () => {
     expect(screen.getByTestId("queue-follow-up-button")).toHaveClass("h-7", "text-xs");
     expect(screen.getByTestId("dictation-mic-button")).toHaveClass("size-7");
     expect(screen.getByTestId("chat-host-refusal-retry")).toHaveClass("min-h-7", "text-xs");
+    expect(screen.queryByTestId("chat-host-refusal-terminal")).toBeNull();
     fireEvent.click(screen.getByTestId("work-row"));
     expect(screen.getByTestId("reference-tool-output").parentElement).toHaveClass("border-l-2", "border-chat-border", "pl-3");
     cleanup();
@@ -263,7 +264,7 @@ describe("chat design contract", () => {
       <ChatDensityProvider value="mobile">
         <ComposerPrimaryControls {...baseProps} density="mobile" />
         <ChatHostRefusalBanner
-          refusal={{ hostId: "h1", hostLabel: "studio", cause: "unreachable" }}
+          refusal={{ hostId: "h1", hostLabel: "studio", cause: "repairRequired" }}
           onRetry={vi.fn()}
           onShowTerminal={vi.fn()}
         />
@@ -272,6 +273,22 @@ describe("chat design contract", () => {
     expect(screen.getByTestId("queue-follow-up-button")).toHaveClass("h-11", "text-sm");
     expect(screen.getByTestId("dictation-mic-button")).toHaveClass("size-11");
     expect(screen.getByTestId("chat-host-refusal-retry")).toHaveClass("min-h-11", "text-sm");
+    expect(screen.queryByTestId("chat-host-refusal-terminal")).toBeNull();
+    cleanup();
+
+    render(
+      <ChatDensityProvider value="desktop">
+        <ChatHostRefusalBanner
+          refusal={{ hostId: "h1", hostLabel: "studio", cause: "unreachable" }}
+          onRetry={vi.fn()}
+          onShowTerminal={vi.fn()}
+        />
+      </ChatDensityProvider>,
+    );
+    expect(screen.getByTestId("chat-host-refusal")).toHaveAttribute("role", "status");
+    expect(screen.getByTestId("chat-host-refusal")).toHaveTextContent("Reconnecting…");
+    expect(screen.queryByTestId("chat-host-refusal-retry")).toBeNull();
+    expect(screen.queryByTestId("chat-host-refusal-terminal")).toBeNull();
   });
 
   it("exports single-source density classes with desktop parity and mobile guard values", () => {

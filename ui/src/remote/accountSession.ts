@@ -32,7 +32,7 @@ import {
 } from "../lib/directPathUpgrade";
 import { getMigratedItem, getOrCreateInstallationId } from "../lib/storageKeys";
 import { suggestDeviceName } from "./deviceIdentity";
-import { HOST_UNKNOWN, isHostUnknownError } from "./userFacingError";
+import { HOST_UNKNOWN, isHostUnknownError } from "../lib/userFacingError";
 import {
   clearRemoteAuthToken,
   getRemoteAuthToken,
@@ -1729,12 +1729,24 @@ export async function openAccountWebSocket(
     };
 
     let userOnClose: ((event: any) => void) | null = null;
+    let observedClose: { event: any } | null = null;
+    let deliveredClose = false;
     const wsProto = Object.getPrototypeOf(ws);
     const origSetOnClose =
       Object.getOwnPropertyDescriptor(ws, "onclose")?.set ||
       (wsProto ? Object.getOwnPropertyDescriptor(wsProto, "onclose")?.set : undefined);
 
     if (origSetOnClose) {
+      const deliverUserClose = () => {
+        if (deliveredClose || !observedClose || !userOnClose) return;
+        deliveredClose = true;
+        userOnClose(observedClose.event);
+      };
+      origSetOnClose.call(ws, (event: any) => {
+        observedClose = { event };
+        cleanup();
+        deliverUserClose();
+      });
       Object.defineProperty(ws, "onclose", {
         configurable: true,
         enumerable: true,
@@ -1743,14 +1755,11 @@ export async function openAccountWebSocket(
         },
         set(handler: ((event: any) => void) | null) {
           userOnClose = handler;
-          origSetOnClose.call(ws, (event: any) => {
-            cleanup();
-            if (userOnClose) userOnClose(event);
-          });
+          // Deferred so an onmessage assigned in the same tick flushes buffered frames first.
+          if (observedClose && userOnClose && !deliveredClose) {
+            queueMicrotask(deliverUserClose);
+          }
         },
-      });
-      origSetOnClose.call(ws, () => {
-        cleanup();
       });
     } else {
       let currentHandler = ws.onclose;

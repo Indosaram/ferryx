@@ -55,13 +55,14 @@ describe("VaultAuditSection", () => {
     render(<VaultAuditSection />);
     fireEvent.click(screen.getByTestId("vault-audit-verify"));
     const verdict = await screen.findByTestId("vault-audit-unverified");
-    expect(verdict).toHaveTextContent("AUDIT_TAMPER");
-    expect(verdict).toHaveTextContent("event 7");
-    expect(verdict).toHaveTextContent("PreviousHashMismatch");
-    expect(verdict).toHaveTextContent("rotate affected credentials");
+    expect(verdict).toHaveTextContent("The audit chain could not be verified because a record does not match.");
+    expect(screen.getByTestId("vault-audit-seq")).toHaveTextContent("event 7");
+    expect(verdict).toHaveTextContent("rotate affected secrets");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("AUDIT_TAMPER");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("PreviousHashMismatch");
   });
 
-  it("renders structured sequence and reason when the message carries neither", async () => {
+  it("puts structured reason in Details when the message carries neither", async () => {
     vault.verifyVaultAudit.mockRejectedValue({
       code: "AUDIT_TAMPER",
       message: "verification failed",
@@ -69,10 +70,10 @@ describe("VaultAuditSection", () => {
     });
     render(<VaultAuditSection />);
     fireEvent.click(screen.getByTestId("vault-audit-verify"));
-    const verdict = await screen.findByTestId("vault-audit-unverified");
-    expect(verdict).toHaveTextContent("verification failed");
+    await screen.findByTestId("vault-audit-unverified");
     expect(screen.getByTestId("vault-audit-seq")).toHaveTextContent("7");
-    expect(screen.getByTestId("vault-audit-reason")).toHaveTextContent("PreviousHashMismatch");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("verification failed");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("PreviousHashMismatch");
   });
 
   it("never calls a failed chain intact", async () => {
@@ -83,9 +84,11 @@ describe("VaultAuditSection", () => {
     expect(screen.queryByTestId("vault-audit-verified")).toBeNull();
   });
 
-  it("reports a structured failure to read the log", async () => {
+  it("reports a plain failure to read the log and keeps the code in Details", async () => {
     vault.getVaultAudit.mockRejectedValue({ code: "BROKER_UNAVAILABLE", message: "no writer" });
     render(<VaultAuditSection />);
-    expect(await screen.findByRole("alert")).toHaveTextContent("BROKER_UNAVAILABLE");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("The vault service is not available right now.");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("BROKER_UNAVAILABLE");
   });
 });

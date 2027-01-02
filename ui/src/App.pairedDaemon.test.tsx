@@ -258,8 +258,13 @@ describe("App paired desktop shell", () => {
     await act(async () => {
       remoteHostStore.setState((state) => ({ ...state, nativeStatus: "unavailable", machineFeaturesEnabled: false }));
     });
+    // Mere loss of contact with the background service must not warn that paired terminals are off.
+    expect(toastMocks.warning).not.toHaveBeenCalled();
+    await act(async () => {
+      remoteHostStore.setState((state) => ({ ...state, nativeStatus: "ready", machineFeaturesEnabled: false }));
+    });
     expect(toastMocks.warning).toHaveBeenCalledWith(
-      "Paired daemon terminal support is unavailable.",
+      "Terminals on paired computers are turned off.",
       expect.objectContaining({ id: "paired-terminals-unavailable", duration: Infinity }),
     );
     expect(JSON.parse(localStorage.getItem(PROJECTS_STORAGE_KEY)!)[0]).toMatchObject(paired);
@@ -496,7 +501,7 @@ describe("App paired desktop shell", () => {
       backendSessionId: null,
       lifecycle: "exited",
       reconnectLifecycle: "idle",
-      recoveryState: { phase: "startFailed", reason: "Relay timed out" },
+      recoveryState: { phase: "startFailed", reason: "That computer took too long to answer. Retry to reconnect." },
     });
 
     await act(async () => {
@@ -608,7 +613,7 @@ describe("App paired desktop shell", () => {
       // The first pane is bound, but not through this daemon (the old SSH helper's binding).
       expect(leafOf(tab).session.backendSessionId).toBe("backend-1");
       await act(async () => { tips.run!("use-chat-ui"); });
-      expect(toastMocks.info).toHaveBeenLastCalledWith("Chat needs Ferryx's daemon on Host A. Reopen this pane to use chat.");
+      expect(toastMocks.info).toHaveBeenLastCalledWith("Chat needs Ferryx's background service on Host A. Reopen this pane to use chat.");
 
       // A split whose spawn has not answered has no binding yet: it is still connecting. It runs an
       // agent, since a plain shell has no chat to open.
@@ -624,7 +629,7 @@ describe("App paired desktop shell", () => {
       const pending = leafOf(tab);
       expect(pending.session.backendSessionId).toBeNull();
       await act(async () => { tips.run!("use-chat-ui"); });
-      expect(toastMocks.info).toHaveBeenLastCalledWith("Connecting chat to Host A...");
+      expect(toastMocks.info).toHaveBeenLastCalledWith("Connecting chat to Host A…");
 
       // Once this daemon proxies it, the tip opens that pane in chat instead of explaining.
       const infos = toastMocks.info.mock.calls.length;
@@ -663,7 +668,7 @@ describe("App paired desktop shell", () => {
       const failed = leafOf(tab);
       expect(failed.session.backendSessionId).toBeNull();
       await act(async () => { tips.run!("use-chat-ui"); });
-      expect(toastMocks.info).toHaveBeenLastCalledWith("Could not connect chat to Host A.");
+      expect(toastMocks.info).toHaveBeenLastCalledWith("Couldn't connect chat to Host A.");
     });
 
     it("starts a chat in an SSH project on a pane its target's daemon serves", async () => {

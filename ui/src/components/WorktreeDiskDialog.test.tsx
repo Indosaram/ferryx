@@ -287,7 +287,8 @@ describe("WorktreeDiskDialog", () => {
     expect(view.getByText(/1 dirty file/i)).toBeTruthy();
 
     // Per-row error
-    expect(view.getByText(/Permission denied reading path/i)).toBeTruthy();
+    expect(view.getByText(/Couldn't measure this worktree\./i)).toBeTruthy();
+    expect(view.getByTestId("error-detail").textContent).toContain("Permission denied reading path");
   });
 
   it("identifies cleanup candidates based on prunable status and unused days threshold", async () => {
@@ -338,8 +339,8 @@ describe("WorktreeDiskDialog", () => {
       />,
     );
 
-    expect(view.getByText(/Disk scans are only available for local workspaces/i)).toBeTruthy();
-    expect(view.getByText("UNSUPPORTED")).toBeTruthy();
+    expect(view.getByText(/Disk scans are only available for local projects/i)).toBeTruthy();
+    expect(view.getByTestId("error-detail").textContent).toContain("UNSUPPORTED");
   });
 
   it("wires cleanup flow using preview and warns before deleting a dirty worktree", async () => {
@@ -572,7 +573,8 @@ describe("WorktreeDiskDialog", () => {
     );
     await act(async () => fireEvent.click(view.getByRole("button", { name: /Cancel scan/i })));
 
-    expect(view.getByText(/Could not cancel the scan: daemon unreachable/i)).toBeTruthy();
+    expect(view.getByText(/Couldn't cancel the scan\./i)).toBeTruthy();
+    expect(view.getByTestId("error-detail").textContent).toContain("daemon unreachable");
     expect(view.queryByText("Scan failed")).toBeNull();
     expect(view.queryByRole("button", { name: "Retry" })).toBeNull();
     expect(view.getByText(/Scanning worktrees/i)).toBeTruthy();

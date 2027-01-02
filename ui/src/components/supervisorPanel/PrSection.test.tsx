@@ -261,7 +261,7 @@ describe('PrSection lane status', () => {
   it.each([
     [{ kind: 'tool_missing' } as const, 'not installed'],
     [{ kind: 'unauthenticated' } as const, 'not signed in'],
-    [{ kind: 'query_error', code: 'graphql_error' } as const, 'graphql_error'],
+    [{ kind: 'query_error', code: 'graphql_error' } as const, "Couldn't read GitHub right now"],
   ])('draws %o as its own state, never as "No PR" or "Checks passing"', (status, words) => {
     render(<PrSection view={rowsView()} actions={actions(vi.fn())} status={status} />);
     const notice = screen.getByTestId('supervisor-prs-status');

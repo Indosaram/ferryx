@@ -1046,16 +1046,30 @@ mod tests {
             .any_thread()
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .unwrap();
-        std::thread::scope(|scope| {
-            for _ in 0..8 {
-                let handle = app.handle().clone();
-                scope.spawn(move || {
-                    for _ in 0..100_000 {
-                        drop(handle.clone());
-                    }
+        // As large as the counted block, so that the allocator follows its links through that block
+        // and ends the process if it was written after its release.
+        let blocks = || {
+            drop(std::hint::black_box(
+                [(); 64].map(|()| Box::new([0_u8; 72])),
+            ))
+        };
+        for _ in 0..5 {
+            let start = std::sync::Barrier::new(8);
+            let clones = std::thread::scope(|scope| {
+                let threads = [(); 8].map(|()| {
+                    let (handle, start) = (app.handle().clone(), &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        vec![handle; 10_000]
+                    })
                 });
-            }
-        });
+                threads.map(|thread| thread.join().unwrap())
+            });
+            blocks();
+            // Only the clones ran at once: each count they lost is a release too early here.
+            drop(clones);
+            blocks();
+        }
     }
 
     #[test]

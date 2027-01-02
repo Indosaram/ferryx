@@ -173,6 +173,7 @@ fn complete_frame(
             width: 1,
             height: 1,
             is_key_frame: key,
+            screen_idle: false,
             total_chunks: 1,
             total_size: 1,
         }
@@ -266,6 +267,7 @@ fn late_authenticated_chunk_completes_frame_without_rewriting_finalized_loss() {
                 width: 1,
                 height: 1,
                 is_key_frame: false,
+                screen_idle: false,
                 total_chunks: 1,
                 total_size: 1,
             }
@@ -385,6 +387,7 @@ fn authenticated_tls_udp_ingress_records_stats_and_assembly_without_changing_pin
             width: 1,
             height: 1,
             is_key_frame: false,
+            screen_idle: false,
             total_chunks: 1,
             total_size: 3,
         }

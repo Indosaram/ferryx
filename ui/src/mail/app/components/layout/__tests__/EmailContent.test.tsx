@@ -61,13 +61,17 @@ vi.mock("../../ui/ConfirmDialog", () => ({
 }));
 
 const mockToast = vi.fn();
-vi.mock("../../ui/Toast", () => ({
-  useToast: () => ({
-    toast: mockToast,
-    toastAction: vi.fn(),
-  }),
-  ToastProvider: ({ children }: any) => children,
-}));
+vi.mock("../../ui/Toast", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../ui/Toast")>();
+  return {
+    ...actual,
+    useToast: () => ({
+      toast: mockToast,
+      toastAction: vi.fn(),
+    }),
+    ToastProvider: ({ children }: any) => children,
+  };
+});
 
 vi.mock("../../../api", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../../api")>();

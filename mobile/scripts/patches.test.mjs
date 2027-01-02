@@ -208,6 +208,13 @@ describe("android patches", () => {
     }
   });
 
+  test("MainActivity reports the sliding keyboard to the function the page defines", () => {
+    const page = readFileSync(new URL("../../ui/src/lib/softKeyboard.ts", import.meta.url), "utf8");
+    const called = MAIN_ACTIVITY.match(/window\.(\w+)&&window\.\1\(\$height,\$opening\)/)?.[1];
+    expect(called).toBeDefined();
+    expect(page).toContain(`window.${called} = (`);
+  });
+
   test("MainActivity registers the transcript export save dialog before the activity starts", () => {
     const created = MAIN_ACTIVITY.indexOf("super.onCreate(savedInstanceState)");
     const attached = MAIN_ACTIVITY.indexOf("TranscriptExportBridge.attach(this)");

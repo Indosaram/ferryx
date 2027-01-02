@@ -112,6 +112,7 @@ export type PhoneSupervisorHomeProps = {
   readonly headerAction?: ReactNode;
   readonly onOpenAccount?: () => void;
   readonly onOpenAppearance?: () => void;
+  readonly onOpenMachines?: () => void;
   readonly resume?: { readonly title: string; readonly subtitle: string; readonly onOpen: () => void } | null;
   /** What the supervisor has to tell the owner (lease news), drawn as its messages in the chat. */
   readonly notices?: readonly SupervisorNotice[];
@@ -534,7 +535,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
       return missing ? (
         <p data-testid="phone-panel-missing" role="status" className="px-1 text-sm text-chat-foreground-secondary">{missing}</p>
       ) : (
-        <SupervisorReconnecting fill className="min-h-60" />
+        <SupervisorReconnecting fill className="min-h-60" error={state.kind === "reconnecting" ? state.error : undefined} onOpenMachines={props.onOpenMachines ?? null} />
       );
     }
     if (view.setupRequired) {
@@ -967,7 +968,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                   </li>
                 ))}
             </ol>
-            {state.kind === "reconnecting" ? <SupervisorReconnecting fill /> : null}
+            {state.kind === "reconnecting" ? <SupervisorReconnecting fill error={state.error} onOpenMachines={props.onOpenMachines ?? null} /> : null}
           </div>
         )}
         {resumeBar}
@@ -1115,7 +1116,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
                 {props.orchestration ? (
                   <OrchestrationPanel touch surface="phone" client={props.orchestration.client} changed={props.orchestration.changed} messengers={props.orchestration.messengers} />
                 ) : (
-                  <SupervisorReconnecting className="px-1 text-sm" />
+                  <SupervisorReconnecting className="px-1 text-sm" onOpenMachines={props.onOpenMachines ?? null} />
                 )}
               </div>
             ) : subview === "rules" && snapshot ? (

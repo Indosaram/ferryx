@@ -1701,38 +1701,10 @@ mod gpu_regression_tests {
     }
 }
 
-/// Static desktops still refresh video; before decoder readiness use fast startup cadence.
-pub fn idle_refresh_due(
-    last_emit: std::time::Instant,
-    now: std::time::Instant,
-    first_keyframe_emitted: bool,
-) -> bool {
-    let interval = if first_keyframe_emitted { 500 } else { 33 };
-    now.saturating_duration_since(last_emit) >= std::time::Duration::from_millis(interval)
-}
-
 #[cfg(test)]
 mod idle_refresh_tests {
     use super::*;
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
-
-    #[test]
-    fn idle_refresh_cadence_has_exact_startup_and_ready_boundaries() {
-        let start = Instant::now();
-        for (ready, millis) in [(false, 33), (true, 500)] {
-            assert!(!idle_refresh_due(
-                start,
-                start + Duration::from_millis(millis - 1),
-                ready
-            ));
-            assert!(idle_refresh_due(
-                start,
-                start + Duration::from_millis(millis),
-                ready
-            ));
-        }
-    }
 
     #[test]
     fn repeated_last_frame_never_becomes_available_for_capture() {

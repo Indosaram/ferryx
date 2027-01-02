@@ -218,7 +218,7 @@ impl GitBacking {
 
 /// The canonical Git top level containing `path`. An error does not say why: outside a checkout
 /// Git fails too.
-fn git_top_level(path: &Path) -> Result<PathBuf, WorktreeError> {
+pub(crate) fn git_top_level(path: &Path) -> Result<PathBuf, WorktreeError> {
     let top_level = run_git(path, &["rev-parse", "--show-toplevel"])?;
     Ok(fs::canonicalize(PathBuf::from(top_level.trim()))?)
 }
@@ -377,30 +377,6 @@ impl WorktreeManager {
         }
     }
 
-    /// Creates a plain-directory (non-Git) `WorktreeManager` pinned to `dir` without walking up
-    /// to any enclosing Git repository (such as `$HOME/.git` or an enclosing dev checkout).
-    pub fn try_new_plain_dir(dir: impl Into<PathBuf>) -> Result<Self, WorktreeError> {
-        let requested = dir.into();
-        let canonical =
-            fs::canonicalize(&requested).map_err(|_| WorktreeError::InvalidRepoRoot {
-                path: requested.clone(),
-            })?;
-        if !canonical.is_dir() || canonical.parent().is_none() {
-            return Err(WorktreeError::InvalidRepoRoot { path: canonical });
-        }
-        Ok(Self {
-            repo_root: canonical,
-            git_backing: Arc::new(GitBacking::new(false, false)),
-            settings_path: naming::settings_path(),
-            writer_leases: WriterLeaseRegistry::default(),
-            delete_lock: Arc::new(Mutex::new(())),
-            dirty_snapshots: Arc::new(Mutex::new(HashMap::new())),
-            hydration_summaries: Arc::new(Mutex::new(HashMap::new())),
-            revision: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            cached_common_dir: Arc::new(Mutex::new(None)),
-        })
-    }
-
     pub fn try_new(repo_root: impl Into<PathBuf>) -> Result<Self, WorktreeError> {
         let requested = repo_root.into();
         let canonical =
@@ -411,18 +387,22 @@ impl WorktreeManager {
             return Err(WorktreeError::InvalidRepoRoot { path: canonical });
         }
 
-        // Plain-folder mode: a non-Git directory is a valid (terminal-only)
-        // workspace root; only worktree operations are unavailable.
-        let (repo_root, git_backed) = match git_top_level(&canonical) {
-            Ok(git_root) => (git_root, true),
-            Err(_) => (canonical, false),
+        // A workspace root always stays pinned to the requested canonical directory — never
+        // widened to an enclosing Git repository. It is Git-backed only when `canonical` itself
+        // holds a `.git` marker and is its own Git top level; otherwise it runs in plain-folder
+        // mode (terminal-only, worktree operations unavailable).
+        let (git_backed, marker_confirmed) = match git_marker_present(&canonical) {
+            Ok(true) => match probe_git_backing(&canonical) {
+                Ok(backed) => (backed, true),
+                // Leave `marker_present = false` so a failed probe against an existing `.git`
+                // entry is retried on the next `git_backing()` call instead of cached as plain.
+                Err(_) => (false, false),
+            },
+            Ok(false) | Err(_) => (false, false),
         };
-        let marker_present = repo_root.join(".git").exists();
         Ok(Self {
-            repo_root,
-            // `marker_present` records a marker we already confirmed: a bare `.git` entry that
-            // failed the probe must be re-probed by the next `is_git_backed` call.
-            git_backing: Arc::new(GitBacking::new(git_backed, git_backed && marker_present)),
+            repo_root: canonical,
+            git_backing: Arc::new(GitBacking::new(git_backed, marker_confirmed)),
             settings_path: naming::settings_path(),
             writer_leases: WriterLeaseRegistry::default(),
             delete_lock: Arc::new(Mutex::new(())),

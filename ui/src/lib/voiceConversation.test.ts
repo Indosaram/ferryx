@@ -52,9 +52,11 @@ describe("clipForSpeech", () => {
 });
 
 describe("conversationAvailability", () => {
-  it("reports the hub's own reason instead of a generic one", () => {
+  it("maps unavailable voice status to plain copy without exposing raw status.reason", () => {
     expect(conversationAvailability(status)).toBeNull();
-    expect(conversationAvailability({ ...status, available: false, reason: "No speech key." })).toBe("No speech key.");
+    const unavailable = conversationAvailability({ ...status, available: false, reason: "No speech key." });
+    expect(unavailable).toContain("not configured");
+    expect(unavailable).not.toContain("No speech key.");
     expect(conversationAvailability({ ...status, available: false, reason: null })).toContain("not configured");
     expect(conversationAvailability(null)).toContain("Checking");
   });

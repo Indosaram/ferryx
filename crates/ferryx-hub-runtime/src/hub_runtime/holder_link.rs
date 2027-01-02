@@ -377,7 +377,7 @@ fn is_forbidden(error: &ClientError) -> bool {
 pub const SUPERVISOR_HOLDER_REPAIR_REQUIRED: &str =
     ferryx_hub::holder::SUPERVISOR_HOLDER_REPAIR_REQUIRED;
 
-/// A standby desktop's read, converse or control (`supervisor/peer/*`, `supervisorPeerV1`).
+/// A standby desktop's read, converse, control or lane-lifecycle operation forwarded to the holder.
 fn is_peer_operation(operation: &Operation) -> bool {
     matches!(
         operation,
@@ -386,6 +386,7 @@ fn is_peer_operation(operation: &Operation) -> bool {
             | Operation::SupervisorControl { .. }
             | Operation::SupervisorPeerChat { .. }
             | Operation::SupervisorPeerMemorySync { .. }
+            | Operation::LaneLifecycle { .. }
     )
 }
 
@@ -836,7 +837,11 @@ pub mod tests {
                 Operation::SupervisorControl { action, .. } => {
                     serde_json::json!({ "control": action })
                 }
-                Operation::LaneLifecycle { operation, body } => {
+                Operation::LaneLifecycle {
+                    operation,
+                    body,
+                    ..
+                } => {
                     serde_json::json!({ "lifecycle": operation, "body": body })
                 }
                 _ => Value::Null,
@@ -1591,5 +1596,34 @@ pub mod tests {
             failure.holder,
             Some((Some("mach-b".into()), Some("Laptop B".into())))
         );
+    }
+
+    #[tokio::test]
+    async fn a_forwarded_lane_lifecycle_call_to_an_outdated_holder_maps_to_holder_outdated() {
+        let link = HolderLink::new();
+        let hosts = FakeHosts::default();
+        hosts.hosts.lock().push(host("mach-b", AuthStatus::Paired));
+        hosts.replies.lock().push_back(Err(ClientError::local(
+            "PAIRED_HOST_CAPABILITY_UNAVAILABLE",
+        )));
+        let account = FakeAccount {
+            session: true,
+            grants: parking_lot::Mutex::new(Vec::new()),
+        };
+        let refused = link
+            .forward(
+                &holder(),
+                &hosts,
+                &account,
+                Operation::LaneLifecycle {
+                    operation: "order".into(),
+                    body: serde_json::json!({ "workspaceId": "ferryx", "identifiers": [] }),
+                    supervisor_id: None,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code, ferryx_hub::holder::SUPERVISOR_HOLDER_OUTDATED);
+        assert_eq!(hosts.sent.lock().len(), 1);
     }
 }

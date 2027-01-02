@@ -198,4 +198,16 @@ describe("BrowserExtensionsPopover", () => {
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it("shows a plain sentence on load failure and keeps raw text behind Details", async () => {
+    extensionMocks.listBrowserExtensions.mockRejectedValue(new Error("raw extension failure"));
+
+    render(<BrowserExtensionsPopover open onClose={vi.fn()} profileId="work" />);
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.querySelector(":scope > span")).toHaveTextContent("Couldn't load extensions.");
+    expect(alert.querySelector(":scope > span")).not.toHaveTextContent("raw extension failure");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("raw extension failure");
+    expect(screen.getByTestId("error-detail").closest("details")).not.toHaveAttribute("open");
+  });
 });

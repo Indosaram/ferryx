@@ -7,10 +7,13 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ArrowRight, Plus, RefreshCw } from "lucide-react";
 
-import { extractIpcErrorMessage, type SshHost } from "../../../lib/sshHosts";
+import type { SshHost } from "../../../lib/sshHosts";
 import { hasSshTunnelCapability, type AdHocTunnelSpec } from "../../../lib/sshTunnels";
+import { plainError, type PlainError } from "../../../lib/userFacingError";
+import { SupervisorReconnecting } from "../../supervisorPanel/SupervisorReconnecting";
 import { Badge } from "../../ui/badge";
 import { Button } from "../../ui/button";
+import { ErrorNote } from "../../ui/ErrorNote";
 import { Input } from "../../ui/input";
 import { Label } from "../../ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../ui/select";
@@ -193,7 +196,7 @@ export function SshTunnelsPanel({ hosts, clock, capabilities, enabled = true, sn
     setFormErrorState(message);
     setFormErrorKind(kind);
   };
-  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<PlainError | string | null>(null);
   const [busy, setBusy] = useState(false);
   // The state disables the buttons on the next render; the ref refuses a second click that
   // arrives before React has committed it, so one click is one request.
@@ -237,7 +240,7 @@ export function SshTunnelsPanel({ hosts, clock, capabilities, enabled = true, sn
     try {
       await action();
     } catch (error) {
-      setActionError(extractIpcErrorMessage(error, "The tunnel action failed."));
+      setActionError(plainError(error, "Couldn't complete the tunnel action."));
     } finally {
       busyRef.current = false;
       setBusy(false);
@@ -299,7 +302,9 @@ export function SshTunnelsPanel({ hosts, clock, capabilities, enabled = true, sn
       <header className="flex flex-wrap items-end justify-between gap-2 px-1">
         <div>
           <h2 className="text-[13px] font-semibold text-foreground">SSH tunnels</h2>
-          <p className="mt-0.5 text-[12px] text-muted-foreground">Active port forwards managed by the local daemon.</p>
+          <p className="mt-0.5 text-[12px] text-muted-foreground">
+            Active port forwards managed by the local background service.
+          </p>
         </div>
         <div className="flex items-center gap-1.5">
           <Button
@@ -329,16 +334,22 @@ export function SshTunnelsPanel({ hosts, clock, capabilities, enabled = true, sn
         </div>
       </header>
 
-      {tunnels.error ? (
-        <p role="alert" data-testid="ssh-tunnels-error" className="break-words px-1 text-[12px] text-status-warning">
-          {tunnels.error}
-        </p>
+      {tunnels.reconnecting ? (
+        <SupervisorReconnecting className="px-1" />
+      ) : tunnels.error ? (
+        <ErrorNote
+          error={tunnels.error}
+          data-testid="ssh-tunnels-error"
+          className="px-1 text-[12px] text-status-warning"
+        />
       ) : null}
 
       {actionError ? (
-        <p role="alert" data-testid="ssh-tunnel-action-error" className="break-words px-1 text-[12px] text-destructive">
-          {actionError}
-        </p>
+        <ErrorNote
+          error={actionError}
+          data-testid="ssh-tunnel-action-error"
+          className="px-1 text-[12px]"
+        />
       ) : null}
 
       <div className="rounded-[10px] border border-border bg-panel">

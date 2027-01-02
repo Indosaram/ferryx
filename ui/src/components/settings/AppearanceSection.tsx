@@ -35,6 +35,8 @@ import {
 } from "../../lib/themeBackgroundStore";
 import { getSystemAccent, subscribeSystemAccent } from "../../lib/settingsRuntimeBridge";
 import { isTauriRuntime, saveSupervisorTranscriptFile } from "../../lib/tauri";
+import { plainError, type PlainError } from "../../lib/userFacingError";
+import { ErrorNote } from "../ui/ErrorNote";
 import {
   Select,
   SelectContent,
@@ -262,6 +264,7 @@ export function ThemeLibrary({
   useThemeBackgroundStoreVersion();
   useEffect(() => { void loadStoredThemeBackgroundIds(); }, []);
   const [errors, setErrors] = useState<ThemeValidationError[]>([]);
+  const [actionError, setActionError] = useState<PlainError | null>(null);
   const [status, setStatus] = useState("");
   const [renameId, setRenameId] = useState<string | null>(null);
   const [name, setName] = useState("");
@@ -285,6 +288,7 @@ export function ThemeLibrary({
       themeHalves: undefined,
     });
     setErrors([]);
+    setActionError(null);
     setStatus(`Activated ${doc.name}.`);
   }
 
@@ -298,10 +302,12 @@ export function ThemeLibrary({
       ...(first ? { activeCustomThemeId: first.id, themeHalves: undefined } : {}),
     }) as AppearanceSettingsState | undefined;
     if (first && persisted && !persisted.customThemes.some((theme) => theme.id === first.id)) {
+      setActionError(null);
       setErrors([{ path: "id", message: `Could not install ${first.name}.` }]);
       return false;
     }
     setErrors([]);
+    setActionError(null);
     if (first) setStatus(`Installed and activated ${first.name}.`);
     return true;
   }
@@ -314,6 +320,7 @@ export function ThemeLibrary({
       ...(settings.theme === "dark" ? { theme: "charcoal" } : {}),
     });
     setErrors([]);
+    setActionError(null);
     setStatus("Activated Default theme.");
   }
 
@@ -335,9 +342,12 @@ export function ThemeLibrary({
   async function copyThemeJson(theme: ThemeDocumentV1) {
     try {
       await navigator.clipboard.writeText(serializeToT3ThemeFile(theme));
+      setErrors([]);
+      setActionError(null);
       setStatus(`Copied ${theme.name} JSON.`);
     } catch (error) {
-      setErrors([{ path: "clipboard", message: `Could not copy JSON: ${String(error)}` }]);
+      setErrors([]);
+      setActionError(plainError(error, "Couldn't copy the theme JSON."));
     }
   }
 
@@ -345,6 +355,7 @@ export function ThemeLibrary({
     try {
       const record = await loadThemeBackgroundRecord(theme.id);
       if (!record) {
+        setActionError(null);
         setErrors([{ path: "wallpaper", message: "No saved wallpaper found for this theme." }]);
         return;
       }
@@ -359,28 +370,36 @@ export function ThemeLibrary({
         link.remove();
         window.setTimeout(() => URL.revokeObjectURL(url), 0);
       }
+      setErrors([]);
+      setActionError(null);
       setStatus(`Exported ${record.fileName}.`);
     } catch (error) {
-      setErrors([{ path: "export", message: `Could not export wallpaper: ${String(error)}` }]);
+      setErrors([]);
+      setActionError(plainError(error, "Couldn't export the wallpaper."));
     }
   }
 
   async function exportText(fileName: string, text: string, type: string) {
     try {
       await downloadText(fileName, text, type);
+      setErrors([]);
+      setActionError(null);
       setStatus(`Exported ${fileName}.`);
     } catch (error) {
-      setErrors([{ path: "export", message: `Could not export: ${String(error)}` }]);
+      setErrors([]);
+      setActionError(plainError(error, "Couldn't export the theme file."));
     }
   }
 
   function renameTheme(theme: ThemeDocumentV1) {
     if (!name.trim() || name.trim().length > 48) {
+      setActionError(null);
       setErrors([{ path: "name", message: "Theme names must contain 1 to 48 characters." }]);
       return;
     }
     const parsed = parseThemeDocument({ ...theme, name: name.trim() });
     if (!parsed.ok) {
+      setActionError(null);
       setErrors(parsed.errors);
       return;
     }
@@ -389,6 +408,7 @@ export function ThemeLibrary({
     });
     setRenameId(null);
     setErrors([]);
+    setActionError(null);
   }
 
   function duplicateTheme(source: ThemeDocumentV1) {
@@ -456,8 +476,7 @@ export function ThemeLibrary({
               return (
                 <div
                   className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2.5 transition-colors ${
-                    isDefaultSelected ? "border-primary bg-accent/30" : "border-border bg-background/70"
-                  }`}
+                    isDefaultSelected ? "border-primary bg-accent/30" : "border-border bg-background/70"}`}
                 >
                   <button
                     type="button"
@@ -492,8 +511,7 @@ export function ThemeLibrary({
                 <div
                   key={curated.id}
                   className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2.5 transition-colors ${
-                    isSelected ? "border-primary bg-accent/30" : "border-border bg-background/70"
-                  }`}
+                    isSelected ? "border-primary bg-accent/30" : "border-border bg-background/70"}`}
                 >
                   <button
                     type="button"
@@ -701,7 +719,10 @@ export function ThemeLibrary({
                 onClick={() => {
                   clearThemeDraftPreview();
                   void deleteThemeBackground(theme.id).then((result) => {
-                    if (!result.ok) setErrors([{ path: "wallpaper", message: result.message }]);
+                    if (!result.ok) {
+                      setActionError(null);
+                      setErrors([{ path: "wallpaper", message: result.message }]);
+                    }
                   });
                   updateSettings({
                     themeHalves: {
@@ -744,6 +765,7 @@ export function ThemeLibrary({
         />
 
         <FieldErrors errors={errors} />
+        {actionError ? <ErrorNote error={actionError} className="text-sm" /> : null}
         <p role="status" className="my-2 text-sm">
           {status}
         </p>

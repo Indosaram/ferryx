@@ -4,6 +4,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { normalizeHostPlatform, type HostPlatform } from "./platform";
 import { SSH_CONFIG_PATH_STORAGE_KEY } from "./storageKeys";
 import type { TunnelSpec } from "./sshTunnels";
+import { userFacingError } from "./userFacingError";
 
 export type SshHostSource = "config" | "manual" | "tailscale";
 export type SshAuthMethod = "agent" | "key" | "password";
@@ -358,7 +359,7 @@ export function useSshHosts(): UseSshHostsResult {
       const result = await listSshHosts();
       return result;
     } catch (err) {
-      setError(extractIpcErrorMessage(err, "Failed to load SSH machines."));
+      setError(userFacingError(err, { lead: "Couldn't load your SSH computers." }));
       throw err;
     } finally {
       setLoading(false);

@@ -172,7 +172,7 @@ describe("RemoteApp shell states", () => {
     expect(fetchMock.mock.calls.some(([input]) => String(input).includes("/api/v1/workspace/worktrees"))).toBe(false);
   });
 
-  it("a paired link whose events socket stays down offers Reconnect instead of a wordless reconnecting line", async () => {
+  it("a paired link whose events socket stays down shows Reconnecting… with a spinner, no button, and retries automatically", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
       // Given a paired (non-account) shell whose events socket has been down past the strip delay
@@ -182,25 +182,18 @@ describe("RemoteApp shell states", () => {
       await screen.findByTestId("mobile-top-bar");
       const socket = EventWebSocket.latest;
       if (!socket) throw new Error("Missing event socket");
+      const socketsBefore = EventWebSocket.instances.length;
       await act(async () => { socket.onclose?.(); });
       await act(async () => { await vi.advanceTimersByTimeAsync(3_500); });
 
-      // Then the strip reports the stalled link with no account reason, and its one action is reconnect
+      // Then the strip shows only Reconnecting… with a spinner and no button, while the events socket retries on its own
       const strip = await screen.findByTestId("remote-connection-strip");
       expect(strip).toHaveAttribute("data-health", "reconnecting");
       expect(strip).not.toHaveAttribute("data-reason");
-      const action = within(strip).getByTestId("remote-connection-reconnect");
-      expect(action).toHaveAttribute("data-action", "reconnect");
-
-      // When Reconnect is pressed
-      const stateReads = () => fetchMock.mock.calls.filter(([input]) => String(input).includes("/api/v1/workspace/state")).length;
-      const exercised = () => stateReads() + EventWebSocket.instances.length;
-      const before = exercised();
-      await act(async () => { fireEvent.click(action); });
-
-      // Then the events link is exercised again instead of the action being inert: a dead socket
-      // is re-dialed, a live one makes the shell re-read its state.
-      await waitFor(() => expect(exercised()).toBeGreaterThan(before));
+      expect(strip).toHaveTextContent("Reconnecting…");
+      expect(within(strip).getByTestId("remote-connection-spinner")).toBeInTheDocument();
+      expect(within(strip).queryByTestId("remote-connection-reconnect")).toBeNull();
+      expect(EventWebSocket.instances.length).toBeGreaterThan(socketsBefore);
     } finally {
       vi.useRealTimers();
     }

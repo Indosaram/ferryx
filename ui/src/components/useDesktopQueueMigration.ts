@@ -42,6 +42,6 @@ export function useDesktopQueueMigration(sessions: Readonly<Record<string, Termi
     targets: panes.map((pane) => pane.target),
     call,
     enabled: identity !== null,
-    onRefused: (message) => toast.warning(message),
+    onRefused: () => toast.warning("Couldn't move queued messages to that computer."),
   });
 }

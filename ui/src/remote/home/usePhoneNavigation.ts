@@ -64,13 +64,18 @@ function writeHistory(screen: PhoneScreen, mode: "push" | "replace"): void {
   }
 }
 
+export type PhoneBackOptions = {
+  /** The caller has already moved the Session screen away: no pop slide on top of that. */
+  readonly instant?: boolean;
+};
+
 export type PhoneNavigation = {
   readonly screen: PhoneScreen;
   /** The home screen on show (the one a Session screen returns to). */
   readonly destination: PhoneDestination;
   readonly selectTab: (destination: PhoneDestination) => void;
   readonly openSession: () => void;
-  readonly back: () => void;
+  readonly back: (options?: PhoneBackOptions) => void;
   readonly reset: () => void;
 };
 
@@ -196,10 +201,10 @@ export function usePhoneNavigation(enabled: boolean, openSessionId: string | nul
     if (enabled) writeHistory(next, "push");
   }, [enabled, moveTo]);
 
-  const back = useCallback(() => {
+  const back = useCallback((options?: PhoneBackOptions) => {
     const current = screenRef.current;
     if (current.kind !== "session") return;
-    moveTo({ kind: "home", destination: current.from }, !enabled);
+    moveTo({ kind: "home", destination: current.from }, !enabled || options?.instant === true);
     if (!enabled) return;
     const state = window.history.state;
     const overlayId = overlayIdFromState(state);

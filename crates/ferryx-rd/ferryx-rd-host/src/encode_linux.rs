@@ -14,6 +14,11 @@
 //! software H.264 encoder at all, so a shipping host without a usable NVENC or
 //! VAAPI device cannot encode and reports [`EncodeError::EncoderUnavailable`].
 //!
+//! Region control: none is exposed. No backend here attaches
+//! `AV_FRAME_DATA_REGIONS_OF_INTEREST` or a QP map to a frame, and nothing reports whether the
+//! opened encoder would honour one. Damage therefore only skips whole unchanged frames
+//! (`idle_gate.rs`).
+//!
 //! Output is always AVCC-style: every NAL unit has a four-byte big-endian
 //! length prefix. FFmpeg's Annex-B output is converted when necessary. On
 //! keyframes the cached VPS/SPS/PPS (HEVC) or SPS/PPS (H.264) are prepended,

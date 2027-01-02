@@ -2,7 +2,7 @@ import { useState, useEffect, useRef, useCallback, type MutableRefObject } from 
 import * as api from "../api";
 import type { ComposeEmailRequest, ComposeAttachment } from "../types";
 import { useTranslation } from "react-i18next";
-import { useToast } from "../components/ui/Toast";
+import { errorToastMessage, useToast } from "../components/ui/Toast";
 import { parseRecipientsFn } from "./useComposeRecipients";
 import { mailIntlLocale } from "../components/ui/utils";
 
@@ -290,8 +290,7 @@ export function useComposeDraft({
       } catch (err) {
         // On failure, re-mark dirty so next interval retries
         isDirtyRef.current = true;
-        const message = err instanceof Error ? err.message : t("compose.saveDraftFailed");
-        toast("error", t("compose.autoSaveFailed", { error: message }));
+        toast("error", errorToastMessage(err, t("compose.saveDraftFailed")));
       } finally {
         isSavingRef.current = false;
       }

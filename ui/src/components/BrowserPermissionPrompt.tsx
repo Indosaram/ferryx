@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { Camera, CircleAlert, MapPinOff, Mic, MonitorUp, ShieldQuestion, X } from "lucide-react";
 
-import { browserErrorText, describeBrowserError } from "../lib/browserErrorText";
+import { browserErrorText, describeBrowserError, plainBrowserError } from "../lib/browserErrorText";
+import type { PlainError } from "../lib/userFacingError";
 import {
   decideBrowserPermission,
   describeSitePermissionKinds,
@@ -16,6 +17,7 @@ import {
   type BrowserPermissionRefusedCode,
   type BrowserPermissionRefusedPayload,
 } from "../lib/browserSitePermissions";
+import { ErrorNote } from "./ui/ErrorNote";
 
 /** Why Ferryx refused without asking, keyed by the host's refusal code. */
 const PERMISSION_REFUSED_TEXT: Record<BrowserPermissionRefusedCode, string> = {
@@ -30,7 +32,7 @@ const PERMISSION_REFUSED_TEXT: Record<BrowserPermissionRefusedCode, string> = {
 export function BrowserPermissionPrompts({ browserId, privateTab = false }: { browserId: string; privateTab?: boolean }) {
   const [prompts, setPrompts] = useState<BrowserPermissionPrompt[]>([]);
   const [remember, setRemember] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
   const [refusal, setRefusal] = useState<BrowserPermissionRefusedPayload | null>(null);
   const requestSeqRef = useRef(0);
   const privateTabRef = useRef(privateTab);
@@ -52,7 +54,13 @@ export function BrowserPermissionPrompts({ browserId, privateTab = false }: { br
       },
       (failure: unknown) => {
         if (!cancelled && seq === requestSeqRef.current) {
-          setError(describeBrowserError(failure, { context: "Site permissions", privateTab: privateTabRef.current }));
+          setError(
+            plainBrowserError(failure, {
+              lead: "Site permission prompts unavailable:",
+              context: "Site permissions",
+              privateTab: privateTabRef.current,
+            }),
+          );
         }
       },
     );
@@ -71,7 +79,13 @@ export function BrowserPermissionPrompts({ browserId, privateTab = false }: { br
     const fail = (failure: unknown) => {
       if (!disposed) {
         requestSeqRef.current += 1;
-        setError(describeBrowserError(failure, { context: "Site permissions listener", privateTab: privateTabRef.current }));
+        setError(
+          plainBrowserError(failure, {
+            lead: "Site permission prompts unavailable:",
+            context: "Site permissions listener",
+            privateTab: privateTabRef.current,
+          }),
+        );
       }
     };
     void onBrowserPermissionPrompt((prompt) => {
@@ -104,7 +118,8 @@ export function BrowserPermissionPrompts({ browserId, privateTab = false }: { br
       <MapPinOff className="size-3.5 shrink-0 text-muted-foreground" />
       <span className="min-w-0 flex-1">
         <span className="font-mono">{refusal.origin}</span>{" "}
-        {PERMISSION_REFUSED_TEXT[refusal.code] ?? `was refused ${refusal.kind}: ${browserErrorText(refusal.code)}`}
+        {PERMISSION_REFUSED_TEXT[refusal.code] ??
+          `was refused ${refusal.kind}: ${browserErrorText(refusal.code)}`}
       </span>
       <button
         type="button"
@@ -118,8 +133,8 @@ export function BrowserPermissionPrompts({ browserId, privateTab = false }: { br
   ) : null;
   if (!prompt) {
     return error ? (
-      <div role="alert" className="flex items-center justify-between gap-2 border-b border-destructive/20 bg-destructive/10 px-3 py-1.5 text-xs text-destructive">
-        <span className="min-w-0 flex-1 truncate">Site permission prompts unavailable: {error}</span>
+      <div className="flex items-start justify-between gap-2 border-b border-destructive/20 bg-destructive/10 px-3 py-1.5 text-xs text-destructive">
+        <ErrorNote error={error} className="min-w-0 flex-1" />
         <button
           type="button"
           aria-label="Dismiss"
@@ -142,7 +157,13 @@ export function BrowserPermissionPrompts({ browserId, privateTab = false }: { br
       },
       (failure: unknown) => {
         if (seq === requestSeqRef.current) {
-          setError(describeBrowserError(failure, { context: "Site permission response", privateTab: privateTabRef.current }));
+          setError(
+            plainBrowserError(failure, {
+              lead: "Site permission prompts unavailable:",
+              context: "Site permission response",
+              privateTab: privateTabRef.current,
+            }),
+          );
         }
       },
     );
@@ -187,7 +208,7 @@ export function BrowserPermissionPrompts({ browserId, privateTab = false }: { br
       >
         Allow
       </button>
-      {error ? <span className="text-destructive">{error}</span> : null}
+      {error ? <ErrorNote error={error} className="basis-full text-[11px]" /> : null}
     </div>
   );
 }

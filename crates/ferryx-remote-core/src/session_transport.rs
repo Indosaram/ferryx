@@ -38,8 +38,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SessionTransport<S> {
 /// plaintext `/host/` path are never registered.
 #[derive(Default)]
 pub struct AttachPeerRegistry {
-    peers: parking_lot::Mutex<HashMap<(SocketAddr, SocketAddr), [u8; 32]>>,
+    peers: parking_lot::Mutex<HashMap<(SocketAddr, SocketAddr), AttachPeer>>,
     len_tx: watch::Sender<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct AttachPeer {
+    device_key: [u8; 32],
+    /// Whether the session reached this machine through the relay, not a LAN or WebRTC attach.
+    relayed: bool,
 }
 
 /// Removes its connection from the registry on drop.
@@ -72,8 +79,24 @@ impl AttachPeerRegistry {
         gateway: SocketAddr,
         device_key: [u8; 32],
     ) -> AttachPeerGuard {
+        self.insert(
+            local,
+            gateway,
+            AttachPeer {
+                device_key,
+                relayed: false,
+            },
+        )
+    }
+
+    fn insert(
+        self: &Arc<Self>,
+        local: SocketAddr,
+        gateway: SocketAddr,
+        peer: AttachPeer,
+    ) -> AttachPeerGuard {
         let mut peers = self.peers.lock();
-        peers.insert((local, gateway), device_key);
+        peers.insert((local, gateway), peer);
         self.len_tx.send_replace(peers.len());
         AttachPeerGuard {
             registry: Arc::downgrade(self),
@@ -83,7 +106,19 @@ impl AttachPeerRegistry {
 
     /// The device key of the attach session that opened the connection `peer` -> `gateway`.
     pub fn device_key(&self, peer: SocketAddr, gateway: SocketAddr) -> Option<[u8; 32]> {
-        self.peers.lock().get(&(peer, gateway)).copied()
+        self.peers
+            .lock()
+            .get(&(peer, gateway))
+            .map(|peer| peer.device_key)
+    }
+
+    /// [`Self::device_key`], only for a session the relay carried.
+    pub fn relayed_device_key(&self, peer: SocketAddr, gateway: SocketAddr) -> Option<[u8; 32]> {
+        self.peers
+            .lock()
+            .get(&(peer, gateway))
+            .filter(|peer| peer.relayed)
+            .map(|peer| peer.device_key)
     }
 
     /// Observes the entry count; lets callers await a registration or removal.
@@ -108,9 +143,42 @@ pub async fn connect_registered_gateway<A: ToSocketAddrs>(
     device_key: [u8; 32],
     registry: &Arc<AttachPeerRegistry>,
 ) -> std::io::Result<RegisteredGatewayStream<TcpStream>> {
+    open_gateway(
+        gateway_addr,
+        AttachPeer {
+            device_key,
+            relayed: false,
+        },
+        registry,
+    )
+    .await
+}
+
+/// [`connect_registered_gateway`] for an attach session the relay carried.
+pub async fn connect_relayed_gateway<A: ToSocketAddrs>(
+    gateway_addr: A,
+    device_key: [u8; 32],
+    registry: &Arc<AttachPeerRegistry>,
+) -> std::io::Result<RegisteredGatewayStream<TcpStream>> {
+    open_gateway(
+        gateway_addr,
+        AttachPeer {
+            device_key,
+            relayed: true,
+        },
+        registry,
+    )
+    .await
+}
+
+async fn open_gateway<A: ToSocketAddrs>(
+    gateway_addr: A,
+    peer: AttachPeer,
+    registry: &Arc<AttachPeerRegistry>,
+) -> std::io::Result<RegisteredGatewayStream<TcpStream>> {
     let gateway = TcpStream::connect(gateway_addr).await?;
     gateway.set_nodelay(true)?;
-    let registration = registry.register(gateway.local_addr()?, gateway.peer_addr()?, device_key);
+    let registration = registry.insert(gateway.local_addr()?, gateway.peer_addr()?, peer);
     Ok(RegisteredGatewayStream {
         inner: gateway,
         _registration: registration,
@@ -645,6 +713,7 @@ mod tests {
         let (_socket, peer) = accepted.await.expect("join").expect("accept");
         // The address the gateway reports for its peer is the registered one.
         assert_eq!(registry.device_key(peer, gateway), Some([7; 32]));
+        assert_eq!(registry.relayed_device_key(peer, gateway), None);
         let other_gateway: SocketAddr = "127.0.0.1:9".parse().unwrap();
         assert_eq!(registry.device_key(peer, other_gateway), None);
 
@@ -659,6 +728,21 @@ mod tests {
         let late = registry.register(peer, gateway, [8; 32]);
         drop(registry);
         drop(late);
+    }
+
+    #[tokio::test]
+    async fn only_a_relay_session_has_a_relayed_device_key() {
+        let registry = Arc::new(AttachPeerRegistry::default());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway = listener.local_addr().unwrap();
+        let stream = connect_relayed_gateway(gateway, [9; 32], &registry)
+            .await
+            .expect("gateway connection");
+        let peer = stream.inner.local_addr().unwrap();
+        assert_eq!(registry.device_key(peer, gateway), Some([9; 32]));
+        assert_eq!(registry.relayed_device_key(peer, gateway), Some([9; 32]));
+        drop(stream);
+        assert_eq!(registry.relayed_device_key(peer, gateway), None);
     }
 
     /// Every FXMUX1 channel opens its own gateway connection, and each stays registered with the

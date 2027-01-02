@@ -306,12 +306,22 @@ export const MAIN_ACTIVITY = `package com.ferryx.mobile
 
 import android.content.Intent
 import android.os.Bundle
+import android.view.View
+import android.webkit.WebView
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
+import androidx.core.graphics.Insets
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsAnimationCompat
 import androidx.core.view.WindowInsetsCompat
 
 class MainActivity : TauriActivity() {
+  private var page: WebView? = null
+
+  override fun onWebViewCreate(webView: WebView) {
+    page = webView
+  }
+
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge(SystemBarStyle.dark(0xFF0A0A0A.toInt()), SystemBarStyle.dark(0xFF0A0A0A.toInt()))
     super.onCreate(savedInstanceState)
@@ -325,17 +335,56 @@ class MainActivity : TauriActivity() {
     MailAuthBridge.attach(this)
     // A notification tapped while the app was not running arrives as the launch intent.
     NotificationTapBridge.handleIntent(intent)
-    val content = findViewById<android.view.View>(android.R.id.content)
+    val content = findViewById<View>(android.R.id.content)
     // Inset padding exposes the window background; match the app shell instead of a light strip.
     content.setBackgroundColor(0xFF0A0A0A.toInt())
-    // Edge-to-edge keeps the WebView full height under the soft keyboard; pad by the
-    // IME/system-bar insets so the visual viewport tracks the keyboard.
+    followKeyboard(content)
+  }
+
+  // Edge-to-edge keeps the WebView full height under the soft keyboard. Resizing it when the
+  // keyboard starts to move blanks the lower half until the page has laid out again, so while the
+  // keyboard slides the WebView keeps its full height and the page is told, frame by frame, how
+  // much of it stays visible (ui/src/lib/softKeyboard.ts). Once the keyboard rests, padding
+  // resizes the WebView to that same height.
+  private fun followKeyboard(content: View) {
+    var sliding = false
+    var opening = false
+    var bars = Insets.NONE
+
+    fun tellPage(imeBottom: Int) {
+      val webView = page ?: return
+      val visible = (content.height - bars.top - maxOf(bars.bottom, imeBottom)) / content.resources.displayMetrics.density
+      val height = if (sliding || opening) visible.toString() else "null"
+      webView.evaluateJavascript("window.__ferryxSoftKeyboard&&window.__ferryxSoftKeyboard($height,$opening)", null)
+    }
+
     ViewCompat.setOnApplyWindowInsetsListener(content) { view, insets ->
-      val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
+      bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout())
       val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
-      view.setPadding(bars.left, bars.top, bars.right, maxOf(bars.bottom, ime.bottom))
+      opening = ime.bottom > bars.bottom
+      view.setPadding(bars.left, bars.top, bars.right, if (sliding) bars.bottom else maxOf(bars.bottom, ime.bottom))
+      if (!sliding) tellPage(ime.bottom)
       WindowInsetsCompat.CONSUMED
     }
+    ViewCompat.setWindowInsetsAnimationCallback(content, object : WindowInsetsAnimationCompat.Callback(DISPATCH_MODE_STOP) {
+      private fun isKeyboard(animation: WindowInsetsAnimationCompat) =
+        animation.typeMask and WindowInsetsCompat.Type.ime() != 0
+
+      override fun onPrepare(animation: WindowInsetsAnimationCompat) {
+        if (isKeyboard(animation)) sliding = true
+      }
+
+      override fun onProgress(insets: WindowInsetsCompat, running: List<WindowInsetsAnimationCompat>): WindowInsetsCompat {
+        if (sliding) tellPage(insets.getInsets(WindowInsetsCompat.Type.ime()).bottom)
+        return insets
+      }
+
+      override fun onEnd(animation: WindowInsetsAnimationCompat) {
+        if (!isKeyboard(animation)) return
+        sliding = false
+        ViewCompat.requestApplyInsets(content)
+      }
+    })
   }
 
   override fun onNewIntent(intent: Intent) {

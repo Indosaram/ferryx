@@ -22,6 +22,7 @@ import { unknownDeliveryState } from "../../lib/canonicalOutcome";
 import type { CanonicalDeliveryState, ScheduledSendPayload, SendMode } from "../../lib/scopedContracts";
 import { getMigratedItem, VOICE_DICTIONARY_HINTS_STORAGE_KEY } from "../../lib/storageKeys";
 import { deliveryStateOfRefusal } from "../../lib/supervisorPanel/model";
+import { errorDetail } from "../../lib/userFacingError";
 import type { VoiceCallPort } from "../../lib/voiceCall";
 import {
   dictationErrorFrom,
@@ -164,6 +165,7 @@ export type MultiDictationErrorCode = DictationErrorCode | "unsupported" | "host
 export interface MultiDictationError {
   readonly code: MultiDictationErrorCode;
   readonly message: string;
+  readonly detail?: string | null;
 }
 
 /**
@@ -187,25 +189,50 @@ export function selectDictationEngine(
   return null;
 }
 
-const UNSUPPORTED_ERROR: MultiDictationError = {
-  code: "unsupported",
-  message: "Dictation is not available in this browser. Turn on host transcription to dictate.",
-};
+function unsupportedError(): MultiDictationError {
+  return {
+    code: "unsupported",
+    message: "Dictation is not available in this browser. Turn on host transcription to dictate.",
+  };
+}
 
-const HOST_MESSAGES: Record<DictationErrorCode, string> = {
-  "permission-denied": "The microphone was refused. Allow it in the browser settings.",
-  "not-allowed": "The microphone was refused. Allow it in the browser settings.",
-  "no-speech": "No speech was heard.",
-  network: "The computer could not transcribe the recording.",
-  unknown: "The computer could not transcribe the recording.",
-};
+function hostDictationMessage(code: DictationErrorCode): string {
+  switch (code) {
+    case "permission-denied":
+    case "not-allowed":
+      return "The microphone was refused. Allow it in the browser settings.";
+    case "no-speech":
+      return "No speech was heard.";
+    case "network":
+    case "unknown":
+      return "The computer could not transcribe the recording.";
+  }
+}
+
+function browserDictationMessage(code: DictationErrorCode): string {
+  switch (code) {
+    case "permission-denied":
+    case "not-allowed":
+      return "The microphone was refused. Allow it in the browser settings.";
+    case "no-speech":
+      return "No speech was heard.";
+    case "network":
+      return "Dictation couldn't reach the speech service. Try again.";
+    case "unknown":
+      return "Dictation didn't work. Try again.";
+  }
+}
 
 function hostError(error: unknown): MultiDictationError {
   const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
-  if (message === "nothing-recorded") return { code: "no-speech", message: HOST_MESSAGES["no-speech"] };
-  if (/microphone was refused/i.test(message)) return { code: "not-allowed", message: HOST_MESSAGES["not-allowed"] };
+  if (message === "nothing-recorded") {
+    return { code: "no-speech", message: hostDictationMessage("no-speech"), detail: null };
+  }
+  if (/microphone was refused/i.test(message)) {
+    return { code: "not-allowed", message: hostDictationMessage("not-allowed"), detail: errorDetail(error) };
+  }
   const { code } = dictationErrorFrom(message);
-  return { code, message: HOST_MESSAGES[code] };
+  return { code, message: hostDictationMessage(code), detail: errorDetail(error) };
 }
 
 export interface UseMultiDictationOptions {
@@ -305,7 +332,10 @@ export function useMultiDictation(options: UseMultiDictationOptions): MultiDicta
         const status = await host.port.status();
         if (!current()) return;
         if (!status.available) {
-          setError({ code: "host-unavailable", message: "Host transcription is not set up on this computer." });
+          setError({
+            code: "host-unavailable",
+            message: "Host transcription is not set up on this computer.",
+          });
           return;
         }
         const wav = await host.port.record(status);
@@ -333,7 +363,7 @@ export function useMultiDictation(options: UseMultiDictationOptions): MultiDicta
     const startFence = fenceRef.current;
     const selected = selectDictationEngine(probe, hostRef.current);
     if (selected === null) {
-      setError(UNSUPPORTED_ERROR);
+      setError(unsupportedError());
       return;
     }
     if (selected === "host" && hostRef.current) {
@@ -352,7 +382,11 @@ export function useMultiDictation(options: UseMultiDictationOptions): MultiDicta
       },
       onError: (failure) => {
         if (fenceRef.current !== startFence) return;
-        setError(failure);
+        setError({
+          code: failure.code,
+          message: browserDictationMessage(failure.code),
+          detail: failure.message || null,
+        });
         if (failure.code === "permission-denied" || failure.code === "not-allowed") {
           discard();
           return;
@@ -449,7 +483,9 @@ export function newDictationBatchId(): string {
   return `dictation-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-const OUTCOME_UNKNOWN_MESSAGE = "The send may have reached the session.";
+function outcomeUnknownMessage(): string {
+  return "The send may have reached the session.";
+}
 
 async function settleTargets(
   batchId: string,
@@ -470,7 +506,7 @@ async function settleTargets(
     const result = settled[index];
     const state: CanonicalDeliveryState =
       result?.status !== "fulfilled"
-        ? unknownDeliveryState(REFERENCE_OUTCOME_UNKNOWN_CODE, OUTCOME_UNKNOWN_MESSAGE)
+        ? unknownDeliveryState(REFERENCE_OUTCOME_UNKNOWN_CODE, outcomeUnknownMessage())
         : result.value.ok
           ? { state: "sent", receipt: { requestId, sessionId } }
           : deliveryStateOfRefusal(result.value.code, result.value.message);

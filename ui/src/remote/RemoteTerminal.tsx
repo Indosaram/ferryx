@@ -2,11 +2,11 @@ import { TunnelError } from "./attachTunnel";
 import type { CSSProperties } from "react";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
-import { ChevronDown, ChevronLeft, ChevronUp, ClipboardCopy, EllipsisVertical, Keyboard, Search, SendHorizontal, Sun, Type, X } from "lucide-react";
+import { ChevronDown, ChevronLeft, ChevronUp, ClipboardCopy, EllipsisVertical, Keyboard, LoaderCircle, Search, SendHorizontal, Sun, Type, X } from "lucide-react";
+import { reconnectingText } from "../lib/supervisorConnection";
 
 import {
   hasActiveModifier,
-  isSoftKeyboardOpen,
   MobileKeyDock,
   useSoftKeyboardOpen,
   NO_DOCK_MODIFIERS,
@@ -14,6 +14,7 @@ import {
   type DockModifiers,
   type TerminalInputMode,
 } from "../components/MobileKeyDock";
+import { isSoftKeyboardOpen } from "../lib/softKeyboard";
 import {
   getMigratedItem,
   REMOTE_KEEP_SCREEN_ON_STORAGE_KEY,
@@ -66,7 +67,7 @@ import {
 } from "../lib/terminalLinkParser";
 import { withSymbolFontFallback } from "./terminalFonts";
 import { remoteSocketTarget, SocketTicketError } from "./remoteClient";
-import { userFacingError } from "./userFacingError";
+import { userFacingError } from "../lib/userFacingError";
 import { TerminalImagePasteError } from "./terminalImagePaste";
 import { clipboardTextToPaste } from "../lib/clipboardPaste";
 import { parseMachineAgentStateFrame } from "./remoteSessionInventory";
@@ -712,16 +713,28 @@ function runStyle(
   return style;
 }
 
-const BLOCKED_REASON_COPY: Record<string, string> = {
-  unauthorized: userFacingError({ code: "UNAUTHORIZED" }),
-  permission_denied: "Your computer refused access to this terminal.",
-  DIRECT_ROUTE_UNAVAILABLE: "No direct route to this computer is known. Switch the connection to Auto or Relay to continue.",
-  STALE_EPOCH: userFacingError({ code: "STALE_EPOCH" }),
-  STALE_GENERATION: "This terminal's connection changed or is still recovering. Retry to reconnect. Unsent input was discarded.",
-  SESSION_EXPIRED: userFacingError({ code: "SESSION_EXPIRED" }),
-  SESSION_OWNERSHIP_CHANGED: userFacingError({ code: "SESSION_OWNERSHIP_CHANGED" }),
-  ADMISSION_CONFLICT: "This terminal refused the connection. Retry to request fresh access.",
-};
+function blockedReasonCopy(reason: string): string | undefined {
+  switch (reason) {
+    case "unauthorized":
+      return userFacingError({ code: "UNAUTHORIZED" });
+    case "permission_denied":
+      return "Your computer refused access to this terminal.";
+    case "DIRECT_ROUTE_UNAVAILABLE":
+      return "No direct route to this computer is known. Switch the connection to Auto or Relay to continue.";
+    case "STALE_EPOCH":
+      return userFacingError({ code: "STALE_EPOCH" });
+    case "STALE_GENERATION":
+      return "This terminal's connection changed or is still recovering. Retry to reconnect. Unsent input was discarded.";
+    case "SESSION_EXPIRED":
+      return userFacingError({ code: "SESSION_EXPIRED" });
+    case "SESSION_OWNERSHIP_CHANGED":
+      return userFacingError({ code: "SESSION_OWNERSHIP_CHANGED" });
+    case "ADMISSION_CONFLICT":
+      return "This terminal refused the connection. Retry to request fresh access.";
+    default:
+      return undefined;
+  }
+}
 
 export const CONTROL_CONFLICT_BODY = "This terminal is already in use.";
 
@@ -836,12 +849,14 @@ export function terminalOutcomeCopy(
       return controlConflictCopy(outcome.blockedDetail, takeoverAvailable);
     }
     const base =
-      (outcome.blockedReason ? BLOCKED_REASON_COPY[outcome.blockedReason] : undefined) ??
+      (outcome.blockedReason ? blockedReasonCopy(outcome.blockedReason) : undefined) ??
       "This terminal is blocked on your computer.";
     return base;
   }
   if (outcome.state === "affirmative_exit") {
-    return outcome.exitCode == null ? "This terminal has exited." : `This terminal has exited (code ${outcome.exitCode}).`;
+    return outcome.exitCode == null
+      ? "This terminal has exited."
+      : `This terminal has exited (code ${outcome.exitCode}).`;
   }
   return "The terminal is reconnecting.";
 }
@@ -2548,8 +2563,6 @@ export function RemoteTerminal({
                   currentIncarnation = String(parsed.generation);
                   clearHandshakeTimer();
                   isTerminalReadyRef.current = true;
-                  backoffAttempt = 0;
-                  reconnectAttempts = 0;
                   setConnected(true);
                   machineGenerationRef.current = parsed.generation;
                   acknowledgeOutcome(socket, parsed.generation);
@@ -2572,6 +2585,13 @@ export function RemoteTerminal({
           const frame = parseGridFrame(data);
           if (!frame) return;
           presentationSequence += 1;
+
+          // Machine sockets wait for the first grid frame before resetting redial backoff, so an
+          // owner that closes after `attached` without delivering a grid still backs off.
+          if (machineTransport && isTerminalReadyRef.current) {
+            backoffAttempt = 0;
+            reconnectAttempts = 0;
+          }
 
           // Legacy gateway sockets use the first valid full grid snapshot received on the
           // current request-bound socket as their presentation-ready boundary.
@@ -3661,7 +3681,11 @@ export function RemoteTerminal({
       pasteText(path);
     } catch (error) {
       console.warn("terminal image paste failed", redactError(error));
-      setImagePasteStatus(error instanceof TerminalImagePasteError ? error.message : userFacingError(error, { action: "paste that image" }));
+      setImagePasteStatus(
+        error instanceof TerminalImagePasteError
+          ? error.message
+          : userFacingError(error, { lead: "Couldn't paste that image." }),
+      );
     }
   };
 
@@ -3706,15 +3730,15 @@ export function RemoteTerminal({
   }, [lineMode]);
 
   const outcomeVisible = terminalOutcome?.state === "blocked" || terminalOutcome?.state === "affirmative_exit" || terminalOutcome?.generation === null;
-  const retryInSeconds = !connected && !outcomeVisible ? retryDelaySec : null;
+  const reconnecting = !connected && !outcomeVisible && retryDelaySec !== null;
   const connectionLabel = connected
     ? "Live"
     : terminalOutcome?.state === "blocked"
     ? "Blocked"
     : terminalOutcome?.state === "affirmative_exit"
     ? "Exited"
-    : retryInSeconds !== null
-    ? `Connecting · retry in ${retryInSeconds}s`
+    : reconnecting
+    ? reconnectingText()
     : "Connecting";
   const chip = "flex items-center gap-1.5 rounded-full border border-chat-border bg-chat-surface px-2 py-0.5 text-xs leading-tight";
   const iconButton = "flex size-7 shrink-0 items-center justify-center rounded-md text-chat-foreground-secondary transition-colors hover:text-chat-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring [@media(pointer:coarse)]:size-11";
@@ -3815,11 +3839,10 @@ export function RemoteTerminal({
         </button>
     </>
   );
-  const statusHidden = connected || (connectionNoticeShown && !outcomeVisible && retryInSeconds === null);
-  const canRetryNow = !connected && !outcomeVisible && retryInSeconds !== null;
+  const statusHidden = connected || (connectionNoticeShown && !outcomeVisible && !reconnecting);
   const hasPendingQuestions = pendingQuestionCount > 0 && Boolean(onJumpToPendingQuestions);
   // With its options hosted elsewhere and nothing to report, the header takes no row at all.
-  const headerRow = showTitleBar || (showKeyDock && !hostedOptions) || !statusHidden || canRetryNow || hasPendingQuestions;
+  const headerRow = showTitleBar || (showKeyDock && !hostedOptions) || !statusHidden || hasPendingQuestions;
 
   return (
     <div className={`flex min-h-0 flex-col overflow-hidden bg-terminal text-chat-foreground ${embedded ? "h-full flex-1" : "h-[100dvh]"}`}>
@@ -3875,19 +3898,13 @@ export function RemoteTerminal({
             role="status"
             className={statusHidden ? "sr-only" : `${chip} text-chat-foreground-secondary`}
           >
-            {connected ? null : <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />}
+            {connected ? null : reconnecting ? (
+              <LoaderCircle className="size-3 shrink-0 animate-spin motion-reduce:animate-none" aria-hidden="true" />
+            ) : (
+              <span className="size-1.5 rounded-full bg-current" aria-hidden="true" />
+            )}
             {connectionLabel}
           </span>
-          {canRetryNow ? (
-            <button
-              type="button"
-              data-testid="remote-terminal-retry-now"
-              onClick={retryTerminal}
-              className="group inline-flex items-center focus-visible:outline-none [@media(pointer:coarse)]:min-h-11"
-            >
-              <span className="rounded-full bg-chat-surface-raised px-3 py-1 text-xs font-medium text-chat-foreground transition-colors group-hover:bg-chat-surface-hover group-focus-visible:ring-1 group-focus-visible:ring-ring">Retry now</span>
-            </button>
-          ) : null}
           {showKeyDock && !hostedOptions ? (
             <button
               type="button"

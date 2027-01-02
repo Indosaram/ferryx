@@ -293,7 +293,8 @@ describe("Remote Desktop Activity mode", () => {
     const alert = await screen.findByTestId("rd-session-error-host-2");
     expect(alert).toHaveAttribute("data-error-code", "RD_HOST_DISABLED");
     expect(alert).toHaveTextContent("Remote desktop hosting is turned off on that machine.");
-    expect(alert).not.toHaveTextContent("request timeout");
+    expect(alert.querySelector("span")).not.toHaveTextContent("request timeout");
+    expect(within(alert).getByTestId("error-detail")).toHaveTextContent("request timeout");
     // A failed attempt retains its main-area recovery UI, but is not a live session.
     expect(screen.getByTestId("rd-tab-host-2")).toHaveAttribute("data-rd-tab-status", "error");
     expect(screen.getByTestId("remote-desktop-status")).toHaveAttribute("role", "alert");
@@ -463,6 +464,31 @@ describe("Remote Desktop Activity mode", () => {
     fireEvent.click(screen.getByRole("tab", { name: "Computers" }));
     expect(canvas).toHaveClass("bg-background");
     expect(canvas).not.toHaveClass("bg-transparent");
+  });
+
+  it("clears the macOS traffic-light overhang in the drawer header and collapsed canvas tab bar", () => {
+    const { rerender } = render(
+      <>
+        <RemoteDesktopActivitySidebar activeHostId={null} onSelectHost={() => undefined} trafficLightClearancePx={24} />
+        <GlobalRemoteDesktopCanvas active activeHostId={null} onSelectHost={() => undefined} trafficLightClearancePx={0} />
+      </>,
+    );
+
+    const header = within(screen.getByTestId("activity-drawer-remote-desktop"))
+      .getByRole("heading", { name: "Remote Desktop" })
+      .closest("header");
+    const tablist = screen.getByRole("tablist", { name: "Remote desktop hosts" });
+    expect(header).toHaveStyle({ paddingLeft: "36px" });
+    expect(tablist.style.paddingLeft).toBe("");
+
+    rerender(
+      <>
+        <RemoteDesktopActivitySidebar activeHostId={null} onSelectHost={() => undefined} trafficLightClearancePx={0} />
+        <GlobalRemoteDesktopCanvas active activeHostId={null} onSelectHost={() => undefined} trafficLightClearancePx={24} />
+      </>,
+    );
+    expect(header?.style.paddingLeft).toBe("");
+    expect(tablist).toHaveStyle({ paddingLeft: "32px" });
   });
 });
 

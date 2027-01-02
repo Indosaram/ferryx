@@ -162,6 +162,11 @@ fn pin_bootstrap_direct_first_then_ciphertext_relay_with_legacy_host() {
         .pair_with_pin_via_relay(pin, PairingTrust::Owner, Some(&route))
         .unwrap();
     assert!(session.is_relayed());
+    let viewer = session.subscribe_stream_path();
+    assert!(viewer.has_changed().unwrap());
+    let state = viewer.borrow().clone().unwrap();
+    assert_eq!(state.update.path, ferryx_rd_proto::StreamPath::Relay);
+    assert_eq!(state.update.reason, "direct connect failed");
     assert_eq!(
         ready.pairing.relay_host_id.as_deref(),
         Some("exact-host-id")

@@ -43,9 +43,13 @@ vi.mock("../../../hooks/useSettings", () => ({
   useSettings: () => settings,
 }));
 
-vi.mock("../../ui/Toast", () => ({
-  useToast: () => ({ toast: toastMock }),
-}));
+vi.mock("../../ui/Toast", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../ui/Toast")>();
+  return {
+    ...actual,
+    useToast: () => ({ toast: toastMock }),
+  };
+});
 
 vi.mock("../../common/UndoSendToast", () => ({
   UndoSendToast: ({ onComplete, onUndo }: { onComplete: () => void; onUndo: () => void }) => (
@@ -183,7 +187,8 @@ describe("ReaderWindow quick reply undo send", () => {
     getEmailMock.mockRejectedValueOnce(new Error("offline"));
     render(<ReaderWindow emailId="email-1" />, { wrapper: TestProviders });
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("offline");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Failed to load email");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("offline");
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
 
     expect(await screen.findByText("Important Project Update")).toBeInTheDocument();

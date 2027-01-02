@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import * as api from "../../api";
 import type { AgentSendQueueItem, SendLaterChange, SendLaterItem } from "../../types";
 import { announceScheduleChanged } from "../../scheduled_confirm";
+import { tr } from "../../i18n/language";
 import { mailErrorMessage } from "../../mail_errors";
 import { useToast } from "../ui/Toast";
 import { useConfirm } from "../ui/ConfirmDialog";
@@ -182,8 +183,12 @@ export function OutgoingQueuePanel({ hiddenScheduledIds, accountLabel, refreshKe
                     to: recipients(item.to_addresses),
                   })}
                 </span>
-                {/* The whole failure reason is readable (two lines, full text on hover), not cut at one line. */}
-                {item.last_error && <span className="line-clamp-2 break-words text-xs opacity-80" title={item.last_error}>{item.last_error}</span>}
+                {item.last_error && (
+                  <details className="mt-0.5 text-xs opacity-80">
+                    <summary className="cursor-pointer select-none">{tr("Details", "자세히")}</summary>
+                    <p className="mt-0.5 select-text break-words font-mono text-[11px]">{item.last_error}</p>
+                  </details>
+                )}
                 {accountLabel?.(item.account_id) && <span className="block truncate text-xs opacity-80">{accountLabel(item.account_id)}</span>}
               </span>
               <button type="button" className={button} disabled={busy.has(item.id)} onClick={() => void retryScheduled(item)}>

@@ -272,7 +272,8 @@ impl Drop for CaptureFrame {
 }
 
 /// A retained, refcounted CoreVideo pixel buffer. Dropping it releases the
-/// reference, which returns the SCK surface to its pool.
+/// reference, which returns the SCK surface to its pool. A clone retains it again.
+#[derive(Clone)]
 pub struct PixelBuffer(objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>);
 
 // SAFETY: CVPixelBuffer is a thread-safe, atomically refcounted CoreFoundation
@@ -328,7 +329,7 @@ impl std::fmt::Debug for PixelBuffer {
 
 /// One captured screen picture still living on the GPU: NV12 full range,
 /// BT.601, exactly as ScreenCaptureKit produced it.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct SurfaceFrame {
     pub buffer: PixelBuffer,
     pub width: u32,
@@ -338,6 +339,17 @@ pub struct SurfaceFrame {
     pub captured_at: Instant,
     /// When the capture callback received the sample.
     pub callback_at: Instant,
+}
+
+impl SurfaceFrame {
+    /// The same picture, still current at `now`: a screen that sent nothing did not change.
+    pub fn repeated(&self, now: Instant) -> Self {
+        Self {
+            captured_at: now,
+            callback_at: now,
+            ..self.clone()
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -1205,7 +1217,8 @@ mod macos {
                 stream_config.setWidth(stream_width as usize);
                 stream_config.setHeight(stream_height as usize);
                 // Surface mode parks one surface in the latest slot and one in
-                // the encoder, so SCK needs a deeper pool to keep producing.
+                // the encoder (the session keeps that one for repeats), so SCK
+                // needs a deeper pool to keep producing.
                 stream_config.setQueueDepth(if surface_mode { 5 } else { 3 });
                 stream_config.setShowsCursor(shows_cursor);
                 if surface_mode {

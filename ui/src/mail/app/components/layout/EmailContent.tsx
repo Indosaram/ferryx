@@ -30,9 +30,11 @@ import { AIActionsMenu } from "../email/AIActionsMenu";
 import { TranslationStatusBar } from "../email/TranslationStatusBar";
 import { EmailActionsToolbar } from "../email/EmailActionsToolbar";
 import * as api from "../../api";
-import { MAIL_ERROR_CODES } from "../../mail_errors";
+import { MAIL_ERROR_CODES, mailPlainError } from "../../mail_errors";
 import type { EmailDetail, EmailSummary, Label, ComposeEmailRequest, Attachment, Email, SendRequestedOptions } from "../../types";
-import { useToast } from "../ui/Toast";
+import { errorToastMessage, useToast } from "../ui/Toast";
+import { ErrorNote } from "../../../../components/ui/ErrorNote";
+import type { PlainError } from "../../../../lib/userFacingError";
 import { Avatar } from "../ui/Avatar";
 import { EmailDetailSkeleton } from "../ui/Skeleton";
 import { formatRelativeDate } from "../ui/utils";
@@ -308,7 +310,7 @@ export function EmailContent({
   const [draftLoading, setDraftLoading] = useState(false);
   const [classifyLoading, setClassifyLoading] = useState(false);
   const [category, setCategory] = useState<string | null>(null);
-  const [aiError, setAiError] = useState<string | null>(null);
+  const [aiError, setAiError] = useState<PlainError | string | null>(null);
   const [threadEmails, setThreadEmails] = useState<EmailSummary[]>([]);
   const [emailLabels, setEmailLabels] = useState<Label[]>([]);
   const [allLabels, setAllLabels] = useState<Label[]>([]);
@@ -390,7 +392,7 @@ export function EmailContent({
         .catch((err) => {
           if (!cancelled) {
             setThreadEmails([]);
-            toast("error", err instanceof Error ? err.message : t("email.failedToLoadThread"));
+            toast("error", errorToastMessage(err, t("email.failedToLoadThread")));
           }
         });
     } else {
@@ -571,7 +573,7 @@ export function EmailContent({
       setMdnDismissed(true);
       toast("success", t("email.readReceiptSent"));
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : t("email.readReceiptFailed"));
+      toast("error", errorToastMessage(err, t("email.readReceiptFailed")));
     } finally {
       setMdnSending(false);
     }
@@ -592,8 +594,7 @@ export function EmailContent({
       setSummaryOpen(true);
     } catch (err) {
       if (!isCurrent()) return;
-      const message = err instanceof Error ? err.message : t("email.failedToSummarize");
-      setAiError(message);
+      setAiError(mailPlainError(err, t("email.failedToSummarize")));
     } finally {
       if (isCurrent()) setSummaryLoading(false);
     }
@@ -615,8 +616,7 @@ export function EmailContent({
       }
     } catch (err) {
       if (!isCurrent()) return;
-      const message = err instanceof Error ? err.message : t("email.failedToDraftReply");
-      setAiError(message);
+      setAiError(mailPlainError(err, t("email.failedToDraftReply")));
     } finally {
       if (isCurrent()) setDraftLoading(false);
     }
@@ -635,8 +635,7 @@ export function EmailContent({
       setCategory(result.category);
     } catch (err) {
       if (!isCurrent()) return;
-      const message = err instanceof Error ? err.message : t("email.failedToClassify");
-      setAiError(message);
+      setAiError(mailPlainError(err, t("email.failedToClassify")));
     } finally {
       if (isCurrent()) setClassifyLoading(false);
     }
@@ -704,7 +703,7 @@ export function EmailContent({
                 setEmailLabels((prev) => (prev.some((l) => l.id === labelId) ? prev : [...prev, attached]));
               }
             }).catch((err: unknown) => {
-              toast("error", err instanceof Error ? err.message : t("email.failedToUpdateLabel"));
+              toast("error", errorToastMessage(err, t("email.failedToUpdateLabel")));
             });
           },
         }, UNDO_WINDOW_MS);
@@ -714,7 +713,7 @@ export function EmailContent({
         if (label) setEmailLabels((prev) => [...prev, label]);
       }
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : t("email.failedToUpdateLabel"));
+      toast("error", errorToastMessage(err, t("email.failedToUpdateLabel")));
     }
   }
 
@@ -736,7 +735,7 @@ export function EmailContent({
       setShowDelegateDialog(false);
       toast("success", t("email.delegateSuccess", { email: toEmail }));
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : t("email.delegateFailed"));
+      toast("error", errorToastMessage(err, t("email.delegateFailed")));
       // Let the dialog keep the typed recipient and note for a retry.
       throw err;
     }
@@ -755,7 +754,7 @@ export function EmailContent({
         toast("success", t("mute.muted"));
       }
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : t("email.failedToToggleMute"));
+      toast("error", errorToastMessage(err, t("email.failedToToggleMute")));
     }
   }
 
@@ -940,7 +939,7 @@ export function EmailContent({
                   classifyLoading={classifyLoading}
                   isTranslating={isTranslating}
                   isModelLoading={isModelLoading}
-                  aiError={aiError}
+                  aiError={typeof aiError === "string" ? aiError : aiError?.text ?? null}
                 />
               </div>
             </div>
@@ -1102,10 +1101,10 @@ export function EmailContent({
                 </span>
               )}
               {pgpDecryptError && (
-                <span className="flex items-center gap-1.5 rounded-full border border-destructive/30 bg-destructive/5 px-2.5 py-1 text-xs font-medium text-destructive">
-                  <ShieldAlert size={12} />
-                  {pgpDecryptError}
-                </span>
+                <div className="flex items-start gap-1.5 rounded-xl border border-destructive/30 bg-destructive/5 px-2.5 py-1 text-xs font-medium text-destructive">
+                  <ShieldAlert size={12} className="mt-0.5 shrink-0" />
+                  <ErrorNote error={pgpDecryptError} className="text-xs font-medium" />
+                </div>
               )}
             </>
           )}
@@ -1162,10 +1161,10 @@ export function EmailContent({
                 </span>
               )}
               {smimeDecryptError && (
-                <span className="flex items-center gap-1.5 rounded-full border border-destructive/30 bg-destructive/5 px-2.5 py-1 text-xs font-medium text-destructive">
-                  <ShieldAlert size={12} />
-                  {smimeDecryptError}
-                </span>
+                <div className="flex items-start gap-1.5 rounded-xl border border-destructive/30 bg-destructive/5 px-2.5 py-1 text-xs font-medium text-destructive">
+                  <ShieldAlert size={12} className="mt-0.5 shrink-0" />
+                  <ErrorNote error={smimeDecryptError} className="text-xs font-medium" />
+                </div>
               )}
             </>
           )}
@@ -1221,7 +1220,7 @@ export function EmailContent({
             {t(`email.aiCategory.${category}`, { defaultValue: category })}
           </span>
             )}
-            {aiError && <span className="min-w-0 flex-1 text-xs text-destructive">{aiError}</span>}
+            {aiError && <ErrorNote error={aiError} className="min-w-0 flex-1 text-xs" />}
             {aiError && onOpenAiSettings && (
               <button type="button" onClick={onOpenAiSettings} className="rounded-sm text-xs font-semibold text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
                 {t("email.openSettings")}

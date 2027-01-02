@@ -20,6 +20,7 @@ import {
   Trash2,
 } from "lucide-react";
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import { isSoftKeyboardOpen, subscribeSoftKeyboard } from "../lib/softKeyboard";
 import { MobileSheet } from "../remote/chat/MobileSheet";
 import { haptic } from "../remote/haptics";
 import {
@@ -146,25 +147,13 @@ export function modifierPrefix(modifiers: DockModifiers): string {
 
 export type TerminalInputMode = "direct" | "line";
 
-/** Shrink of the visual viewport below the layout viewport that counts as an open soft keyboard. */
-const KEYBOARD_MIN_SHRINK_PX = 120;
-
-/** True while a soft keyboard covers part of the layout viewport; read at call time. */
-export function isSoftKeyboardOpen(): boolean {
-  const viewport = window.visualViewport;
-  return viewport !== null && viewport !== undefined && window.innerHeight - viewport.height > KEYBOARD_MIN_SHRINK_PX;
-}
-
 /** Re-renders when the soft keyboard opens or closes. */
 export function useSoftKeyboardOpen(): boolean {
   const [open, setOpen] = useState(false);
   useEffect(() => {
-    const viewport = window.visualViewport;
-    if (!viewport) return;
     const update = () => setOpen(isSoftKeyboardOpen());
     update();
-    viewport.addEventListener("resize", update);
-    return () => viewport.removeEventListener("resize", update);
+    return subscribeSoftKeyboard(update);
   }, []);
   return open;
 }

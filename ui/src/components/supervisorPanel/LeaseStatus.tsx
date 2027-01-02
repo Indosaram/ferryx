@@ -7,6 +7,8 @@ import { cn } from '../../lib/cn';
 import { isOpaqueMachineId } from '../../lib/machineLabel';
 import { leaseNotices, type SupervisorHubState } from '../../lib/supervisorModel';
 import { isSupervisorConnectionFailure } from '../../lib/supervisorConnection';
+import { errorDetail, userFacingError } from '../../lib/userFacingError';
+import { ErrorNote } from '../ui/ErrorNote';
 
 import { tr } from "../../mail/app/i18n/language";
 /** What an Adopt answers: the desktop IPC and the remote route both fit. */
@@ -24,6 +26,7 @@ export function leaseButton(touch?: boolean): string {
 export type StandbyLease = {
   readonly adopting: ReadonlySet<string>;
   readonly error: string | null;
+  readonly errorDetail?: string | null;
   readonly adopt: (goalId: string) => Promise<void>;
 };
 
@@ -31,11 +34,13 @@ export type StandbyLease = {
 export function useStandbyLease(adoptArchived?: (goalIds: readonly string[]) => Promise<LeaseAdoptResult>): StandbyLease {
   const [adopting, setAdopting] = useState<ReadonlySet<string>>(() => new Set());
   const [error, setError] = useState<string | null>(null);
+  const [detail, setDetail] = useState<string | null>(null);
 
   const adopt = async (goalId: string) => {
     if (!adoptArchived || adopting.has(goalId)) return;
     setAdopting((prev) => new Set(prev).add(goalId));
     setError(null);
+    setDetail(null);
     const result = await adoptArchived([goalId]);
     setAdopting((prev) => {
       const copy = new Set(prev);
@@ -43,10 +48,13 @@ export function useStandbyLease(adoptArchived?: (goalIds: readonly string[]) => 
       return copy;
     });
     // Out of touch: the surface's spinner says it, and the goal can be adopted again once it is back.
-    if (result.kind === 'error' && !isSupervisorConnectionFailure(result)) setError(`Could not adopt the goal: ${result.message}`);
+    if (result.kind === 'error' && !isSupervisorConnectionFailure(result)) {
+      setError(userFacingError(result, { lead: "Couldn't adopt that goal." }));
+      setDetail(errorDetail(result));
+    }
   };
 
-  return { adopting, error, adopt };
+  return { adopting, error, errorDetail: detail, adopt };
 }
 
 /** The hub problems of one computer (`here` names it) that need the owner: chat tokens, Telegram, stopped jobs. */
@@ -86,7 +94,7 @@ export type AdoptableGoalsCardProps = {
 
 /** The open goals of a standby's archived supervisor, with Adopt. Nothing while there are none. */
 export function AdoptableGoalsCard({ hub, here, adoptArchived, touch, machineId }: AdoptableGoalsCardProps) {
-  const { adopting, error, adopt } = useStandbyLease(adoptArchived);
+  const { adopting, error, errorDetail: detail, adopt } = useStandbyLease(adoptArchived);
 
   const text = touch ? 'text-sm' : 'text-xs';
   const button = leaseButton(touch);
@@ -101,37 +109,45 @@ export function AdoptableGoalsCard({ hub, here, adoptArchived, touch, machineId 
     >
       {adoptable.length > 0 ? (
         <ul data-testid="supervisor-adoptable" className="flex flex-col gap-1">
-          {adoptable.map((goal) => (
-            <li key={goal.goalId} data-testid="supervisor-adoptable-goal" data-goal-id={goal.goalId} className="flex min-w-0 items-center gap-2">
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-foreground">{goal.title}</span>
-                <span className="block truncate">
-                  {/* A source named by a raw relay host id is only "another computer" to a person. */}
-                  Adoptable from{' '}
-                  {!goal.fromMachine ? here : isOpaqueMachineId(goal.fromMachine) ? 'another computer' : goal.fromMachine}
+          {adoptable.map((goal) => {
+            const source = !goal.fromMachine
+              ? here
+              : isOpaqueMachineId(goal.fromMachine)
+                ? 'another computer'
+                : goal.fromMachine;
+            return (
+              <li key={goal.goalId} data-testid="supervisor-adoptable-goal" data-goal-id={goal.goalId} className="flex min-w-0 items-center gap-2">
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-foreground">{goal.title}</span>
+                  <span className="block truncate">
+                    {/* A source named by a raw relay host id is only "another computer" to a person. */}
+                    {`Adoptable from ${source}`}
+                  </span>
                 </span>
-              </span>
-              {adoptArchived ? (
-                <button
-                  type="button"
-                  data-testid="supervisor-adopt-archived"
-                  aria-label={tr(`Adopt ${goal.title}`, `${goal.title} 넘겨받기`)}
-                  aria-busy={adopting.has(goal.goalId) || undefined}
-                  disabled={adopting.has(goal.goalId)}
-                  onClick={() => void adopt(goal.goalId)}
-                  className={button}
-                >
-                  {tr("Adopt", "넘겨받기")}
-                </button>
-              ) : null}
-            </li>
-          ))}
+                {adoptArchived ? (
+                  <button
+                    type="button"
+                    data-testid="supervisor-adopt-archived"
+                    aria-label={tr(`Adopt ${goal.title}`, `${goal.title} 넘겨받기`)}
+                    aria-busy={adopting.has(goal.goalId) || undefined}
+                    disabled={adopting.has(goal.goalId)}
+                    onClick={() => void adopt(goal.goalId)}
+                    className={button}
+                  >
+                    {tr("Adopt", "넘겨받기")}
+                  </button>
+                ) : null}
+              </li>
+            );
+          })}
         </ul>
       ) : null}
       {error ? (
-        <p role="alert" data-testid="supervisor-standby-error" className="text-status-warning">
-          {error}
-        </p>
+        <ErrorNote
+          error={{ text: error, detail: detail ?? null }}
+          data-testid="supervisor-standby-error"
+          className="text-status-warning"
+        />
       ) : null}
     </section>
   );

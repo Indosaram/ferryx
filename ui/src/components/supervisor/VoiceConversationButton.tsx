@@ -3,6 +3,11 @@ import { AudioLines, Loader2, Square } from "lucide-react";
 import { cn } from "../../lib/cn";
 import {
   getAttachedLiveVoicePort,
+  isLiveVoiceConnectionError,
+  isLiveVoiceNormalCloseReason,
+  isLiveVoiceReconnectableClose,
+  liveVoiceClosePlainError,
+  liveVoicePlainError,
   liveVoiceProviderLabel,
   type LiveVoiceAudioChannel,
   type LiveVoiceCapabilities,
@@ -10,8 +15,12 @@ import {
   type LiveVoiceProvider,
   type LiveVoiceServerEvent,
 } from "../../lib/liveVoiceClient";
+import { useReconnectRetry } from "../../lib/supervisorConnection";
+import type { PlainError } from "../../lib/userFacingError";
 import type { VoiceCallPort, VoiceCallStatus } from "../../lib/voiceCall";
-import { conversationAvailability, runConversationTurn, type ConversationTurn, type ConversationHost } from "../../lib/voiceConversation";
+import { runConversationTurn, type ConversationTurn, type ConversationHost } from "../../lib/voiceConversation";
+import { SupervisorReconnecting } from "../supervisorPanel/SupervisorReconnecting";
+import { ErrorNote } from "../ui/ErrorNote";
 
 import { tr } from "../../mail/app/i18n/language";
 /** The seam the composer needs to draw a talk button; the surface supplies the port and its send. */
@@ -37,7 +46,7 @@ export interface VoiceConversationButtonProps {
   readonly onActiveChange?: (active: boolean) => void;
 }
 
-type Phase = "idle" | "recording" | "working" | "playing" | "live";
+type Phase = "idle" | "recording" | "working" | "playing" | "live" | "reconnecting";
 
 export function VoiceConversationButton({
   port,
@@ -60,7 +69,7 @@ export function VoiceConversationButton({
   }, [livePort, port]);
 
   const [phase, setPhase] = useState<Phase>("idle");
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | string | null>(null);
   const [liveCaps, setLiveCaps] = useState<LiveVoiceCapabilities | null>(null);
   const [liveProvider, setLiveProvider] = useState<LiveVoiceProvider | null>(null);
   const [liveCaption, setLiveCaption] = useState<string | null>(null);
@@ -111,7 +120,13 @@ export function VoiceConversationButton({
   const liveAvailable = liveCaps?.available === true && resolvedLivePort !== null;
   const handsFree = continuous ?? liveAvailable;
   const useLiveNow = liveAvailable && handsFree;
-  const unavailable = useLiveNow ? null : conversationAvailability(status);
+  const unavailable = useLiveNow
+    ? null
+    : !status
+      ? "Checking whether this device can record…"
+      : !status.available
+        ? "Voice isn't configured on that computer."
+        : null;
   const blocked = disabled || unavailable !== null;
 
   const stopLive = useCallback(async () => {
@@ -129,13 +144,28 @@ export function VoiceConversationButton({
     }
   }, [resolvedLivePort]);
 
+  const enterReconnecting = useCallback(() => {
+    const channel = liveChannelRef.current;
+    const sessionId = liveSessionIdRef.current;
+    liveChannelRef.current = null;
+    liveSessionIdRef.current = null;
+    busy.current = false;
+    if (channel) void channel.close("client_stop").catch(() => undefined);
+    if (sessionId && resolvedLivePort) void resolvedLivePort.stopSession(sessionId).catch(() => undefined);
+    if (mounted.current) {
+      setError(null);
+      setLiveCaption(null);
+      setPhase("reconnecting");
+    }
+  }, [resolvedLivePort]);
+
   const startLive = useCallback(async () => {
     if (!resolvedLivePort || busy.current || blocked) return;
     busy.current = true;
     setError(null);
     setLiveCaption(null);
     lastUserCaptionRef.current = "";
-    setPhase("working");
+    setPhase((current) => (current === "reconnecting" ? current : "working"));
     try {
       const session = await resolvedLivePort.startSession({
         includePendingDecisions: true,
@@ -153,6 +183,7 @@ export function VoiceConversationButton({
           onLiveEvent?.(event);
           if (event.type === "ready") {
             setLiveProvider(event.provider);
+            setError(null);
             setPhase("live");
           } else if (event.type === "caption_delta") {
             setLiveCaption((current) => `${current ?? ""}${event.delta}`.slice(-140));
@@ -164,21 +195,59 @@ export function VoiceConversationButton({
               onTurn?.({ transcript: lastUserCaptionRef.current, reply: event.text, audio: null });
             }
           } else if (event.type === "error") {
-            setError(event.message || event.code);
+            if (isLiveVoiceConnectionError({ code: event.code })) {
+              enterReconnecting();
+            } else {
+              setError(
+                liveVoicePlainError(
+                  { code: event.code, message: event.message },
+                  "Live voice ran into a problem.",
+                ),
+              );
+            }
           } else if (event.type === "closed") {
-            void stopLive();
+            if (isLiveVoiceNormalCloseReason(event.reason)) {
+              void stopLive();
+            } else if (isLiveVoiceReconnectableClose(event.reason)) {
+              enterReconnecting();
+            } else {
+              void stopLive().then(() => {
+                if (mounted.current) setError(liveVoiceClosePlainError(event.reason));
+              });
+            }
           }
         },
-        onError: (message) => {
-          if (mounted.current) setError(message);
+        onError: (message, code) => {
+          if (!mounted.current) return;
+          if (isLiveVoiceConnectionError({ code })) {
+            enterReconnecting();
+            return;
+          }
+          setError(
+            liveVoicePlainError(
+              { code, message },
+              "Live voice ran into a problem.",
+            ),
+          );
         },
-        onClose: () => {
-          if (mounted.current) {
+        onClose: (reason) => {
+          if (!mounted.current) return;
+          if (isLiveVoiceNormalCloseReason(reason)) {
             liveChannelRef.current = null;
             liveSessionIdRef.current = null;
             busy.current = false;
             setPhase("idle");
+            return;
           }
+          if (isLiveVoiceReconnectableClose(reason)) {
+            enterReconnecting();
+            return;
+          }
+          liveChannelRef.current = null;
+          liveSessionIdRef.current = null;
+          busy.current = false;
+          setError(liveVoiceClosePlainError(reason));
+          setPhase("idle");
         },
       });
       if (!mounted.current) {
@@ -190,12 +259,18 @@ export function VoiceConversationButton({
       setPhase("live");
     } catch (caught) {
       busy.current = false;
-      if (mounted.current) {
-        setError(caught instanceof Error ? caught.message : tr("Live voice could not start.", "실시간 음성을 시작할 수 없습니다."));
-        setPhase("idle");
+      if (!mounted.current) return;
+      if (isLiveVoiceConnectionError(caught)) {
+        setError(null);
+        setPhase("reconnecting");
+        return;
       }
+      setError(liveVoicePlainError(caught, "Couldn't start live voice."));
+      setPhase("idle");
     }
-  }, [blocked, onLiveEvent, onTurn, resolvedLivePort, stopLive, threadId]);
+  }, [blocked, enterReconnecting, onLiveEvent, onTurn, resolvedLivePort, stopLive, threadId]);
+
+  useReconnectRetry(phase === "reconnecting", startLive);
 
   const start = useCallback(async () => {
     if (useLiveNow) {
@@ -221,9 +296,14 @@ export function VoiceConversationButton({
         if (result.turn) onTurn?.(result.turn);
       } while (loopActive.current && mounted.current);
     } catch (caught) {
-      const message = caught instanceof Error ? caught.message : tr("The voice turn failed.", "음성으로 답하지 못했습니다.");
-      if (mounted.current && !(message === "nothing-recorded" && !loopActive.current)) {
-        setError(message);
+      const code =
+        caught && typeof caught === "object" && typeof (caught as { code?: unknown }).code === "string"
+          ? (caught as { code: string }).code
+          : null;
+      const isNothingRecorded =
+        code === "NOTHING_RECORDED" || (caught instanceof Error && caught.message === "nothing-recorded");
+      if (mounted.current && !(isNothingRecorded && !loopActive.current)) {
+        setError(liveVoicePlainError(caught, "Couldn't complete the voice turn."));
       }
     } finally {
       loopActive.current = false;
@@ -234,7 +314,7 @@ export function VoiceConversationButton({
 
   const stop = useCallback(() => {
     loopActive.current = false;
-    if (phase === "live" || liveChannelRef.current || liveSessionIdRef.current) {
+    if (phase === "live" || phase === "reconnecting" || liveChannelRef.current || liveSessionIdRef.current) {
       void stopLive();
       return;
     }
@@ -243,28 +323,32 @@ export function VoiceConversationButton({
     setPhase("idle");
   }, [phase, port, stopLive]);
 
-  const active = phase === "recording" || phase === "playing" || phase === "live";
+  const active = phase === "recording" || phase === "playing" || phase === "live" || phase === "reconnecting";
   const inUse = phase !== "idle";
   useEffect(() => onActiveChange?.(inUse), [inUse, onActiveChange]);
   const label =
-    phase === "live"
-      ? tr("Stop live voice", "실시간 음성 중지")
-      : phase === "recording"
-        ? tr("Stop recording", "녹음 중지")
-        : phase === "playing"
-          ? tr("Stop playback", "재생 중지")
-          : useLiveNow
-            ? tr("Start live voice conversation", "실시간 음성 대화 시작")
-            : handsFree
-              ? tr("Start hands-free voice conversation", "핸즈프리 음성 대화 시작")
-              : tr("Talk to this conversation", "이 대화에 음성으로 입력");
+    phase === "reconnecting"
+      ? "Stop reconnecting"
+      : phase === "live"
+        ? tr("Stop live voice", "실시간 음성 중지")
+        : phase === "recording"
+          ? tr("Stop recording", "녹음 중지")
+          : phase === "playing"
+            ? tr("Stop playback", "재생 중지")
+            : useLiveNow
+              ? tr("Start live voice conversation", "실시간 음성 대화 시작")
+              : handsFree
+                ? tr("Start hands-free voice conversation", "핸즈프리 음성 대화 시작")
+                : tr("Talk to this conversation", "이 대화에 음성으로 입력");
   const title =
     unavailable ??
-    (phase === "live"
-      ? tr("Stop live voice conversation", "실시간 음성 대화 중지")
-      : phase === "recording"
-        ? tr("Stop and send what you said", "중지하고 말한 내용 보내기")
-        : label);
+    (phase === "reconnecting"
+      ? "Stop reconnecting"
+      : phase === "live"
+        ? tr("Stop live voice conversation", "실시간 음성 대화 중지")
+        : phase === "recording"
+          ? tr("Stop and send what you said", "중지하고 말한 내용 보내기")
+          : label);
 
   return (
     <div className={cn("flex min-w-0 flex-col items-end gap-1", className)}>
@@ -273,7 +357,7 @@ export function VoiceConversationButton({
           type="button"
           data-testid="voice-conversation-button"
           aria-label={label}
-          aria-pressed={phase === "recording" || phase === "live"}
+          aria-pressed={phase === "recording" || phase === "live" || phase === "reconnecting"}
           title={title}
           disabled={blocked || phase === "working"}
           onClick={() => (active ? stop() : void start())}
@@ -281,14 +365,14 @@ export function VoiceConversationButton({
             "flex size-11 shrink-0 items-center justify-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-40",
             // A slot marked `group/voice data-voice="primary"` (the supervisor composer) draws it as its round primary Live button.
             "group-data-[voice=primary]/voice:size-[var(--voice-size,2rem)]",
-            phase === "recording" || phase === "live"
+            phase === "recording" || phase === "live" || phase === "reconnecting"
               ? "bg-chat-danger text-chat-screen"
               : "text-chat-foreground hover:bg-chat-surface-hover group-data-[voice=primary]/voice:bg-chat-foreground group-data-[voice=primary]/voice:text-chat-screen group-data-[voice=primary]/voice:hover:bg-chat-foreground/90",
           )}
         >
           {phase === "working" ? (
             <Loader2 aria-hidden="true" className="size-5 animate-spin group-data-[voice=primary]/voice:size-4" />
-          ) : phase === "recording" || phase === "live" ? (
+          ) : phase === "recording" || phase === "live" || phase === "reconnecting" ? (
             <Square aria-hidden="true" className="size-3.5 fill-current group-data-[voice=primary]/voice:size-3" />
           ) : (
             // Talk, not dictate: the waveform keeps it apart from a composer's dictation mic.
@@ -296,7 +380,9 @@ export function VoiceConversationButton({
           )}
         </button>
       </div>
-      {phase === "live" ? (
+      {phase === "reconnecting" ? (
+        <SupervisorReconnecting className="max-w-56 justify-end text-right text-[11px]" />
+      ) : phase === "live" ? (
         <span
           data-testid="voice-conversation-live-status"
           role="status"
@@ -310,9 +396,11 @@ export function VoiceConversationButton({
         </span>
       ) : null}
       {error !== null && (
-        <span data-testid="voice-conversation-error" role="alert" className="max-w-56 text-right text-xs text-chat-danger">
-          {error}
-        </span>
+        <ErrorNote
+          error={error}
+          data-testid="voice-conversation-error"
+          className="max-w-56 text-right text-xs text-chat-danger"
+        />
       )}
     </div>
   );

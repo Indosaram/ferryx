@@ -27,7 +27,6 @@ import {
 } from "../../lib/pairedHostInventory";
 import { isStructuredIpcError } from "../../lib/tauri";
 import {
-  extractIpcErrorMessage,
   formatSshTarget,
   getSshConfigPathOverride,
   importSshConfig,
@@ -52,13 +51,15 @@ import {
   type MachineRequestView,
 } from "../../remote/accountSession";
 import { safeRandomUUID } from "../../lib/uuid";
+import { errorDetail, plainError, userFacingError, type PlainError } from "../../lib/userFacingError";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "../ui/dialog";
+import { ErrorNote } from "../ui/ErrorNote";
 import { Input } from "../ui/input";
 import { Label } from "../ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../ui/select";
-import { AlertText, MicroButton } from "./primitives";
+import { MicroButton } from "./primitives";
 import { applySshTarget, hostnamePasteHandler, SshCommandField } from "./remote/SshCommandField";
 import { parseSshTarget, type ParsedSshTarget } from "../../lib/sshTarget";
 import { MachineApprovalCard, machineApprovalErrorMessage } from "./remote/MachineApprovalCard";
@@ -86,44 +87,63 @@ export const DEFAULT_SSH_FORM: HostFormData = {
   shell: "",
 };
 
-const explanations: Record<string, string> = {
-  NATIVE_CONTEXT_REQUIRED: "Native host inventory is unavailable. Use the desktop app with a compatible local daemon; browser mirror access cannot manage machines.",
-  PAIR_FAILED: "Could not pair. Check connectivity and daemon compatibility, then retry.",
-  MACHINE_GRANT_REQUIRED: "Needs machine access. This credential carries no machine grant. Pair again from a signed-in account; revoked credentials cannot reconnect.",
-  UNSUPPORTED_CAPABILITY: "This relay, remote daemon, or local daemon does not advertise the required machine capabilities. Upgrade compatible components.",
-  STALE_HOST_GENERATION: "Credentials changed during this request. Refresh the inventory and check capabilities again.",
-  PAIRED_HOST_UNAVAILABLE: "The native host operation failed. Check the relay and daemon versions, connectivity, and machine grant, then retry. Saved projects have not been removed.",
-  OFFLINE: "Machine is offline. Saved projects remain available in the workspace; reconnect to the owning daemon.",
-  UNCHECKED: "Check the remote machine capabilities before adding a project.",
-  READY: "Machine project capabilities verified.",
-};
+const MODAL_ERROR_CODES = new Set([
+  "WRONG_RELAY",
+  "INVALID_RELAY_ORIGIN",
+  "DAEMON_UNAVAILABLE",
+  "HOST_UNAVAILABLE",
+  "STALE_HOST_GENERATION",
+  "PAIRED_HOST_STALE_GENERATION",
+  "MACHINE_GRANT_REQUIRED",
+  "PAIRED_HOST_UNAUTHORIZED",
+  "UNAUTHORIZED",
+  "NATIVE_CONTEXT_REQUIRED",
+  "UNSUPPORTED_CAPABILITY",
+  "PAIRED_HOST_UNAVAILABLE",
+  "OFFLINE",
+  "UNCHECKED",
+  "READY",
+  "PAIR_FAILED",
+]);
 
-export function getModalErrorMessage(error: PairedHostError | string): string {
-  const code = typeof error === "string" ? error : error.code;
+function explanationFor(code: string): string | null {
   switch (code) {
     case "WRONG_RELAY":
     case "INVALID_RELAY_ORIGIN":
-      return `Relay mismatch. Verify both machines use the same relay origin (default: ${DEFAULT_RELAY_ORIGIN}).`;
+      return `Both computers are using different Ferryx servers. Check the server address in Settings > Account on both computers (default: ${DEFAULT_RELAY_ORIGIN}), then try again.`;
     case "DAEMON_UNAVAILABLE":
     case "HOST_UNAVAILABLE":
-      return "Remote daemon unavailable. Start the daemon on the remote machine with 'ferryx-cli --daemon' and retry.";
+      return "The background service on that computer isn't responding. Start Ferryx on that computer and try again.";
     case "STALE_HOST_GENERATION":
     case "PAIRED_HOST_STALE_GENERATION":
-      return "Credentials changed during this request. Refresh the inventory and retry.";
+      return "Your computer list changed while this was running. Refresh the list and try again.";
     case "MACHINE_GRANT_REQUIRED":
-      return explanations.MACHINE_GRANT_REQUIRED;
+      return "This computer needs permission to connect. Sign in to your Ferryx account and pair it again.";
     case "PAIRED_HOST_UNAUTHORIZED":
     case "UNAUTHORIZED":
-      return "Authorization rejected. Check machine permissions and retry.";
+      return "Your account session expired or access was denied. Sign in again and retry.";
     case "NATIVE_CONTEXT_REQUIRED":
-      return "Native host inventory is unavailable. Use the desktop app with a compatible local daemon.";
+      return "Computer management isn't available here. Open the Ferryx desktop app on this computer to manage machines.";
+    case "UNSUPPORTED_CAPABILITY":
+      return "Update Ferryx on this computer and that computer, then try again.";
+    case "PAIRED_HOST_UNAVAILABLE":
+      return "Couldn't reach that computer. Check your connection, update Ferryx if needed, and try again.";
+    case "OFFLINE":
+      return "That computer is offline. Open Ferryx on it, then try again.";
+    case "UNCHECKED":
+      return "Check the connection to that computer before adding a project.";
+    case "READY":
+      return "That computer is ready for projects.";
     case "PAIR_FAILED":
+      return "Couldn't pair that computer. Check your connection, update Ferryx if needed, and try again.";
     default:
-      if (typeof error === "object" && error.message && error.message !== code && error.message !== "PAIRED_HOST_UNAVAILABLE") {
-        return error.message;
-      }
-      return explanations[code] ?? "Could not pair. Check connectivity and daemon compatibility, then retry.";
+      return null;
   }
+}
+
+export function getModalErrorMessage(error: PairedHostError | string): string {
+  const code = typeof error === "string" ? error : error.code;
+  return explanationFor(code) ?? "Couldn't connect that computer. Check your connection and try again.";
 }
 
 export type VerifiedMachineResult =
@@ -142,39 +162,47 @@ export type VerifiedMachineResult =
 
 export type AddMachineMethod = "install" | "approve" | "ssh" | "import";
 
-const METHODS: ReadonlyArray<{ value: AddMachineMethod; title: string; description: string; Icon: LucideIcon }> = [
-  {
-    value: "install",
-    title: "Install command",
-    description: "Paste one command on the machine. It installs Ferryx and joins your account, no open ports.",
-    Icon: Download,
-  },
-  {
-    value: "approve",
-    title: "Approve a machine",
-    description: "Enter the code a machine printed after running ferryx-cli up.",
-    Icon: ShieldCheck,
-  },
-  {
-    value: "ssh",
-    title: "Connect with SSH",
-    description: "Host, user and key. Ferryx tests the connection before saving it.",
-    Icon: Terminal,
-  },
-  {
-    value: "import",
-    title: "Import SSH Config",
-    description: "Pick hosts from ~/.ssh/config or paste a config block.",
-    Icon: FileCode,
-  },
-];
+function getMethods(): ReadonlyArray<{ value: AddMachineMethod; title: string; description: string; Icon: LucideIcon }> {
+  return [
+    {
+      value: "install",
+      title: "Install command",
+      description: "Paste one command on that computer. It installs Ferryx and joins your account, with no open ports.",
+      Icon: Download,
+    },
+    {
+      value: "approve",
+      title: "Approve a machine",
+      description: "Enter the code shown after running ferryx-cli up on that computer.",
+      Icon: ShieldCheck,
+    },
+    {
+      value: "ssh",
+      title: "Connect with SSH",
+      description: "Host, user, and key. Ferryx tests the connection before saving it.",
+      Icon: Terminal,
+    },
+    {
+      value: "import",
+      title: "Import SSH Config",
+      description: "Pick computers from ~/.ssh/config or paste a config block.",
+      Icon: FileCode,
+    },
+  ];
+}
 
-const METHOD_STEP_DESCRIPTION: Record<AddMachineMethod, string> = {
-  install: "Run this command on the machine you want to add.",
-  approve: "Enter the code shown on the machine you want to add.",
-  ssh: "Enter the connection details for the machine.",
-  import: "Import hosts from an SSH configuration.",
-};
+function getMethodStepDescription(method: AddMachineMethod): string {
+  switch (method) {
+    case "install":
+      return "Run this command on the computer you want to add.";
+    case "approve":
+      return "Enter the code shown on the computer you want to add.";
+    case "ssh":
+      return "Enter the connection details for that computer.";
+    case "import":
+      return "Import computers from an SSH configuration.";
+  }
+}
 
 function isAddMachineMethod(value: unknown): value is AddMachineMethod {
   return value === "install" || value === "approve" || value === "ssh" || value === "import";
@@ -189,18 +217,18 @@ export function installKeyErrorMessage(err: unknown): string {
   if (code === PLAN_LIMIT_REACHED) {
     return "Your plan's machine limit is reached. Remove a machine or upgrade before adding another.";
   }
-  if (code === "UNAUTHORIZED") return "Your account session expired. Sign in again.";
-  if (err && typeof err === "object" && "message" in err && typeof (err as { message: unknown }).message === "string") {
-    const message = (err as { message: string }).message.trim();
-    if (message) return message;
+  if (code === "UNAUTHORIZED") {
+    return "Your account session expired. Sign in again.";
   }
-  return "Failed to issue an install key.";
+  return userFacingError(err, { lead: "Couldn't create an install key." });
 }
 
 function formatExpiry(expiresAtSecs: number, nowMs: number): string {
   const minutes = Math.max(0, Math.round((expiresAtSecs * 1000 - nowMs) / 60_000));
   const at = new Date(expiresAtSecs * 1000).toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" });
-  return minutes >= 120 ? `at ${at}` : `in ${minutes} min (${at})`;
+  return minutes >= 120
+    ? `at ${at}`
+    : `in ${minutes} min (${at})`;
 }
 
 /**
@@ -227,11 +255,13 @@ export function selectedHostsConfig(hosts: readonly SshHost[]): string {
   return lines.join("\n");
 }
 
-const SSH_AUTH_OPTIONS: ReadonlyArray<{ value: SshAuthMethod; label: string }> = [
-  { value: "agent", label: "SSH Agent" },
-  { value: "key", label: "Key File" },
-  { value: "password", label: "Password" },
-];
+function getSshAuthOptions(): ReadonlyArray<{ value: SshAuthMethod; label: string }> {
+  return [
+    { value: "agent", label: "SSH Agent" },
+    { value: "key", label: "Key File" },
+    { value: "password", label: "Password" },
+  ];
+}
 
 const FOCUSABLE =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -395,9 +425,9 @@ function AddMachineWizard({
   const [selectedConfigHosts, setSelectedConfigHosts] = useState<ReadonlySet<string>>(() => new Set());
 
   // Status state
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | string | null>(null);
   const [structuredError, setStructuredError] = useState<PairedHostError | null>(null);
-  const [systemConfigError, setSystemConfigError] = useState<string | null>(null);
+  const [systemConfigError, setSystemConfigError] = useState<PlainError | null>(null);
   const [successTarget, setSuccessTarget] = useState<{ target: MachineProjectTarget; name: string } | null>(null);
   const [importResult, setImportResult] = useState<{ count: number; hosts: SshHost[] } | null>(null);
 
@@ -450,7 +480,7 @@ function AddMachineWizard({
       .catch(err => {
         if (!stale && alive()) {
           setSystemConfig(null);
-          setSystemConfigError(extractIpcErrorMessage(err, "Could not read the system SSH configuration."));
+          setSystemConfigError(plainError(err, "Couldn't read the system SSH configuration."));
         }
       });
     return () => {
@@ -459,7 +489,7 @@ function AddMachineWizard({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [configPathOverride]);
 
-  const showError = (message: string, structured: PairedHostError | null = null) => {
+  const showError = (message: PlainError | string, structured: PairedHostError | null = null) => {
     setError(message);
     setStructuredError(structured);
   };
@@ -470,14 +500,14 @@ function AddMachineWizard({
   };
 
   // Structured IPC errors carry a stable `code`; keep it so the code-specific
-  // guidance below renders, and fall back to the plain message otherwise.
+  // guidance below renders, and keep the raw error only behind "Details".
   const reportError = (err: unknown, fallback: string) => {
-    if (isStructuredIpcError(err) && err.message.trim() !== "") {
+    if (isStructuredIpcError(err) && MODAL_ERROR_CODES.has(err.code)) {
       const structured: PairedHostError = { code: err.code, message: err.message, retryable: false };
-      showError(getModalErrorMessage(structured), structured);
+      showError({ text: getModalErrorMessage(structured), detail: errorDetail(err) }, structured);
       return;
     }
-    showError(extractIpcErrorMessage(err, fallback));
+    showError(plainError(err, fallback));
   };
 
   const goBack = () => {
@@ -486,15 +516,18 @@ function AddMachineWizard({
     setStep("choose");
   };
 
+  const methods = getMethods();
+  const sshAuthOptions = getSshAuthOptions();
+
   const handleMethodKeyDown = (e: KeyboardEvent<HTMLButtonElement>, index: number) => {
     let next: number | null = null;
-    if (e.key === "ArrowDown" || e.key === "ArrowRight") next = (index + 1) % METHODS.length;
-    else if (e.key === "ArrowUp" || e.key === "ArrowLeft") next = (index - 1 + METHODS.length) % METHODS.length;
+    if (e.key === "ArrowDown" || e.key === "ArrowRight") next = (index + 1) % methods.length;
+    else if (e.key === "ArrowUp" || e.key === "ArrowLeft") next = (index - 1 + methods.length) % methods.length;
     else if (e.key === "Home") next = 0;
-    else if (e.key === "End") next = METHODS.length - 1;
+    else if (e.key === "End") next = methods.length - 1;
     if (next === null) return;
     e.preventDefault();
-    setMethod(METHODS[next].value);
+    setMethod(methods[next].value);
     radioRefs.current[next]?.focus();
   };
 
@@ -540,7 +573,10 @@ function AddMachineWizard({
       if (!alive()) return;
 
       if (!summary.reachable) {
-        showError(summary.lastError || "SSH connection test failed. Check host, credentials, and network reachability.");
+        showError({
+          text: "Couldn't connect over SSH. Check the address, login details, and network, then try again.",
+          detail: summary.lastError?.trim() || null,
+        });
         return;
       }
 
@@ -552,7 +588,7 @@ function AddMachineWizard({
           await setSshPassword(candidateHost, sshPassword);
         } catch (err) {
           if (!alive()) return;
-          reportError(err, "The machine was saved, but its SSH password could not be stored.");
+          reportError(err, "The computer was saved, but its SSH password couldn't be stored.");
           return;
         }
         if (!alive()) return;
@@ -569,7 +605,7 @@ function AddMachineWizard({
       });
     } catch (err) {
       if (!alive()) return;
-      reportError(err, "SSH connection test failed.");
+      reportError(err, "Couldn't connect that SSH computer.");
     } finally {
       setBusy(false);
     }
@@ -610,7 +646,7 @@ function AddMachineWizard({
       }
     } catch (err) {
       if (!alive()) return;
-      reportError(err, "Failed to import SSH configuration.");
+      reportError(err, "Couldn't import the SSH configuration.");
       // Retains configText on failure!
     } finally {
       setBusy(false);
@@ -645,7 +681,7 @@ function AddMachineWizard({
       }
     } catch (err) {
       if (!alive()) return;
-      reportError(err, "Failed to import system SSH configuration.");
+      reportError(err, "Couldn't import the system SSH configuration.");
     } finally {
       setBusy(false);
     }
@@ -664,43 +700,47 @@ function AddMachineWizard({
       setConfigPathOverrideState(chosen);
       setSshConfigPathOverride(chosen);
     } catch (err) {
-      reportError(err, "Failed to select configuration file.");
+      reportError(err, "Couldn't select a configuration file.");
     }
   };
 
-  const methodTitle = METHODS.find((m) => m.value === method)?.title ?? "";
+  const methodTitle = methods.find((m) => m.value === method)?.title ?? "";
   const showingResult = Boolean(successTarget || importResult);
 
   return (
     <>
       <div className="space-y-1 pr-8">
         <p className="text-[13px] font-medium text-muted-foreground">
-          {step === "choose" ? "Step 1 of 2" : `Step 2 of 2 · ${methodTitle}`}
+          {step === "choose"
+            ? "Step 1 of 2"
+            : `Step 2 of 2 · ${methodTitle}`}
         </p>
         <DialogTitle className="text-[16px]">Add Machine</DialogTitle>
         <DialogDescription>
-          {step === "choose" ? "Choose a method. How do you want to connect?" : METHOD_STEP_DESCRIPTION[method]}
+          {step === "choose"
+            ? "Choose a method. How do you want to connect?"
+            : getMethodStepDescription(method)}
         </DialogDescription>
       </div>
 
       <div ref={bodyRef} className="space-y-4">
         {error ? (
-          <div role="alert" className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-3 text-[13px] text-destructive">
+          <div className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-3 text-[13px] text-destructive">
             <AlertCircle className="mt-0.5 size-4 shrink-0" />
             <div className="flex w-full flex-col gap-1">
-              <span className="break-words">{error}</span>
+              <ErrorNote error={error} className="text-[13px]" />
               {structuredError?.code === "WRONG_RELAY" || structuredError?.code === "INVALID_RELAY_ORIGIN" ? (
                 <span className="text-[13px] font-medium text-destructive/90">
-                  Action: Verify both machines use the same relay URL (default: {DEFAULT_RELAY_ORIGIN}).
+                  {`Check that both computers use the same Ferryx server (default: ${DEFAULT_RELAY_ORIGIN}).`}
                 </span>
               ) : structuredError?.code === "DAEMON_UNAVAILABLE" || structuredError?.code === "HOST_UNAVAILABLE" ? (
                 <span className="text-[13px] font-medium text-destructive/90">
-                  Action: Ensure &lsquo;ferryx-cli --daemon&rsquo; is running on the remote machine.
+                  Start Ferryx on that computer, then try again.
                 </span>
               ) : structuredError?.code === "STALE_HOST_GENERATION" || structuredError?.code === "PAIRED_HOST_STALE_GENERATION" ? (
                 <div className="mt-1 flex items-center gap-2">
                   <span className="text-[13px] font-medium text-destructive/90">
-                    Action: Inventory changed.
+                    The computer list changed.
                   </span>
                   <MicroButton
                     type="button"
@@ -710,7 +750,7 @@ function AddMachineWizard({
                       clearError();
                     }}
                   >
-                    Refresh inventory
+                    Refresh list
                   </MicroButton>
                 </div>
               ) : null}
@@ -725,10 +765,10 @@ function AddMachineWizard({
               <CheckCircle2 className="size-10 text-status-success" />
             </div>
             <p className="text-[14px] font-medium text-foreground">
-              Machine &ldquo;{successTarget.name}&rdquo; connected and verified successfully!
+              {`Machine "${successTarget.name}" connected and verified successfully!`}
             </p>
             <p className="text-[13px] text-muted-foreground">
-              The machine has been added to your inventory and capabilities have been verified.
+              This computer has been saved and is ready to use.
             </p>
             {onIssueInstallKey && successTarget.target.kind === "ssh" ? (
               <SshInstallOffer
@@ -764,7 +804,7 @@ function AddMachineWizard({
               <FileCode className="size-10 text-primary" />
             </div>
             <p className="text-[14px] font-medium text-foreground">
-              Imported {importResult.count} machine{importResult.count === 1 ? "" : "s"} into inventory
+              {`Imported ${importResult.count} machine${importResult.count === 1 ? "" : "s"}`}
             </p>
             <p className="mx-auto max-w-sm text-[13px] text-muted-foreground">
               Imported machines are recorded as unchecked. Test the connection from machine details before adding remote projects.
@@ -780,7 +820,7 @@ function AddMachineWizard({
         {!showingResult && step === "choose" ? (
           <>
             <div role="radiogroup" aria-label="Connection methods" className="flex flex-col gap-1.5">
-              {METHODS.map(({ value, title, description, Icon }, index) => {
+              {methods.map(({ value, title, description, Icon }, index) => {
                 const selected = value === method;
                 const titleId = `${idPrefix}-${value}-title`;
                 const descriptionId = `${idPrefix}-${value}-description`;
@@ -928,10 +968,10 @@ function AddMachineWizard({
               >
                 <SelectTrigger id="ssh-auth-method" aria-label="Authentication method" className="text-[13px]">
                   {/* Explicit text: a bare SelectValue stays blank until the menu has opened once. */}
-                  <SelectValue>{SSH_AUTH_OPTIONS.find(option => option.value === sshForm.authMethod)?.label}</SelectValue>
+                  <SelectValue>{sshAuthOptions.find(option => option.value === sshForm.authMethod)?.label}</SelectValue>
                 </SelectTrigger>
                 <SelectContent container={dialogContainer}>
-                  {SSH_AUTH_OPTIONS.map(option => (
+                  {sshAuthOptions.map(option => (
                     <SelectItem key={option.value} value={option.value} className="text-[13px]">
                       {option.label}
                     </SelectItem>
@@ -968,7 +1008,9 @@ function AddMachineWizard({
                 onClick={() => setShowAdvancedSsh(v => !v)}
               >
                 {showAdvancedSsh ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
-                {showAdvancedSsh ? "Hide Advanced Options" : "Show Advanced Options (Key, Agent, Jump Host)"}
+                {showAdvancedSsh
+                  ? "Hide Advanced Options"
+                  : "Show Advanced Options (Key, Agent, Jump Host)"}
               </button>
             </div>
 
@@ -1034,9 +1076,7 @@ function AddMachineWizard({
         {!showingResult && step === "details" && method === "import" ? (
           <div className="space-y-4">
             {systemConfigError ? (
-              <AlertText>
-                Could not read the system SSH configuration: {systemConfigError}
-              </AlertText>
+              <ErrorNote error={systemConfigError} className="text-[13px]" />
             ) : null}
             <div className="flex gap-2 border-b border-border/60 pb-2">
               <Button
@@ -1067,10 +1107,12 @@ function AddMachineWizard({
                   <div className="space-y-1 text-[13px]">
                     <div className="flex items-center justify-between">
                       <span className="font-medium text-foreground">
-                        {configPathOverride ? "Custom SSH Config" : "System SSH Config"}
+                        {configPathOverride
+                          ? "Custom SSH Config"
+                          : "System SSH Config"}
                       </span>
                       <span className="font-mono text-[13px] text-muted-foreground">
-                        {systemConfig?.hosts.length ?? 0} hosts found
+                        {`${systemConfig?.hosts.length ?? 0} hosts found`}
                       </span>
                     </div>
                     <p className="break-all text-[13px] text-muted-foreground">
@@ -1132,7 +1174,9 @@ function AddMachineWizard({
                           )
                         }
                       >
-                        {chosenConfigHosts.length === systemConfig.hosts.length ? "Clear" : "Select All"}
+                        {chosenConfigHosts.length === systemConfig.hosts.length
+                          ? "Clear"
+                          : "Select All"}
                       </MicroButton>
                     </div>
                     <ul className="max-h-48 space-y-1 overflow-y-auto">
@@ -1175,7 +1219,9 @@ function AddMachineWizard({
                     aria-label="Import selected system hosts"
                     onClick={handleImportSystemSelected}
                   >
-                    {busy ? "Importing…" : `Import Selected (${chosenConfigHosts.length})`}
+                    {busy
+                      ? "Importing…"
+                      : `Import Selected (${chosenConfigHosts.length})`}
                   </Button>
                 </div>
               </>
@@ -1296,7 +1342,7 @@ interface InstallStepProps {
 function InstallStep({ onIssueInstallKey, accountMachines, onBack, onDone }: InstallStepProps) {
   const [issued, setIssued] = useState<IssueInstallKeyResponse | null>(null);
   const [issuing, setIssuing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
   const [baseline, setBaseline] = useState<ReadonlySet<string> | null>(null);
   // Drives the live expiry countdown; without it the "in N min" text freezes at issue time.
   const [now, setNow] = useState(() => Date.now());
@@ -1318,7 +1364,7 @@ function InstallStep({ onIssueInstallKey, accountMachines, onBack, onDone }: Ins
         setBaseline(new Set((machinesRef.current ?? []).map((m) => m.machineRecordId)));
       }
     } catch (err) {
-      if (mountedRef.current) setError(installKeyErrorMessage(err));
+      if (mountedRef.current) setError({ text: installKeyErrorMessage(err), detail: errorDetail(err) });
     } finally {
       issuingRef.current = false;
       if (mountedRef.current) setIssuing(false);
@@ -1352,7 +1398,7 @@ function InstallStep({ onIssueInstallKey, accountMachines, onBack, onDone }: Ins
     return (
       <div className="space-y-4">
         <p role="status" className="rounded-md border border-border bg-muted/40 p-3 text-[13px] text-muted-foreground">
-          Sign in to get an install command. Sign in from Settings &gt; Account, then add the machine again.
+          {"Sign in to get an install command. Sign in from Settings > Account, then add the machine again."}
         </p>
         <div className="flex items-center gap-2 border-t border-border pt-3">
           <Button type="button" variant="ghost" size="sm" className="text-[13px]" onClick={onBack}>Back</Button>
@@ -1364,12 +1410,13 @@ function InstallStep({ onIssueInstallKey, accountMachines, onBack, onDone }: Ins
   }
 
   const joined = newMachinesSince(baseline, accountMachines);
+  const joinedNames = joined.map((m) => m.displayName || m.machineId).join(", ");
   return (
     <div className="space-y-4">
       {error ? (
-        <div role="alert" className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-3 text-[13px] text-destructive">
+        <div className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-3 text-[13px] text-destructive">
           <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-          <span className="break-words">{error}</span>
+          <ErrorNote error={error} className="text-[13px]" />
         </div>
       ) : null}
 
@@ -1390,12 +1437,14 @@ function InstallStep({ onIssueInstallKey, accountMachines, onBack, onDone }: Ins
             data-remaining-ms={expiresAtMs === null ? undefined : Math.max(0, expiresAtMs - now)}
             className="text-[13px] text-muted-foreground"
           >
-            {expired ? "Single use. The key has expired; create a new one." : `Single use. The key expires ${formatExpiry(issued.expiresAt, now)}; it is shown only here.`}
+            {expired
+              ? "Single use. The key has expired; create a new one."
+              : `Single use. The key expires ${formatExpiry(issued.expiresAt, now)}; it is shown only here.`}
           </p>
           {joined.length > 0 ? (
             <p role="status" data-testid="install-machine-joined" className="flex items-center gap-2 text-[13px] text-foreground">
               <CheckCircle2 className="size-4 text-status-success" aria-hidden="true" />
-              {joined.map((m) => m.displayName || m.machineId).join(", ")} joined your account.
+              {`${joinedNames} joined your account.`}
             </p>
           ) : (
             <p role="status" data-testid="install-waiting" className="flex items-center gap-2 text-[13px] text-muted-foreground">
@@ -1430,7 +1479,7 @@ interface ApproveStepProps {
 function ApproveStep({ onLookupMachineRequest, onApproveMachineRequest, onDenyMachineRequest, onBack, onDone }: ApproveStepProps) {
   const [code, setCode] = useState("");
   const [looking, setLooking] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
   const [found, setFound] = useState<{ request: MachineRequestView; userCode: string } | null>(null);
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -1453,7 +1502,7 @@ function ApproveStep({ onLookupMachineRequest, onApproveMachineRequest, onDenyMa
       const request = await onLookupMachineRequest(userCode);
       if (mountedRef.current) setFound({ request, userCode });
     } catch (err) {
-      if (mountedRef.current) setError(machineApprovalErrorMessage(err));
+      if (mountedRef.current) setError({ text: machineApprovalErrorMessage(err), detail: errorDetail(err) });
     } finally {
       if (mountedRef.current) setLooking(false);
     }
@@ -1463,7 +1512,7 @@ function ApproveStep({ onLookupMachineRequest, onApproveMachineRequest, onDenyMa
     return (
       <div className="space-y-4">
         <p role="status" className="rounded-md border border-border bg-muted/40 p-3 text-[13px] text-muted-foreground">
-          Sign in to approve a machine. Sign in from Settings &gt; Account, then add the machine again.
+          {"Sign in to approve a machine. Sign in from Settings > Account, then add the machine again."}
         </p>
         <div className="flex items-center gap-2 border-t border-border pt-3">
           <Button type="button" variant="ghost" size="sm" className="text-[13px]" onClick={onBack}>Back</Button>
@@ -1499,13 +1548,15 @@ function ApproveStep({ onLookupMachineRequest, onApproveMachineRequest, onDenyMa
               onChange={(e) => setCode(e.target.value)}
             />
             <p className="text-[13px] text-muted-foreground">
-              Run <code className="font-mono">ferryx-cli up</code> on the machine; it prints this code.
+              {"Run "}
+              <code className="font-mono">ferryx-cli up</code>
+              {" on that computer; it prints this code."}
             </p>
           </div>
           {error ? (
-            <div role="alert" className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-3 text-[13px] text-destructive">
+            <div className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-3 text-[13px] text-destructive">
               <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-              <span className="break-words">{error}</span>
+              <ErrorNote error={error} className="text-[13px]" />
             </div>
           ) : null}
           <div className="flex justify-end">
@@ -1529,34 +1580,43 @@ export const SSH_INSTALL_ONLINE_TIMEOUT_MS = 60_000;
 
 type SshInstallStage = "idle" | "issuing" | "installing" | "waiting" | "online" | "timeout" | "failed";
 
-const SSH_INSTALL_STAGES: ReadonlyArray<{ stage: SshInstallStage; label: string }> = [
-  { stage: "issuing", label: "Create install key" },
-  { stage: "installing", label: "Install Ferryx over SSH" },
-  { stage: "waiting", label: "Wait for the machine to come online" },
-];
+function getSshInstallStages(): ReadonlyArray<{ stage: SshInstallStage; label: string }> {
+  return [
+    { stage: "issuing", label: "Create install key" },
+    { stage: "installing", label: "Install Ferryx over SSH" },
+    { stage: "waiting", label: "Wait for the machine to come online" },
+  ];
+}
 
 /** Structured SSH_NODE_INSTALL_FAILED details: {stage, exitCode, stderrTail}. */
-function sshInstallFailure(err: unknown): { message: string; stage?: string; stderrTail?: string } {
+function sshInstallFailure(err: unknown): PlainError {
   if (err instanceof AccountSessionError) {
     // Issuing the install key failed; the account code decides the message.
-    return { message: installKeyErrorMessage(err) };
+    return { text: installKeyErrorMessage(err), detail: errorDetail(err) };
   }
   if (isStructuredIpcError(err)) {
     const details = (err.details ?? {}) as Record<string, unknown>;
     const stage = typeof details.stage === "string" ? details.stage : undefined;
-    const stderrTail = typeof details.stderrTail === "string" && details.stderrTail.trim() ? details.stderrTail : undefined;
+    const stderrTail = typeof details.stderrTail === "string" && details.stderrTail.trim() ? details.stderrTail.trim() : undefined;
     const exitCode = typeof details.exitCode === "number" ? details.exitCode : undefined;
     if (err.code === "SSH_NODE_INSTALL_FAILED") {
-      const where = stage ? ` during ${stage}` : "";
-      const exit = exitCode !== undefined ? ` (exit ${exitCode})` : "";
-      return { message: `Installing Ferryx failed${where}${exit}.`, stage, stderrTail };
+      const parts = [
+        err.code,
+        stage ? `stage=${stage}` : null,
+        exitCode !== undefined ? `exit=${exitCode}` : null,
+        stderrTail ?? null,
+      ].filter(Boolean);
+      return {
+        text: "Couldn't install Ferryx on that computer. Check that it can reach the internet and try again.",
+        detail: parts.join("\n"),
+      };
     }
-    return { message: err.message || err.code, stage, stderrTail };
+    return plainError(err, "Couldn't install Ferryx on that computer.");
   }
   if (err && typeof err === "object" && "code" in err) {
-    return { message: installKeyErrorMessage(err) };
+    return { text: installKeyErrorMessage(err), detail: errorDetail(err) };
   }
-  return { message: extractIpcErrorMessage(err, "Installing Ferryx failed.") };
+  return plainError(err, "Couldn't install Ferryx on that computer.");
 }
 
 interface SshInstallOfferProps {
@@ -1576,7 +1636,7 @@ interface SshInstallOfferProps {
 function SshInstallOffer({ hostId, accountOrigin, onIssueInstallKey, accountMachines, setBusy, alive }: SshInstallOfferProps) {
   const [stage, setStage] = useState<SshInstallStage>("idle");
   const [report, setReport] = useState<SshNodeInstallReport | null>(null);
-  const [failure, setFailure] = useState<{ message: string; stderrTail?: string } | null>(null);
+  const [failure, setFailure] = useState<PlainError | null>(null);
   const [failedAt, setFailedAt] = useState<SshInstallStage | null>(null);
 
   const machineRecordId = report?.enrolled?.machineRecordId ?? null;
@@ -1639,7 +1699,9 @@ function SshInstallOffer({ hostId, accountOrigin, onIssueInstallKey, accountMach
   if (stage === "idle") {
     return (
       <div className="mx-auto max-w-sm space-y-2 rounded-md border border-border bg-muted/20 p-3 text-left">
-        <p className="text-[13px] text-foreground">Also run Ferryx on this machine so you can reach it from any device on your account.</p>
+        <p className="text-[13px] text-foreground">
+          Also run Ferryx on this computer so you can reach it from any device on your account.
+        </p>
         <Button type="button" size="sm" className="text-[13px]" onClick={() => void run()}>
           Install Ferryx and add to account
         </Button>
@@ -1650,7 +1712,7 @@ function SshInstallOffer({ hostId, accountOrigin, onIssueInstallKey, accountMach
   return (
     <div data-testid="ssh-install-progress" className="mx-auto max-w-sm space-y-2 rounded-md border border-border bg-muted/20 p-3 text-left">
       <ol className="space-y-1.5">
-        {SSH_INSTALL_STAGES.map(({ stage: s, label }) => {
+        {getSshInstallStages().map(({ stage: s, label }) => {
           const state = stageState(s);
           return (
             <li key={s} data-testid={`ssh-install-stage-${s}`} data-state={state} className="flex items-center gap-2 text-[13px]">
@@ -1671,27 +1733,20 @@ function SshInstallOffer({ hostId, accountOrigin, onIssueInstallKey, accountMach
       {stage === "online" ? (
         <p role="status" className="text-[13px] text-foreground">
           {report?.enrolled
-            ? `Ferryx ${report.version} is running and the machine joined your account.`
-            : `Ferryx ${report?.version ?? ''} is installed.`}
+            ? `Ferryx ${report.version} is running and this computer joined your account.`
+            : `Ferryx ${report?.version ?? ""} is installed.`}
           {report && !report.service.supervised && report.service.reason
-            ? ` Not supervised: ${report.service.reason}.`
+            ? " It will need to be started again after a reboot."
             : ""}
         </p>
       ) : null}
       {stage === "timeout" ? (
         <p role="alert" className="text-[13px] text-destructive">
-          Ferryx was installed, but the machine did not come online within 60 seconds. Check the daemon on the machine, then Refresh.
+          Ferryx was installed, but that computer did not come online within 60 seconds. Open Ferryx on that computer, then refresh.
         </p>
       ) : null}
       {stage === "failed" && failure ? (
-        <div role="alert" className="space-y-1 text-[13px] text-destructive">
-          <p>{failure.message}</p>
-          {failure.stderrTail ? (
-            <pre data-testid="ssh-install-stderr" className="max-h-28 overflow-auto whitespace-pre-wrap break-all rounded bg-destructive/10 p-2 font-mono text-[12px]">
-              {failure.stderrTail}
-            </pre>
-          ) : null}
-        </div>
+        <ErrorNote error={failure} className="text-[13px]" />
       ) : null}
       {stage === "failed" || stage === "timeout" ? (
         <Button type="button" variant="outline" size="sm" className="text-[13px]" onClick={() => void run()}>

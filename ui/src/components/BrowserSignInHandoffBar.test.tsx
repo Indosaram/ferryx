@@ -144,7 +144,10 @@ describe("BrowserSignInHandoffBar", () => {
     expect(await screen.findByRole("button", { name: "Sign in with macOS" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Install Chromium engine and sign in" }));
 
-    expect(await screen.findByText("disk full")).toBeInTheDocument();
+    const alert = await screen.findByRole("alert");
+    expect(alert.querySelector(":scope > span")).toHaveTextContent("The Chromium engine couldn't be installed because the disk is full.");
+    expect(alert.querySelector(":scope > span")).not.toHaveTextContent("BROWSER_ENGINE_INSTALL_FAILED");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("disk full");
     expect(screen.queryByRole("button", { name: "Install Chromium engine and sign in" })).toBeNull();
     await waitFor(() => expect(screen.getByRole("button", { name: "Sign in with macOS" })).toBeEnabled());
     expect(handoff).not.toHaveBeenCalled();

@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { AlertTriangle, ShieldAlert, ShieldCheck } from "lucide-react";
 
-import { AlertText, MicroButton } from "../primitives";
+import { ErrorNote } from "../../ui/ErrorNote";
+import { MicroButton } from "../primitives";
+import { errorDetail, plainError, type PlainError } from "../../../lib/userFacingError";
 import {
   applyVaultPolicy,
   extractVaultError,
@@ -16,7 +18,7 @@ export function VaultPolicySection() {
   const [integrity, setIntegrity] = useState<string | undefined>(undefined);
   const [syncStatus, setSyncStatus] = useState<VaultPolicySyncStatus | null>(null);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
   const [saved, setSaved] = useState(false);
 
   const loadSyncStatus = useCallback(() => {
@@ -34,7 +36,9 @@ export function VaultPolicySection() {
         setIntegrity(policy.integrity);
       },
       (failure: unknown) => {
-        if (!cancelled) setError(describe(failure));
+        if (!cancelled) {
+          setError(policyError(failure, "Couldn't load the vault policy."));
+        }
       },
     );
     void getVaultPolicySyncStatus()
@@ -58,7 +62,9 @@ export function VaultPolicySection() {
         setSaved(true);
         loadSyncStatus();
       })
-      .catch((failure: unknown) => setError(describe(failure)))
+      .catch((failure: unknown) =>
+        setError(policyError(failure, "Couldn't save the vault policy.")),
+      )
       .finally(() => setBusy(false));
   };
 
@@ -71,9 +77,17 @@ export function VaultPolicySection() {
           className="flex items-start gap-2 rounded-md bg-status-warning-container p-2 text-[13px] text-status-warning-on"
         >
           <AlertTriangle className="mt-0.5 size-3.5 shrink-0" aria-hidden />
-          <div>
-            <p className="font-medium">The stored policy failed its signature check ({integrity}).</p>
-            <p className="mt-0.5">Until a valid policy is saved, every request stays on ask.</p>
+          <div className="min-w-0 flex-1">
+            <p className="font-medium">{describeIntegrity(integrity)}</p>
+            <p className="mt-0.5">
+              Until a valid policy is saved, every request stays on ask.
+            </p>
+            <details className="mt-1 text-[12px] opacity-90">
+              <summary className="w-fit cursor-pointer select-none">Details</summary>
+              <p data-testid="error-detail" className="mt-1 whitespace-pre-wrap break-all font-mono">
+                {integrity}
+              </p>
+            </details>
           </div>
         </div>
       ) : null}
@@ -86,10 +100,16 @@ export function VaultPolicySection() {
         >
           <ShieldAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden />
           <div className="min-w-0 flex-1">
-            <p className="font-medium">{syncStatus.lastRefusal.plainMessage}</p>
-            <p className="mt-0.5 break-all font-mono text-[12px] opacity-90">
-              Signer: {syncStatus.lastRefusal.signerDeviceId} ({syncStatus.lastRefusal.code})
+            <p className="font-medium">
+              {syncStatus.lastRefusal.plainMessage ||
+                "Refused an incoming policy update."}
             </p>
+            <details className="mt-1 text-[12px] opacity-90">
+              <summary className="w-fit cursor-pointer select-none">Details</summary>
+              <p data-testid="error-detail" className="mt-1 whitespace-pre-wrap break-all font-mono">
+                {`Signer: ${syncStatus.lastRefusal.signerDeviceId} (${syncStatus.lastRefusal.code})`}
+              </p>
+            </details>
           </div>
         </div>
       ) : null}
@@ -169,12 +189,44 @@ export function VaultPolicySection() {
           {busy ? "Saving..." : "Save policy"}
         </MicroButton>
       </div>
-      {error ? <AlertText>{error}</AlertText> : null}
+      {error ? <ErrorNote error={error} className="text-[13px]" /> : null}
     </div>
   );
 }
 
-function describe(failure: unknown): string {
-  const { code, message } = extractVaultError(failure);
-  return message === code ? code : `${code}: ${message}`;
+function describeIntegrity(integrity: string): string {
+  switch (integrity) {
+    case "bad_signature":
+      return "The stored policy failed its signature check.";
+    case "malformed_envelope":
+      return "The stored policy file is damaged.";
+    case "invalid_policy":
+      return "The stored policy is not valid.";
+    case "rollback":
+      return "The stored policy appears older than the last saved version.";
+    default:
+      return "The stored policy could not be verified.";
+  }
+}
+
+function policyError(failure: unknown, lead: string): PlainError {
+  switch (extractVaultError(failure).code) {
+    case "INVALID_POLICY":
+      return {
+        text: "Couldn't save the policy because it has a syntax or rule error. Check the policy and try again.",
+        detail: errorDetail(failure),
+      };
+    case "BROKER_UNAVAILABLE":
+      return {
+        text: "The vault service is not available right now.",
+        detail: errorDetail(failure),
+      };
+    case "VAULT_UNAVAILABLE":
+      return {
+        text: "The vault needs the desktop app.",
+        detail: errorDetail(failure),
+      };
+    default:
+      return plainError(failure, lead);
+  }
 }

@@ -36,4 +36,12 @@ describe("inlineHtmlAssets", () => {
     );
     expect(skipped.map((entry) => entry.split(":")[0])).toEqual(["a.css", "big.png"]);
   });
+
+  it("uses plain copy rather than raw host errors when reading an asset fails", async () => {
+    const read: ReadAsset = async () => {
+      throw Object.assign(new Error("ENOENT: /secret/path/missing.png"), { code: "NOT_FOUND" });
+    };
+    const { skipped } = await inlineHtmlAssets('<img src="missing.png">', createAssetLoader(read));
+    expect(skipped).toEqual(["missing.png: That item no longer exists."]);
+  });
 });

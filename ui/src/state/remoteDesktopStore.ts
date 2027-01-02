@@ -47,8 +47,10 @@ export type RemoteDesktopStore = {
   /**
    * Opens the host's session unless a connected or connecting one already exists; a second caller
    * (another pane, a remount) attaches to that same session instead of dialing again.
+   * `shareGrantId` opens a joined share in place of whatever the host's session used before. Later
+   * connects that name none keep it, so a reconnect stays on the share, until the host refuses it.
    */
-  connect: (hostId: string, label: string) => Promise<void>;
+  connect: (hostId: string, label: string, shareGrantId?: string) => Promise<void>;
   /** The only path that calls `cmd_rd_disconnect`. */
   disconnect: (hostId: string) => Promise<void>;
   list: () => RemoteDesktopSession[];
@@ -80,6 +82,8 @@ type SessionRecord = {
   /** Bumped on every connect/disconnect so a late `cmd_rd_connect` resolution is ignored. */
   attempt: number;
   pending: Promise<void> | null;
+  /** The share this host's connects use; null for the device's own access. */
+  shareGrantId: string | null;
 };
 
 function statusFromWire(state: RdConnectionState): RemoteDesktopStatus {
@@ -128,6 +132,7 @@ export function createRemoteDesktopStore(
       sender: null,
       attempt: 0,
       pending: null,
+      shareGrantId: null,
     };
     records.set(hostId, record);
     state = { sessions: { ...state.sessions, [hostId]: record.snapshot } };
@@ -174,8 +179,12 @@ export function createRemoteDesktopStore(
     for (const subscriber of [...record.subscribers]) subscriber(message);
   }
 
-  function connect(hostId: string, label: string): Promise<void> {
+  function connect(hostId: string, label: string, shareGrantId?: string): Promise<void> {
     const record = ensureRecord(hostId, label);
+    if (shareGrantId !== undefined && shareGrantId !== record.shareGrantId) {
+      void disconnect(hostId);
+      record.shareGrantId = shareGrantId;
+    }
     const { status } = record.snapshot;
     if (status === "connected" || status === "connecting") {
       if (label && record.snapshot.label !== label) patchSession(hostId, { label });
@@ -203,6 +212,7 @@ export function createRemoteDesktopStore(
         hostId,
         (message) => handleFrame(hostId, record, attempt, message),
         (error: unknown) => console.warn("Remote desktop frame rejected", error),
+        ...(record.shareGrantId === null ? [] : [{ shareGrantId: record.shareGrantId }]),
       )
       .then(
         (result) => {
@@ -225,6 +235,8 @@ export function createRemoteDesktopStore(
         (error: unknown) => {
           if (!isCurrent(hostId, record, attempt)) return;
           const ipc = toIpcError(error);
+          // An ended share never comes back: the next connect uses the device's own access.
+          if (ipc.code === "RD_SHARE_REFUSED") record.shareGrantId = null;
           patchSession(hostId, {
             status: "error",
             rdSessionId: null,

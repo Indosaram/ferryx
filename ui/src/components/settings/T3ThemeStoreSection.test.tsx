@@ -134,16 +134,15 @@ describe("T3ThemeStoreSection", () => {
   it("reports a load failure instead of an empty list", async () => {
     store.load.mockResolvedValue({
       ok: false,
-      error: { code: "network", message: "Could not reach the t3code theme store." },
+      error: { code: "network", message: "Could not reach the t3code theme store: TypeError: Failed to fetch" },
     });
     render(<T3ThemeStoreSection onInstallThemes={vi.fn()} />);
 
     fireEvent.click(screen.getByRole("button", { name: /browse/i }));
 
-    expect(await screen.findByRole("alert")).toHaveProperty(
-      "textContent",
-      "Could not reach the t3code theme store.",
-    );
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toContain("Could not reach the t3code theme store. Check your connection and try again.");
+    expect(screen.getByTestId("error-detail").textContent).toContain("Failed to fetch");
   });
 
   it("surfaces how many store themes were skipped", async () => {

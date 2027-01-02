@@ -13,6 +13,7 @@ import {
   runSetup,
   SETUP_NEXT_ACTIONS,
   setupChecklist,
+  setupErrorText,
   setupFinished,
   setupNeedsAttention,
   setupProjectsFrom,
@@ -172,15 +173,30 @@ describe("readiness and actionFor", () => {
     expect(action.description).toContain("ferryx hub cutover");
   });
 
-  it("explains a core that cannot run with its reason and fault code", () => {
+  it("explains a core that cannot run in plain language without leaking raw reason or fault code", () => {
     const description = actionFor(
       status("fix_core", {
         core: { harness: "codex", available: false, reason: "binary not found" },
         fault: { code: "GOAL_LAUNCH_FAILED", message: "1 goal(s) failed to launch." },
       }),
     ).description;
-    expect(description).toContain("binary not found");
-    expect(description).toContain("GOAL_LAUNCH_FAILED");
+    expect(description).toBe("Nothing is decided automatically until it is fixed. Something went wrong. Try again.");
+    expect(description).not.toContain("binary not found");
+    expect(description).not.toContain("GOAL_LAUNCH_FAILED");
+  });
+
+  it("turns setup errors into plain sentences without leaking raw codes", () => {
+    const forbidden = setupErrorText({ code: "FORBIDDEN", message: "view device" });
+    expect(forbidden).toBe(
+      "Couldn't update supervisor setup. This account can't open that. Check you're signed in with the right account.",
+    );
+    expect(forbidden).not.toContain("FORBIDDEN");
+    expect(forbidden).not.toContain("view device");
+
+    const unknown = setupErrorText({ code: "GOAL_LAUNCH_FAILED", message: "internal failure" });
+    expect(unknown).toBe("Couldn't update supervisor setup. Something went wrong. Try again.");
+    expect(unknown).not.toContain("GOAL_LAUNCH_FAILED");
+    expect(unknown).not.toContain("internal failure");
   });
 
   it.each<SetupNextAction>(["none", "adopt", "cutover"])("blocks nextAction %s while the core's recorded calls are failing", (kind) => {
@@ -193,9 +209,11 @@ describe("readiness and actionFor", () => {
     expect(setupFinished(current)).toBe(false);
     const action = actionFor(current);
     expect(action.label).toBe("The supervisor is failing");
-    expect(action.description).toContain("MHC_PROVIDER");
+    expect(action.description).toBe("Nothing is decided automatically until it is fixed. Something went wrong. Try again.");
+    expect(action.description).not.toContain("MHC_PROVIDER");
     expect(action.primary).toBeNull();
-    expect(row(current, "core")).toMatchObject({ state: "blocked", detail: "MHC_PROVIDER" });
+    expect(row(current, "core")).toMatchObject({ state: "blocked", detail: "Failing" });
+    expect(row(current, "core")?.detail).not.toContain("MHC_PROVIDER");
   });
 
   it("leaves a healthy core's setup order alone", () => {
@@ -247,7 +265,7 @@ describe("setupChecklist", () => {
       { core: { harness: "codex", available: false, reason: "binary not found", fallback: "pi" } },
       "fix_core",
       "blocked",
-      "binary not found; pi answers meanwhile",
+      "Not available; pi answers meanwhile",
     ],
   ])("core: %s", (_label, over, next, state, detail) => {
     expect(row(bare(next, over), "core")).toMatchObject({ state, detail });
@@ -341,9 +359,9 @@ describe("adopt-all parsing", () => {
   it("parses adopted and refused lanes and summarises them", () => {
     const result = parseAdoptAll({ adopted: ["a", "b"], refused: [{ lane: "c", code: "LEGACY_GOAL_OFF", message: "off" }, { nope: 1 }] });
     expect(result).toEqual({ kind: "ok", adopted: ["a", "b"], refused: [{ lane: "c", code: "LEGACY_GOAL_OFF", message: "off" }] });
-    expect(adoptSummary(result as Extract<typeof result, { kind: "ok" }>)).toBe(
-      "Handed 2 jobs to the supervisor. 1 could not be handed over (LEGACY_GOAL_OFF).",
-    );
+    const summary = adoptSummary(result as Extract<typeof result, { kind: "ok" }>);
+    expect(summary).toBe("Handed 2 jobs to the supervisor. 1 could not be handed over.");
+    expect(summary).not.toContain("LEGACY_GOAL_OFF");
   });
 
   it("rejects an answer without an adopted list", () => {

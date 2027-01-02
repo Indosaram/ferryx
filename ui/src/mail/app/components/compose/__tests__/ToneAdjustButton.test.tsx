@@ -10,12 +10,16 @@ vi.mock("../../../api", () => ({
 
 // Mock useToast from components/ui/Toast
 const mockToast = vi.fn();
-vi.mock("../../ui/Toast", () => ({
-  useToast: () => ({
-    toast: mockToast,
-  }),
-  Toaster: () => null,
-}));
+vi.mock("../../ui/Toast", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../ui/Toast")>();
+  return {
+    ...actual,
+    useToast: () => ({
+      toast: mockToast,
+    }),
+    Toaster: () => null,
+  };
+});
 
 describe("ToneAdjustButton", () => {
   const initialBody = "This is a test email body.";

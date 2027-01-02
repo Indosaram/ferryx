@@ -6,14 +6,38 @@ import {
   getT3StoreThemeStatus,
   installT3StoreThemeBackground,
   loadT3StoreCatalog,
+  type T3StoreError,
   type T3StoreTheme,
 } from "../../lib/t3ThemeStore";
 import type { ThemeDocumentV1 } from "../../lib/themeDocument";
 import { clearThemeDraftPreview, setThemeDraftPreview } from "../../lib/appearanceSettings";
 import { resolveDocumentRoles } from "../../lib/themePalettes";
+import { errorDetail, plainError, type PlainError } from "../../lib/userFacingError";
 import { ThemePreviewCircles } from "./ThemePreviewCircles";
 import { Button } from "../ui/button";
+import { ErrorNote } from "../ui/ErrorNote";
 import { Input } from "../ui/input";
+
+function describeStoreLoadError(err: T3StoreError): PlainError {
+  const detail = errorDetail(err);
+  switch (err.code) {
+    case "network":
+      return {
+        text: "Could not reach the t3code theme store. Check your connection and try again.",
+        detail,
+      };
+    case "http":
+      return {
+        text: "Couldn't load the t3code theme store right now. Try again in a moment.",
+        detail,
+      };
+    case "empty":
+      return {
+        text: "No themes could be loaded from the t3code theme store.",
+        detail,
+      };
+  }
+}
 
 export type T3ThemeStoreSectionProps = {
   activeThemeId?: string | null;
@@ -40,7 +64,7 @@ export function T3ThemeStoreSection({
   const [loaded, setLoaded] = useState(false);
   const [installingId, setInstallingId] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | string | null>(null);
 
   async function handleLoad() {
     setLoading(true);
@@ -49,7 +73,7 @@ export function T3ThemeStoreSection({
     try {
       const result = await loadT3StoreCatalog();
       if (!result.ok) {
-        setError(result.error.message);
+        setError(describeStoreLoadError(result.error));
         return;
       }
       setThemes(result.themes);
@@ -58,7 +82,7 @@ export function T3ThemeStoreSection({
         setMessage(`Loaded ${result.themes.length} themes; ${result.skipped} could not be imported.`);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(plainError(err, "Couldn't load the t3code theme store."));
     } finally {
       setLoading(false);
     }
@@ -77,7 +101,10 @@ export function T3ThemeStoreSection({
       void installT3StoreThemeBackground(theme).then((bgResult) => {
         setInstallingId((current) => (current === theme.id ? null : current));
         if (!bgResult.ok) {
-          setError(`Installed ${theme.name}, but there was a problem with its wallpaper: ${bgResult.message}`);
+          setError({
+            text: `Installed ${theme.name}, but its wallpaper couldn't be saved.`,
+            detail: errorDetail(bgResult),
+          });
         }
       });
     }
@@ -135,9 +162,7 @@ export function T3ThemeStoreSection({
       </div>
 
       {error ? (
-        <p role="alert" className="text-[13px] text-destructive">
-          {error}
-        </p>
+        <ErrorNote error={error} className="text-[13px]" />
       ) : null}
       {message ? (
         <p role="status" className="text-[13px] text-muted-foreground">

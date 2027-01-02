@@ -5,6 +5,7 @@ import { cn } from "../../lib/cn";
 import type { PanelActionResult } from "../../lib/supervisorPanel/actions";
 import type { RuleKind, StandingRule } from "../../lib/supervisorPanel/contract";
 import { localized, tr } from "../../mail/app/i18n/language";
+import { ErrorNote } from "../ui/ErrorNote";
 
 interface RuleToggleSpec {
   readonly kind: RuleKind;
@@ -499,9 +500,7 @@ export function SupervisorRulesList({
       </section>
 
       {error ? (
-        <p role="alert" className={cn("text-status-warning", touch ? "px-3.5 text-sm" : "text-xs")}>
-          {error}
-        </p>
+        <ErrorNote error={error} className={cn("text-status-warning", touch ? "px-3.5 text-sm" : "text-xs")} />
       ) : null}
     </div>
   );

@@ -12,6 +12,7 @@ fn receiver_trace_attributes_invalid_assembly() {
                 width: 1,
                 height: 1,
                 is_key_frame: false,
+                screen_idle: false,
                 total_chunks: 0,
                 total_size: 1
             },
@@ -43,6 +44,7 @@ fn receiver_trace_attributes_assembly_timeout_capacity_and_completion() {
                     width: 1,
                     height: 1,
                     is_key_frame: false,
+                    screen_idle: false,
                     total_chunks: 1,
                     total_size: 1,
                 },

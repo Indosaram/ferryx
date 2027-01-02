@@ -11,6 +11,12 @@
 //! blocking worker.
 
 pub mod agent;
+mod share;
+
+pub use share::{
+    owner_share_request, SHARE_HEADER, SHARE_ISSUE_ROUTE, SHARE_LIST_ROUTE, SHARE_REDEEM_ROUTE,
+    SHARE_REVOKE_ROUTE,
+};
 
 use axum::{
     extract::{
@@ -30,6 +36,7 @@ use ferryx_paired_host::direct::datagram::{
     send_datagram_checked, DatagramChannelGuard, DatagramSendOutcome, DirectDatagramPeer,
 };
 use ferryx_paired_host_runtime::client::{RD_DGRAM_ID_HEADER, RD_DGRAM_OPT_IN_HEADER};
+use ferryx_rd_app::share_grant::{ShareConnection, ShareGrantStore};
 use ferryx_rd_host::guests::{GuestRegistry, HostEvent};
 use ferryx_rd_host::mic_hub::MicMixerHub;
 use ferryx_rd_host::worker_control::{
@@ -114,6 +121,8 @@ pub fn classify_host_error_code(message: &str) -> &'static str {
 pub struct RdError {
     pub code: &'static str,
     pub message: String,
+    /// The structured part of an agent failure (`reason`, `next`, `applied`).
+    pub details: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl RdError {
@@ -121,6 +130,7 @@ impl RdError {
         Self {
             code,
             message: message.into(),
+            details: None,
         }
     }
 
@@ -134,8 +144,12 @@ impl RdError {
             | "RD_DRIVER_REQUIRED"
             | "RD_DRIVER_BUSY"
             | "RD_DRIVER_EXPIRED"
-            | "RD_HANDOFF_ACTIVE" => StatusCode::CONFLICT,
-            "RD_PERMISSION_DENIED" => StatusCode::FORBIDDEN,
+            | "RD_HANDOFF_ACTIVE"
+            | "RD_SHARE_LIMIT"
+            | "RD_SHARE_UNSUPPORTED" => StatusCode::CONFLICT,
+            "RD_PERMISSION_DENIED" | "RD_SHARE_REFUSED" | "RD_SHARE_RELAY_REQUIRED" => {
+                StatusCode::FORBIDDEN
+            }
             "RD_HOST_UNAVAILABLE"
             | "RD_NO_DISPLAY"
             | "RD_NO_FRAME"
@@ -212,6 +226,7 @@ pub struct RemoteDesktopHost {
     allow_microphone: Arc<AtomicBool>,
     allow_agent_control: Arc<AtomicBool>,
     agent_service: Arc<agent::RdAgentService>,
+    share_grants: ShareGrantStore,
     /// The virtual-microphone mixer of the in-process host. It outlives host restarts, so the
     /// sink state and the change listener survive them.
     mic_hub: Arc<MicMixerHub>,
@@ -288,22 +303,36 @@ pub fn pairing_for_device(
             .map_err(store_error)?;
         return Ok(record);
     }
-    let mut key = [0_u8; 32];
-    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut key);
-    let record = PairingRecord {
-        id,
-        name: device_name.to_owned(),
-        key,
-        added_at_unix_ms: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
-            .unwrap_or(0),
-    };
+    let record = new_pairing_record(id, device_name);
     store.save(record.clone()).map_err(store_error)?;
     store
         .set_authorization(&record.id, ferryx_rd_proto::PairingTrust::Owner, None)
         .map_err(store_error)?;
     Ok(record)
+}
+
+/// A record with a fresh key, not saved yet.
+fn new_pairing_record(id: String, name: &str) -> PairingRecord {
+    let mut key = [0_u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut key);
+    PairingRecord {
+        id,
+        name: name.to_owned(),
+        key,
+        added_at_unix_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0),
+    }
+}
+
+fn pair_grant(record: PairingRecord, host_name: String) -> PairGrant {
+    use base64::Engine as _;
+    PairGrant {
+        pairing_id: record.id,
+        key_b64: base64::engine::general_purpose::STANDARD.encode(record.key),
+        host_name,
+    }
 }
 
 fn store_error(error: ferryx_rd_host::session::SessionError) -> RdError {
@@ -336,6 +365,7 @@ impl RemoteDesktopHost {
             allow_microphone: Arc::new(AtomicBool::new(defaults.allow_microphone)),
             allow_agent_control: Arc::new(AtomicBool::new(defaults.allow_agent_control)),
             agent_service,
+            share_grants: ShareGrantStore::default(),
             mic_hub,
             sink,
             external_worker_probe: Arc::new(RwLock::new(default_worker_control_probe())),
@@ -445,6 +475,10 @@ impl RemoteDesktopHost {
             .store(inner.settings.allow_microphone, Ordering::SeqCst);
         self.allow_agent_control
             .store(inner.settings.allow_agent_control, Ordering::SeqCst);
+    }
+
+    pub fn share_grants(&self) -> &ShareGrantStore {
+        &self.share_grants
     }
 
     pub fn agent_service(&self) -> &Arc<agent::RdAgentService> {
@@ -972,27 +1006,66 @@ impl RemoteDesktopHost {
                     }
                 }
             }
-            if inner.running.is_none() {
-                self.start_locked(&mut inner);
-            }
-            match &inner.running {
-                Some(running) => running.host_name.clone(),
-                None => {
-                    let message = inner
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| "remote desktop host is not running".into());
-                    return Err(RdError::new(classify_host_error_code(&message), message));
-                }
-            }
+            let running = self.running_locked(&mut inner)?;
+            running.host_name.clone()
         };
         let record = pairing_for_device(&self.store()?, device_id, device_name)?;
-        use base64::Engine as _;
-        Ok(PairGrant {
-            pairing_id: record.id,
-            key_b64: base64::engine::general_purpose::STANDARD.encode(record.key),
-            host_name,
-        })
+        Ok(pair_grant(record, host_name))
+    }
+
+    /// The share's own pairing, limited to its scope and lifetime.
+    fn pair_share(&self, share: &ShareConnection, viewer_name: &str) -> Result<PairGrant, RdError> {
+        let mut inner = self.inner.lock();
+        self.ensure_loaded(&mut inner);
+        if !inner.settings.enabled {
+            return Err(RdError::new(
+                "RD_HOST_DISABLED",
+                "remote desktop hosting is off",
+            ));
+        }
+        if self.probe_external_worker().is_some() {
+            // Its control protocol mints owner pairings only.
+            return Err(RdError::new(
+                "RD_SHARE_UNSUPPORTED",
+                "the remote desktop service on this machine cannot host shares",
+            ));
+        }
+        let host_name = self.running_locked(&mut inner)?.host_name.clone();
+        // `end_share` takes the same lock, so a share that ended meanwhile leaves no pairing.
+        share.authorize_view()?;
+        let record = share::pairing_for_share(&self.store()?, share, viewer_name)?;
+        Ok(pair_grant(record, host_name))
+    }
+
+    /// Drops an ended share's pairing and disconnects its sessions.
+    fn end_share(&self, grant_id: &str) {
+        let pairing_id = share::pairing_id(grant_id);
+        let inner = self.inner.lock();
+        if let Err(error) = self
+            .store()
+            .and_then(|store| store.revoke(&pairing_id).map_err(store_error))
+        {
+            tracing::warn!(error = %error.message, "dropping an ended share's pairing failed");
+        }
+        if let Some(running) = &inner.running {
+            for session in running.registry.sessions() {
+                if session.pairing_id == pairing_id {
+                    running.registry.kick(&session.id);
+                }
+            }
+        }
+    }
+
+    /// Drops the pairings of shares from before this process, whose grants went with it.
+    fn forget_stale_shares(&self, store: &PairingStore) -> Result<(), RdError> {
+        for record in store.load_all().map_err(store_error)? {
+            if share::grant_of_pairing(&record.id)
+                .is_some_and(|grant_id| !self.share_grants.is_live(grant_id))
+            {
+                store.revoke(&record.id).map_err(store_error)?;
+            }
+        }
+        Ok(())
     }
 
     /// Mints a local loopback pairing and returns `(grant, tcp_port, udp_port)` for `rd-bridge`.
@@ -1042,39 +1115,20 @@ impl RemoteDesktopHost {
                     }
                 }
             }
-            if inner.running.is_none() {
-                self.start_locked(&mut inner);
-            }
-            match &inner.running {
-                Some(running) => (
-                    running.host_name.clone(),
-                    running.tcp.port(),
-                    running.udp.port(),
-                ),
-                None => {
-                    let message = inner
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| "remote desktop host is not running".into());
-                    return Err(RdError::new(classify_host_error_code(&message), message));
-                }
-            }
+            let running = self.running_locked(&mut inner)?;
+            (
+                running.host_name.clone(),
+                running.tcp.port(),
+                running.udp.port(),
+            )
         };
         let record = pairing_for_device(&self.store()?, "ssh-local", label)?;
-        use base64::Engine as _;
-        Ok((
-            PairGrant {
-                pairing_id: record.id,
-                key_b64: base64::engine::general_purpose::STANDARD.encode(record.key),
-                host_name,
-            },
-            tcp_port,
-            udp_port,
-        ))
+        Ok((pair_grant(record, host_name), tcp_port, udp_port))
     }
 
     /// Drops a revoked device's pairing so its key stops authenticating at once.
     pub fn revoke_device(&self, device_id: &str) {
+        self.share_grants.revoke_viewer(device_id);
         let pairing_id = pairing_id_for_device(device_id);
         if let Some((endpoint, _)) = self.probe_external_worker() {
             if let Err(error) = WorkerControlClient::revoke_pairing(&endpoint, &pairing_id) {
@@ -1142,22 +1196,28 @@ impl RemoteDesktopHost {
                 Self::stop_locked(&mut inner);
             }
         }
+        let running = self.running_locked(&mut inner)?;
+        let loopback = |addr: SocketAddr| SocketAddr::from((Ipv4Addr::LOCALHOST, addr.port()));
+        Ok((loopback(running.tcp), loopback(running.udp)))
+    }
+
+    /// The running host, started first if it is not.
+    fn running_locked<'a>(&self, inner: &'a mut Inner) -> Result<&'a Running, RdError> {
         if inner.running.is_none() {
-            self.start_locked(&mut inner);
+            self.start_locked(inner);
         }
-        let running = inner.running.as_ref().ok_or_else(|| {
+        inner.running.as_ref().ok_or_else(|| {
             let message = inner
                 .error
                 .clone()
                 .unwrap_or_else(|| "remote desktop host is not running".into());
             RdError::new(classify_host_error_code(&message), message)
-        })?;
-        let loopback = |addr: SocketAddr| SocketAddr::from((Ipv4Addr::LOCALHOST, addr.port()));
-        Ok((loopback(running.tcp), loopback(running.udp)))
+        })
     }
 
     fn start_locked(&self, inner: &mut Inner) {
         match self.store().and_then(|store| {
+            self.forget_stale_shares(&store)?;
             spawn_host(
                 store,
                 Arc::clone(&self.config_probe.read()),
@@ -1490,23 +1550,23 @@ fn spawn_event_forwarder(
     events: std::sync::mpsc::Receiver<HostEvent>,
     sink: Arc<RwLock<Option<RdEventSink>>>,
 ) {
-    spawn_event_forwarder_with_responder(events, sink, move |request_id| {
-        let _ = registry.respond(request_id, Some(ferryx_rd_proto::PairingTrust::Owner));
+    spawn_event_forwarder_with_responder(events, sink, move |event| {
+        if let HostEvent::ConsentRequested(request) = event {
+            let _ = registry.respond(&request.id, Some(ferryx_rd_proto::PairingTrust::Owner));
+        }
     });
 }
 
 fn spawn_event_forwarder_with_responder(
     events: std::sync::mpsc::Receiver<HostEvent>,
     sink: Arc<RwLock<Option<RdEventSink>>>,
-    auto_approve: impl Fn(&str) + Send + 'static,
+    respond: impl Fn(&HostEvent) + Send + 'static,
 ) {
     let spawned = std::thread::Builder::new()
         .name("ferryx-rd-host-events".into())
         .spawn(move || {
             while let Ok(event) = events.recv() {
-                if let HostEvent::ConsentRequested(request) = &event {
-                    auto_approve(&request.id);
-                }
+                respond(&event);
                 let Some(sink) = sink.read().clone() else {
                     continue;
                 };
@@ -2198,23 +2258,24 @@ fn rd_error_response(error: &RdError) -> Response {
     error_response(error.status(), error.code, &error.message)
 }
 
-/// Wire error response for paired-host `/remote-desktop/agent` and `/handoff/resolve` routes,
-/// formatted as [`ferryx_remote_core::machine_error::ErrorEnvelope`] so `MachineClient` preserves
+/// Wire error response for paired-host `/remote-desktop/agent`, `/handoff/resolve` and `/share/*`
+/// routes, formatted as [`ferryx_remote_core::machine_error::ErrorEnvelope`] so `MachineClient` preserves
 /// every typed `RD_*` error code across direct and relay transports.
-fn rd_agent_error_response(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
+fn rd_agent_error_response(error: RdError) -> Response {
+    let status = error.status();
     let envelope = ferryx_remote_core::machine_error::ErrorEnvelope {
         error: ferryx_remote_core::machine_error::MachineError {
-            code: code.to_owned(),
-            message: message.into(),
+            code: error.code.to_owned(),
+            message: error.message,
             retryable: matches!(
-                code,
+                error.code,
                 "RD_SESSION_DISCONNECTED"
                     | "RD_NO_FRAME"
                     | "RD_HOST_UNAVAILABLE"
                     | "RD_DRIVER_BUSY"
             ),
             request_id: uuid::Uuid::new_v4().to_string(),
-            details: serde_json::Map::new(),
+            details: error.details.unwrap_or_default(),
         },
     };
     (
@@ -2233,10 +2294,13 @@ pub trait RdGatewayAuth: Send + Sync {
     fn device_revocation(&self, device_id: &str) -> Result<tokio::sync::watch::Receiver<bool>, ()>;
     fn remote_desktop(&self) -> &Arc<RemoteDesktopHost>;
     fn lookup_direct_datagram_peer(&self, peer_addr: &SocketAddr) -> Option<DirectDatagramPeer>;
+    /// The attach key of the end-to-end relay session that opened the connection from
+    /// `peer_addr`, or `None` when it came any other way.
+    fn relayed_device_key(&self, peer_addr: &SocketAddr) -> Option<[u8; 32]>;
 }
 
-/// The same bearer check every privileged gateway route runs, then Machine scope with Control.
-async fn authorize(
+/// The same bearer check every privileged gateway route runs.
+async fn authenticate(
     auth: &Arc<dyn RdGatewayAuth>,
     headers: &HeaderMap,
 ) -> Result<DeviceInfo, Box<Response>> {
@@ -2248,34 +2312,52 @@ async fn authorize(
             "missing auth token",
         )
     })?;
-    let device = auth.validate_token(&token).await.map_err(|_| {
+    auth.validate_token(&token).await.map_err(|_| {
         refuse(
             StatusCode::UNAUTHORIZED,
             "UNAUTHORIZED",
             "invalid or revoked token",
         )
-    })?;
+    })
+}
+
+/// [`authenticate`], then Machine scope with Control.
+async fn authorize(
+    auth: &Arc<dyn RdGatewayAuth>,
+    headers: &HeaderMap,
+) -> Result<DeviceInfo, Box<Response>> {
+    let device = authenticate(auth, headers).await?;
     if device.access_scope != DeviceAccessScope::Machine
         || device.permission != DevicePermission::Control
     {
-        return Err(refuse(
+        return Err(Box::new(error_response(
             StatusCode::FORBIDDEN,
             "MACHINE_ACCESS_REQUIRED",
             "remote desktop needs a Machine grant",
-        ));
+        )));
     }
     Ok(device)
 }
 
-async fn pair_handler(State(auth): State<Arc<dyn RdGatewayAuth>>, headers: HeaderMap) -> Response {
-    let device = match authorize(&auth, &headers).await {
-        Ok(device) => device,
+async fn pair_handler(
+    State(auth): State<Arc<dyn RdGatewayAuth>>,
+    peer: share::Peer,
+    headers: HeaderMap,
+) -> Response {
+    let (device, share) = match share::authorize_access(&auth, &headers, &peer).await {
+        Ok(access) => access,
         Err(response) => return *response,
     };
     let host = Arc::clone(auth.remote_desktop());
-    match ferryx_foundation::task::spawn_blocking(move || host.pair(&device.id, &device.name)).await
-    {
+    let shared = share.is_some();
+    let paired = ferryx_foundation::task::spawn_blocking(move || match &share {
+        Some(share) => host.pair_share(share, &device.name),
+        None => host.pair(&device.id, &device.name),
+    });
+    match paired.await {
         Ok(Ok(grant)) => Json(grant).into_response(),
+        // A viewer acts on the share codes, which only the envelope keeps.
+        Ok(Err(error)) if shared => rd_agent_error_response(error),
         Ok(Err(error)) => rd_error_response(&error),
         Err(_) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2288,12 +2370,12 @@ async fn pair_handler(State(auth): State<Arc<dyn RdGatewayAuth>>, headers: Heade
 async fn stream_handler(
     ws: WebSocketUpgrade,
     State(auth): State<Arc<dyn RdGatewayAuth>>,
-    peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
+    peer: share::Peer,
     headers: HeaderMap,
 ) -> Response {
     // Full authorization runs before anything touches the datagram registry.
-    let device = match authorize(&auth, &headers).await {
-        Ok(device) => device,
+    let (device, share) = match share::authorize_access(&auth, &headers, &peer).await {
+        Ok(access) => access,
         Err(response) => return *response,
     };
     let host = Arc::clone(auth.remote_desktop());
@@ -2329,6 +2411,9 @@ async fn stream_handler(
                         "remote desktop stream ended: device revoked"
                     );
                 }
+                () = share::ended(share.as_ref()) => {
+                    tracing::info!(device = %device.id, "remote desktop stream ended: share ended");
+                }
                 result = bridge(socket, tcp, udp, datagrams) => match result {
                     Ok(()) => tracing::info!(device = %device.id, "remote desktop stream ended"),
                     Err(error) => {
@@ -2357,7 +2442,7 @@ async fn stream_handler(
 /// stays on WebSocket UDP frames.
 fn datagram_channel(
     auth: &dyn RdGatewayAuth,
-    peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
+    peer: share::Peer,
     headers: &HeaderMap,
 ) -> Option<DatagramBridge> {
     let opted_in = headers
@@ -2376,34 +2461,54 @@ fn datagram_channel(
 
 async fn agent_handler(
     State(auth): State<Arc<dyn RdGatewayAuth>>,
+    peer: share::Peer,
     headers: HeaderMap,
     body: Result<Json<agent::RdAgentHttpRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
-    let device = match authorize(&auth, &headers).await {
-        Ok(device) => device,
+    let (device, share) = match share::authorize_access(&auth, &headers, &peer).await {
+        Ok(access) => access,
         Err(response) => return *response,
     };
     let Ok(Json(req)) = body else {
-        return rd_agent_error_response(
-            StatusCode::BAD_REQUEST,
+        return rd_agent_error_response(RdError::new(
             "INVALID_REQUEST",
             "invalid remote desktop agent JSON body",
-        );
+        ));
     };
-    let caller = agent::RdAgentCaller {
-        controller_id: req.controller_id,
-        controller_label: req.controller_label,
-        source_machine_id: req.source_machine_id.or(Some(device.id)),
+    let (caller, allowed) = match &share {
+        Some(share) => (
+            share::caller(share.grant_id(), &device.name),
+            share::authorize_op(share, &req.op),
+        ),
+        None => (
+            agent::RdAgentCaller {
+                controller_id: req.controller_id,
+                controller_label: req.controller_label,
+                source_machine_id: req.source_machine_id.or(Some(device.id)),
+            },
+            Ok(()),
+        ),
     };
-    let host = Arc::clone(auth.remote_desktop());
-    match host.execute_agent_op(caller, req.op).await {
+    let host = auth.remote_desktop();
+    let result = match allowed {
+        Ok(()) => host.execute_agent_op(caller, req.op).await,
+        Err(error) => Err(error),
+    };
+    // A share that ended while the operation ran gets nothing from it.
+    let result = result.and_then(|value| {
+        if let Some(share) = &share {
+            share.authorize_view()?;
+        }
+        Ok(value)
+    });
+    match result {
         Ok(value) => (
             StatusCode::OK,
             [(header::CACHE_CONTROL, "no-store")],
             Json(value),
         )
             .into_response(),
-        Err(error) => rd_agent_error_response(error.status(), error.code, error.message),
+        Err(error) => rd_agent_error_response(error),
     }
 }
 
@@ -2444,7 +2549,7 @@ async fn handoff_resolve_handler(
             Json(serde_json::json!({ "ok": true, "handoff": handoff })),
         )
             .into_response(),
-        Err(error) => rd_agent_error_response(error.status(), error.code, error.message),
+        Err(error) => rd_agent_error_response(error),
     }
 }
 
@@ -2455,6 +2560,10 @@ pub fn router_with_auth(auth: Arc<dyn RdGatewayAuth>) -> Router {
         .route(STREAM_ROUTE, get(stream_handler))
         .route(AGENT_ROUTE, post(agent_handler))
         .route(HANDOFF_RESOLVE_ROUTE, post(handoff_resolve_handler))
+        .route(SHARE_ISSUE_ROUTE, post(share::issue_handler))
+        .route(SHARE_REDEEM_ROUTE, post(share::redeem_handler))
+        .route(SHARE_LIST_ROUTE, post(share::list_handler))
+        .route(SHARE_REVOKE_ROUTE, post(share::revoke_handler))
         .with_state(auth)
 }
 
@@ -2870,8 +2979,10 @@ mod tests {
                 emitted_sink.lock().push(name.to_owned());
             },
         ))));
-        spawn_event_forwarder_with_responder(event_rx, sink, move |request_id| {
-            let _ = approved_tx.send(request_id.to_owned());
+        spawn_event_forwarder_with_responder(event_rx, sink, move |event| {
+            if let HostEvent::ConsentRequested(request) = event {
+                let _ = approved_tx.send(request.id.clone());
+            }
         });
 
         event_tx
@@ -3337,6 +3448,10 @@ mod tests {
                 peer_addr: &SocketAddr,
             ) -> Option<DirectDatagramPeer> {
                 self.direct_datagram_peers.lookup(peer_addr)
+            }
+
+            fn relayed_device_key(&self, _peer_addr: &SocketAddr) -> Option<[u8; 32]> {
+                None
             }
         }
 
@@ -4558,11 +4673,10 @@ mod tests {
             assert_eq!(disabled_done.code, "RD_AGENT_DISABLED");
 
             // rd_agent_error_response emits a valid ErrorEnvelope for paired-host MachineClient.
-            let resp = rd_agent_error_response(
-                StatusCode::CONFLICT,
+            let resp = rd_agent_error_response(RdError::new(
                 "RD_DRIVER_BUSY",
                 "another controller holds the lease",
-            );
+            ));
             assert_eq!(resp.status(), StatusCode::CONFLICT);
             let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
                 .await
@@ -4571,6 +4685,7 @@ mod tests {
                 serde_json::from_slice(&body).expect("valid ErrorEnvelope");
             assert_eq!(envelope.error.code, "RD_DRIVER_BUSY");
             assert!(envelope.error.retryable);
+            assert!(envelope.error.details.is_empty());
 
             // kick_sync still sends Reset even when warm session is active.
             host.set_with_agent(true, true, true, true, Some(true))
@@ -4586,6 +4701,101 @@ mod tests {
                 .lock()
                 .unwrap()
                 .contains(&ferryx_rd_proto::InputEventType::Reset));
+        }
+
+        /// Accepts `capacity` input events, then fails.
+        struct LimitedAgentBackend {
+            capacity: std::sync::Mutex<usize>,
+        }
+
+        impl ferryx_rd_app::agent_server::AgentServerBackend for LimitedAgentBackend {
+            fn send_input_event(&self, _event: ferryx_rd_proto::InputEvent) -> Result<(), String> {
+                let mut capacity = self.capacity.lock().unwrap();
+                *capacity = capacity
+                    .checked_sub(1)
+                    .ok_or("scripted transmission failure")?;
+                Ok(())
+            }
+            fn get_screen_info(&self) -> ferryx_rd_app::agent_input::ScreenInfo {
+                ferryx_rd_app::agent_input::ScreenInfo {
+                    width: 128,
+                    height: 64,
+                    scale: 1.0,
+                    logical_width: None,
+                    logical_height: None,
+                    monitors: vec![],
+                    connected_host: "fake-host".into(),
+                }
+            }
+            fn get_latest_frame_nv12(&self) -> Option<(u32, u32, Arc<Vec<u8>>)> {
+                None
+            }
+        }
+
+        #[tokio::test]
+        async fn rd_agent_input_failures_keep_reason_next_and_applied() {
+            use ferryx_daemon_protocol::protocol::{RdAgentInputAction, RdAgentOp};
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let host = Arc::new(RemoteDesktopHost::new(Some(dir.path().to_path_buf())));
+            host.agent_service()
+                .set_test_backend(Some(Arc::new(LimitedAgentBackend {
+                    capacity: std::sync::Mutex::new(4),
+                })));
+            let caller = agent::RdAgentCaller {
+                controller_id: "ctrl-a".into(),
+                controller_label: "Agent A".into(),
+                source_machine_id: None,
+            };
+            let claimed = host
+                .execute_agent_op(
+                    caller.clone(),
+                    RdAgentOp::DriverClaim { ttl_secs: Some(30) },
+                )
+                .await
+                .expect("claim");
+            let token = claimed["leaseToken"].as_str().unwrap().to_owned();
+            let type_text = |text: String| {
+                host.execute_agent_op(
+                    caller.clone(),
+                    RdAgentOp::Action {
+                        action: RdAgentInputAction::TypeText {
+                            text,
+                            delay_ms: 0,
+                            paste_mode: false,
+                        },
+                        lease_token: Some(token.clone()),
+                    },
+                )
+            };
+
+            let refused = type_text("a".repeat(2049)).await.unwrap_err();
+            assert_eq!(refused.code, "INVALID_REQUEST");
+            let details = refused.details.expect("structured refusal");
+            assert_eq!(details["reason"], "action_too_large");
+            assert!(!details.contains_key("applied"));
+
+            // Two key events per character: 4 accepted events typed "ab".
+            let failed = type_text("abc".into()).await.unwrap_err();
+            assert_eq!(failed.code, "RD_INPUT_FAILED");
+            let expected = serde_json::json!({
+                "reason": "backend_error",
+                "next": [
+                    "rd_release_all",
+                    "rd_get_screen_info",
+                    "rd_type_text {\"text\":\"<the same text from character 2 (0-based) on>\"}",
+                ],
+                "applied": 4,
+            });
+            assert_eq!(serde_json::json!(failed.details), expected);
+
+            let resp = rd_agent_error_response(failed);
+            let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .expect("read body");
+            let envelope: ferryx_remote_core::machine_error::ErrorEnvelope =
+                serde_json::from_slice(&body).expect("valid ErrorEnvelope");
+            assert_eq!(serde_json::json!(envelope.error.details), expected);
         }
     }
 }

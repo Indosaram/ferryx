@@ -184,7 +184,7 @@ describe("BrowserEngineGroup", () => {
     expect(screen.queryByTestId("browser-engine-progress")).toBeNull();
   });
 
-  it("shows the structured message and code on failure and retry re-runs the install", async () => {
+  it("shows a plain sentence on failure with details behind Details and retry re-runs the install", async () => {
     engine.getBrowserEngineStatus.mockResolvedValue({ state: "notInstalled" });
     engine.installBrowserEngineBundledFirst
       .mockRejectedValueOnce({ code: "IO_ERROR", message: "disk full", details: {} })
@@ -193,9 +193,13 @@ describe("BrowserEngineGroup", () => {
     const action = await screen.findByTestId("browser-engine-action");
     await vi.waitFor(() => expect(action).toBeEnabled());
     fireEvent.click(action);
-    expect(await screen.findByRole("alert")).toBeInTheDocument();
-    expect(screen.getByTestId("browser-engine-error-message")).toHaveTextContent("disk full");
-    expect(screen.getByTestId("browser-engine-error-code")).toHaveTextContent("IO_ERROR");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toBeInTheDocument();
+    expect(screen.getByTestId("browser-engine-error-message").querySelector("span")).toHaveTextContent(
+      "Couldn't write the engine to disk.",
+    );
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("IO_ERROR: disk full");
+    expect(screen.queryByTestId("browser-engine-error-code")).toBeNull();
     expect(state()).toBe("notInstalled");
     fireEvent.click(screen.getByTestId("browser-engine-retry"));
     await vi.waitFor(() => expect(state()).toBe("installed"));
@@ -210,8 +214,9 @@ describe("BrowserEngineGroup", () => {
     const action = await screen.findByTestId("browser-engine-action");
     await vi.waitFor(() => expect(action).toBeEnabled());
     fireEvent.click(action);
-    expect(await screen.findByTestId("browser-engine-error-message")).not.toHaveTextContent(/^\s*$/);
-    expect(screen.getByTestId("browser-engine-error-code")).toHaveTextContent("UNSUPPORTED_CAPABILITY");
+    const msg = await screen.findByTestId("browser-engine-error-message");
+    expect(msg.querySelector("span")).toHaveTextContent("No engine is published for this platform yet.");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("UNSUPPORTED_CAPABILITY");
   });
 
   it("names a typed install failure and retries it", async () => {

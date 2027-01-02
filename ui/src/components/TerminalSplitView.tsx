@@ -57,7 +57,8 @@ import { isMacShortcutPlatform, shortcutLabel } from "../lib/shortcuts";
 import { openContextMenu, type NativeMenuEntry } from "../lib/contextMenu";
 import { createFileTabMenuHandlers } from "../lib/fileTabPaths";
 import { getFilePreview } from "../lib/filePreviewTabRegistry";
-import { revealPath, toIpcError } from "../lib/tauri";
+import { revealPath } from "../lib/tauri";
+import { plainError } from "../lib/userFacingError";
 import {
   containsLeaf,
   isRedundantSplit as isRedundantPaneSplit,
@@ -2205,15 +2206,25 @@ const PaneLeafView = React.memo(function PaneLeafView({
         }
         // The pane keeps its original process: surface the failure as a toast with Retry instead
         // of closing the pane or overlaying a top strip.
-        const ipcError = toIpcError(error);
-        const message = ipcError.message.trim() || ipcError.code;
-        toast.error(message, {
+        const { text, detail } = plainError(
+          error,
+          "Couldn't restart the terminal.",
+        );
+        toast.error(text, {
           id: toastId,
           duration: Infinity,
           action: {
             label: "Retry",
             onClick: () => runRestartRef.current(),
           },
+          ...(detail
+            ? {
+                cancel: {
+                  label: "Copy details",
+                  onClick: () => void copyTextToClipboard(detail),
+                },
+              }
+            : {}),
         });
       },
     ).finally(() => {
@@ -2307,6 +2318,10 @@ const PaneLeafView = React.memo(function PaneLeafView({
       : isRemotePane
         ? onOpenNewShell
         : (onReconnectLocalSession ?? onOpenNewShell);
+  // Runs on a timer, so only the handlers that look for the pane's own session: the others start one.
+  const onAutoReconnect = isPairedPane || isRemotePane
+    ? remoteTargetOwned ? (isPairedPane ? onReconnectPairedSession : onReconnectSshSession) : undefined
+    : onReconnectLocalSession;
   const retryChatBinding = () => {
     // Only a pane whose spawn or reconnect failed is restarted; a slow one just gets a new wait.
     if (chatSpawnFailed && session) void onReconnect?.(session.id);
@@ -2363,8 +2378,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
         leafRef.current = node;
       }}
       className={`relative flex h-full w-full min-h-0 min-w-0 flex-col overflow-hidden bg-terminal ${
-        droppable.isOver ? "ring-2 ring-primary/80 ring-inset" : ""
-      } ${isOnlyLeaf ? "" : `border ${isActive ? "border-primary/60" : "border-transparent"}`}`}
+        droppable.isOver ? "ring-2 ring-primary/80 ring-inset" : ""} ${isOnlyLeaf ? "" : `border ${isActive ? "border-primary/60" : "border-transparent"}`}`}
       data-testid="pane-leaf"
       data-pane-focused={!isOnlyLeaf && isActive ? "true" : undefined}
       data-shortcut-scope-active={isActive && !showsDropFeedback}
@@ -2457,8 +2471,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
             className={`absolute inset-x-0 top-0 z-30 flex h-5 items-center justify-between overflow-visible border-b border-border/30 bg-background/85 px-2 text-[11px] text-muted-foreground transition-opacity duration-150 select-none cursor-grab touch-none active:cursor-grabbing ${
               hasPermanentToolbar || isHoveredTop || isFocusedWithin
                 ? "pointer-events-auto opacity-100"
-                : "pointer-events-none opacity-0"
-            } ${draggable.isDragging ? "opacity-30" : ""}`}
+                : "pointer-events-none opacity-0"} ${draggable.isDragging ? "opacity-30" : ""}`}
             data-testid="pane-toolbar"
             data-dnd-type="pane"
             onPointerDown={(event) => {
@@ -2709,6 +2722,7 @@ const PaneLeafView = React.memo(function PaneLeafView({
                         searchOpen={searchOpen && !chatShown}
                         onCloseSearch={onCloseSearch}
                         onReconnect={onReconnect}
+                        onAutoReconnect={onAutoReconnect}
                         onRefreshSessionIdentity={onRefreshSessionIdentity}
                         onOpenNewShell={onOpenNewShell}
                         onBackendSessionUnavailable={onBackendSessionUnavailable}
@@ -3363,15 +3377,13 @@ function PaneResizeDivider({
       onPointerDown={handlePointerDown}
       onLostPointerCapture={handleLostPointerCapture}
       className={`no-drag relative z-20 shrink-0 touch-none ${
-        isHorizontal ? "w-px cursor-col-resize" : "h-px cursor-row-resize"
-      }`}
+        isHorizontal ? "w-px cursor-col-resize" : "h-px cursor-row-resize"}`}
       style={{ backgroundColor: "var(--terminal-divider)" }}
     >
       <span
         data-divider-hit-area="true"
         className={`absolute z-10 ${
-          isHorizontal ? "-inset-x-1 inset-y-0 cursor-col-resize" : "-inset-y-1 inset-x-0 cursor-row-resize"
-        }`}
+          isHorizontal ? "-inset-x-1 inset-y-0 cursor-col-resize" : "-inset-y-1 inset-x-0 cursor-row-resize"}`}
       />
     </div>
   );

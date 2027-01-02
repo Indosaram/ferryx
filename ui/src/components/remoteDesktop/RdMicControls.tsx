@@ -27,14 +27,20 @@ const REASON_TEXT: Record<RdMicReason, string> = {
 };
 
 /** Windows keeps refusing a running program after the user allows it. */
-const WINDOWS_PERMISSION_DENIED_TEXT =
-  "Ferryx may not use this computer's microphone. Allow it in your system privacy settings, then restart Ferryx.";
+function windowsPermissionDeniedText(): string {
+  return "Ferryx may not use this computer's microphone. Allow it in your system privacy settings, then restart Ferryx.";
+}
 
 /** Reasons only the host can clear: the switch does nothing while one of them holds. */
 const BLOCKING: readonly RdMicReason[] = ["peer_unsupported", "not_granted", "not_installed", "needs_update", "host_unsupported"];
 
-const NOT_REACHING_TEXT = "Microphone is on, but the host has not confirmed any audio yet";
-const NOT_READY_TEXT = "The microphone is not ready yet.";
+function notReachingText(): string {
+  return "Microphone is on, but the host has not confirmed any audio yet";
+}
+
+function notReadyText(): string {
+  return "The microphone is not ready yet.";
+}
 /** Quietest input the level ring still shows. */
 const LEVEL_FLOOR_DB = -60;
 
@@ -57,16 +63,20 @@ function writeMicDevice(name: string): void {
 
 /** A switched-on microphone that fails stays on while the backend retries it. */
 function reasonText(state: RdMicState, reason: RdMicReason): string {
-  const text = reason === "permission_denied" && getHostPlatform() === "windows" ? WINDOWS_PERMISSION_DENIED_TEXT : REASON_TEXT[reason];
-  return state.enabled ? `Microphone is on but not working. ${text} Select the microphone button to turn it off.` : text;
+  const text = reason === "permission_denied" && getHostPlatform() === "windows" ? windowsPermissionDeniedText() : REASON_TEXT[reason];
+  return state.enabled
+    ? `Microphone is on but not working. ${text} Select the microphone button to turn it off.`
+    : text;
 }
 
 function describe(state: RdMicState | null): string {
-  if (!state) return NOT_READY_TEXT;
+  if (!state) return notReadyText();
   if (state.reason) return reasonText(state, state.reason);
   if (!state.enabled) return "Turn on microphone";
-  if (!state.reachingHost) return NOT_REACHING_TEXT;
-  return state.latencyMs === null ? "Microphone is live" : `Microphone is live, ${Math.round(state.latencyMs)} ms`;
+  if (!state.reachingHost) return notReachingText();
+  return state.latencyMs === null
+    ? "Microphone is live"
+    : `Microphone is live, ${Math.round(state.latencyMs)} ms`;
 }
 
 type RdMicButtonProps = {
@@ -93,7 +103,7 @@ export function RdMicButton({ rdSessionId, connected, className, onError, afterC
   // Live is what the host confirms, not what this side sends.
   const live = on && (state?.reachingHost ?? false);
   const level = live && state?.levelDb != null ? Math.min(1, Math.max(0, 1 - state.levelDb / LEVEL_FLOOR_DB)) : null;
-  const text = connected ? describe(state) : NOT_READY_TEXT;
+  const text = connected ? describe(state) : notReadyText();
   // On, off and failing differ by glyph, so none of them relies on colour or a level reading.
   const look = blocked ? "blocked" : failing ? "failing" : enabled ? "on" : "off";
   const Icon = failing ? TriangleAlert : enabled && !blocked ? Mic : MicOff;
@@ -149,7 +159,11 @@ export function RdMicIndicator({ rdSessionId, connected, testId }: { rdSessionId
   if (!connected || !state?.enabled || (state.reason !== null && BLOCKING.includes(state.reason))) return null;
   const failing = state.reason !== null;
   const live = !failing && state.reachingHost;
-  const text = failing ? "Microphone is on but not working" : live ? "Microphone is live" : NOT_REACHING_TEXT;
+  const text = failing
+    ? "Microphone is on but not working"
+    : live
+      ? "Microphone is live"
+      : notReachingText();
   const Icon = failing ? TriangleAlert : Mic;
   return (
     <span

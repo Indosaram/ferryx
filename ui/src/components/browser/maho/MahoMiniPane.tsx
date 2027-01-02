@@ -20,7 +20,7 @@
 // hands the native surface over without a reload.
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
-import { ArrowUpRight, Check, ChevronDown, ChevronUp, Globe, Link, X } from "lucide-react";
+import { ArrowUpRight, Check, ChevronDown, ChevronUp, Link, X } from "lucide-react";
 
 import {
   browserStore,
@@ -53,10 +53,10 @@ import {
 import { shortHost } from "../../../lib/registrableDomain";
 import { isMacShortcutPlatform } from "../../../lib/shortcuts";
 import type { BrowserTab } from "../../../lib/types";
+import type { ThemeAppearance } from "../../../lib/themePalettes";
 import { BrowserPane } from "../../BrowserPane";
+import { MahoSpaceIdentity } from "./MahoSpaceIdentity";
 import { displayHost } from "./mahoBrowserTabActions";
-import { spacePaletteStyle, type MahoScheme } from "./mahoSpacePalette";
-import { useMahoThemeBase } from "./mahoThemeBase";
 import { reportMahoActionFailure } from "./browserModeShortcutEvent";
 import "./maho.css";
 import "./surfaces/mini-media.css";
@@ -112,8 +112,8 @@ function isMiniEscapeIgnored(event: KeyboardEvent, composing: boolean): boolean 
 
 export type MahoMiniPaneProps = {
   store?: BrowserStore;
-  /** The app's resolved light/dark scheme; the card's Space palette follows it. */
-  scheme: MahoScheme;
+  /** The app's resolved light/dark appearance (kept for caller compatibility). */
+  scheme: ThemeAppearance;
   /** Host visibility; a hidden host keeps the session alive but hides the native page. */
   visible?: boolean;
   /** Space the promote button targets. The dropdown overrides it until the user picks again. */
@@ -472,18 +472,14 @@ export function MahoMiniPane({
     );
   }, [miniTab?.url, onCopyUrl]);
 
-  const themeBase = useMahoThemeBase(scheme);
-
   if (!miniBrowserId || !miniTab) return null;
 
   const host = shortHost(miniTab.url, displayHost(miniTab.url));
-  const paletteStyle = spacePaletteStyle((chosenSpace ?? spaces[0])?.color ?? "#6C8CFF", scheme, themeBase);
   // Peek's card presentation: docked to the canvas edge until the user drags it elsewhere. The
   // dock offsets are inline (not CSS) so the card's place is readable from the DOM, which is what
   // the card's own tests and the floating-overlay host both rely on. Physical `right`/`left` are
   // used because the app draws no RTL surface, and they are the properties every engine renders.
   const cardStyle: CSSProperties = {
-    ...(paletteStyle as unknown as CSSProperties),
     position: "fixed",
     width: `${renderedWidth}px`,
     height: compact ? "auto" : `${renderedHeight}px`,
@@ -502,7 +498,9 @@ export function MahoMiniPane({
     <section
       ref={cardRef}
       className="maho-mini-pane maho-mini-card flex min-h-0 flex-col overflow-hidden"
+      data-slot="popover-popup"
       data-maho-space={chosenSpace?.id ?? ""}
+      data-maho-scheme={scheme}
       data-testid="maho-mini-pane"
       data-presentation="peek"
       data-docked={docked ? "true" : "false"}
@@ -529,7 +527,7 @@ export function MahoMiniPane({
           data-testid="maho-mini-space-chip"
           title={`Space: ${chosenSpace?.name ?? ""}`}
         >
-          <Globe className="size-3.5 shrink-0" style={{ color: chosenSpace?.color }} aria-hidden="true" />
+          <MahoSpaceIdentity icon={chosenSpace?.icon} fallback="Globe" />
           <span className="maho-mini-space-name truncate">{chosenSpace?.name ?? "Space"}</span>
         </span>
         <input

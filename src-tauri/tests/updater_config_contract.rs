@@ -78,6 +78,30 @@ fn default_capability_grants_updater_commands() {
 }
 
 #[test]
+fn default_capability_grants_window_destroy_to_close_guard_webviews() {
+    let capability: Value =
+        serde_json::from_str(DEFAULT_CAPABILITY).expect("parse capabilities/default.json");
+    let webviews = capability["webviews"]
+        .as_array()
+        .expect("capabilities/default.json must list webviews");
+    for label in ["main", "ws-*"] {
+        assert!(
+            webviews.iter().any(|value| value == label),
+            "capabilities/default.json must cover {label}, got {webviews:?}"
+        );
+    }
+    let permissions = capability["permissions"]
+        .as_array()
+        .expect("capabilities/default.json must list permissions");
+    assert!(
+        permissions
+            .iter()
+            .any(|value| value == "core:window:allow-destroy"),
+        "close-guard windows (main, ws-*) need core:window:allow-destroy so window close completes after flushing guards, got {permissions:?}"
+    );
+}
+
+#[test]
 fn updater_plugin_is_a_dependency_and_is_registered() {
     assert!(
         CARGO_MANIFEST.contains("tauri-plugin-updater"),

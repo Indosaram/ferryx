@@ -11,7 +11,7 @@ import net from 'node:net';
 import { reserveFreePort, waitUntil } from '../browser-vault-everywhere/cluster.mjs';
 import { serveFront } from '../supervisor-f3/web-front.mjs';
 import { Desktop, NATIVE_STAND_INS, PAGE_RECORD, Phone } from './clients.mjs';
-import { desktopDifferences, documentTabs, leavesOf, lostWork, phoneDifferences, sessionsWithSeveralLeaves } from './compare.mjs';
+import { desktopDifferences, documentTabs, lastPromptLine, leavesOf, lostWork, phoneDifferences, sessionsWithSeveralLeaves } from './compare.mjs';
 import { outsideConnections, processesOf, serveGate } from './processes.mjs';
 
 const EMAIL = 'all-device-sync@qa.invalid';
@@ -20,6 +20,8 @@ const LOCAL_LIMIT_MS = 2_000;
 const PAIRED_LIMIT_MS = 5_000;
 /** How long a client may take to bring a session on screen and show what it printed. */
 const CONTENT_LIMIT_MS = 15_000;
+/** How long a prompt line has to stay as it is before two desktops are compared by it. */
+const PROMPT_REST_MS = 1_500;
 /** What a pane writes where output is missing (GAP_SEAM_TEXT). */
 const MISSED_OUTPUT = '[Ferryx: output stream gap';
 /** An empty pane is its background and a cursor; text has the shades of its letters as well. */
@@ -422,6 +424,54 @@ export async function scenario({ cluster, plan, options, report }) {
     for (const client of clients.filter((candidate) => candidate.shows === key && !candidate.offline)) await client.screenshot(`content-${step.replace(/[^a-z0-9]+/gi, '-').toLowerCase()}-${key.replace(':', '-')}`);
     for (const client of clients.filter((candidate) => candidate instanceof Phone)) await client.record();
     log(`${step}: content of ${key}: ${rows.filter((row) => !row.after || row.ms === null).map((row) => `${row.client} ${row.ms} ms${row.tookOver ? ' taken over' : ''}${row.colors === undefined ? '' : ` ${row.colors} colors`}`).join(', ')}`);
+    await compareLastPromptLines(step, key);
+  };
+  /**
+   * The whole last prompt line of each terminal of a worktree: a phone takes the terminal, which
+   * wraps a long prompt, and desktop B, which takes it back, shows what desktop A does.
+   */
+  const compareLastPromptLines = async (step, key) => {
+    const [owner, paired] = ['a', 'b'].map((role) => clients.find((client) => client instanceof Desktop
+      && client.machine.role === role && client.shows === key && !client.offline && judged(client)));
+    if (!owner || !paired) return;
+    const phone = clients.find((client) => client instanceof Phone && client.shows === key && !client.offline);
+    for (const tab of (await document(key)).tabs) {
+      for (const { leafId, backendSessionId } of leavesOf(tab.paneTree).filter((leaf) => leaf.backendSessionId)) {
+        const row = { step, session: backendSessionId };
+        (report.promptLines ??= []).push(row);
+        let lines = [];
+        let since = Date.now();
+        try {
+          await owner.selectTab(tab.id);
+          await paired.selectTab(tab.id);
+          if (phone) {
+            await phone.openSession(backendSessionId);
+            // The phone holds it once desktop B says so; until then it may have to ask more than once.
+            await paired.until('the terminal lent to the phone', async () => {
+              await phone.takeOver();
+              return paired.find(`[data-leaf-id="${leafId}"] [data-testid="terminal-pane-overlay"] button`, 'Use here');
+            }, CONTENT_LIMIT_MS);
+            await phone.until('the prompt on the phone', async () => (await phone.screenText()).includes('#'), CONTENT_LIMIT_MS);
+          }
+          // The shell draws its prompt again once the take-over changed the size, and nothing announces it.
+          await paired.until('prompt lines at rest', async () => {
+            await paired.takeOver(leafId);
+            const now = await Promise.all([owner, paired].map(async (client) => lastPromptLine((await client.paneContent(leafId)).text)));
+            if (JSON.stringify(now) !== JSON.stringify(lines)) [lines, since] = [now, Date.now()];
+            return now.every(Boolean) && Date.now() - since >= PROMPT_REST_MS;
+          }, CONTENT_LIMIT_MS);
+          Object.assign(row, { owner: lines[0], paired: lines[1] });
+          if (lines[0] === lines[1]) continue;
+          throw new Error(`desktop-a shows ${JSON.stringify(lines[0])}, desktop-b ${JSON.stringify(lines[1])}`);
+        } catch (error) {
+          report.failures.push(`${step}: last prompt line of session ${backendSessionId} of ${key}: ${error.message}`);
+          log(`FAIL ${report.failures.at(-1)}`);
+          await paired.screenshot(`prompt-${backendSessionId}`);
+          await owner.screenshot(`prompt-${backendSessionId}`);
+          await phone?.screenshot(`prompt-${backendSessionId}`);
+        }
+      }
+    }
   };
   /**
    * Every client that shows a worktree reaches the last of the numbered lines a session printed, and
@@ -897,6 +947,44 @@ export async function scenario({ cluster, plan, options, report }) {
       await compareContent('step 7', key);
     }
     if (!desktopA.old && await desktopA.callsOffline()) report.failures.push(`step 7: desktop A calls machine B offline ${Date.now() - restored} ms after it returned`);
+
+    // An older build is promised no more than that nothing is lost, which the steps above ask of it.
+    if (mixed) return;
+    // Moving a pane, reordering and pinning; a phone lists its sessions and offers none of the three.
+    const key = 'wt:third';
+    await Promise.all([desktopA, desktopB2, phone1, phone2].map((client) => open(client, key)));
+    const tabsNow = async () => (await document(key)).tabs;
+    const split = (await tabsNow()).find((tab) => leavesOf(tab.paneTree).length === 2);
+    const [{ sessions: panes }] = documentTabs({ tabs: [split] });
+    const sessionsIn = (docs, id) => documentTabs(docs[key]).find((tab) => tab.id === id)?.sessions ?? [];
+
+    await desktopA.selectTab(split.id);
+    const detached = await desktopA.detachPane();
+    await compare('step 8: desktop A moves a pane into a tab of its own', desktopA.tappedAt, (docs) => sessionsIn(docs, split.id).length === 1 && sessionsIn(docs, detached).length === 1);
+    await desktopB2.selectTab(split.id);
+    const [staying] = leavesOf((await tabsNow()).find((tab) => tab.id === split.id).paneTree);
+    // The tab goes with the move; its session does not.
+    closed.add(detached);
+    await desktopB2.dragTab(detached, `[data-testid="pane-leaf"][data-leaf-id="${staying.leafId}"]`, 0.93);
+    await compare('step 8: desktop B moves that pane back beside the other', desktopB2.tappedAt, (docs) => !has(key, detached)(docs) && panes.every((id) => sessionsIn(docs, split.id).includes(id)));
+
+    // The first tab to the end by desktop A, then the last one to the front by desktop B.
+    for (const [desktop, name, from, to] of [[desktopA, 'A', 0, -1], [desktopB2, 'B', -1, 0]]) {
+      const before = (await desktop.tabs()).map((tab) => tab.id);
+      await desktop.dragTab(before.at(from), `[role="tab"][data-tab-dnd-id="${before.at(to)}"]`, 0.5);
+      const { value: order } = await desktop.until('another order of the tabs', async () => {
+        const now = JSON.stringify((await desktop.tabs()).map((tab) => tab.id));
+        return now !== JSON.stringify(before) && now;
+      });
+      await compare(`step 9: desktop ${name} reorders the tabs`, desktop.tappedAt, (docs) => JSON.stringify(docs[key].tabs.map((tab) => tab.id)) === order);
+    }
+
+    for (const [desktop, name] of [[desktopA, 'A'], [desktopB2, 'B']]) {
+      const { id } = (await tabsNow()).find((tab) => !tab.pinned);
+      await desktop.pinTab(id);
+      await compare(`step 10: desktop ${name} pins a tab`, desktop.tappedAt, (docs) => docs[key].tabs.some((tab) => tab.id === id && tab.pinned));
+    }
+    await compareContent('after steps 8 to 10', key);
   } catch (error) {
     for (const client of clients) await client.dump('error');
     // What each desktop had saved and which machines its daemon saw, to tell the app from the network.

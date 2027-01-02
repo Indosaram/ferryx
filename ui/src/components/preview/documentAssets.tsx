@@ -7,13 +7,13 @@ import { ImageOff } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import {
-  assetFailureReason,
   classifyAssetReference,
   createAssetLoader,
   type AssetLoader,
   type ReadAsset,
 } from "../../lib/previewAssets";
 import { previewAnchorId } from "../../lib/previewMarkdown";
+import { userFacingError } from "../../lib/userFacingError";
 
 /** Keeps references as written: every one is classified before it reaches the DOM. */
 export function keepDocumentUrl(url: string): string {
@@ -65,7 +65,7 @@ export function DocumentImage({
     let alive = true;
     loader.url([src]).then(
       (url) => alive && setState({ src, loader, url }),
-      (error: unknown) => alive && setState({ src, loader, failure: assetFailureReason(error) }),
+      (error: unknown) => alive && setState({ src, loader, failure: userFacingError(error) }),
     );
     return () => {
       alive = false;
@@ -83,12 +83,12 @@ export function DocumentImage({
         loading="lazy"
         decoding="async"
         referrerPolicy="no-referrer"
-        onError={() => setState({ src, loader, failure: "the image could not be decoded or loaded" })}
+        onError={() => setState({ src, loader, failure: "The image couldn't be loaded." })}
         className="my-2 inline-block h-auto max-w-full"
       />
     );
   }
-  const failure = current.failure ?? (kind === "local" || direct ? undefined : "unsupported address");
+  const failure = current.failure ?? (kind === "local" || direct ? undefined : "Unsupported image address.");
   return (
     <span
       ref={placeholder}
