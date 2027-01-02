@@ -6,7 +6,7 @@ import { strings } from "../../strings";
 import type { Computer } from "./computer";
 import { DeleteWorktreeSheet } from "./DeleteWorktreeSheet";
 
-let currentComputer: Computer | null = null;
+let mockComputer: Computer | null = null;
 const mockSay = jest.fn<void, [string, { label: string; onPress: () => void }?]>();
 const mockRestoreWorktree = jest.fn<Promise<boolean>, [Computer, string, string]>();
 const mockReadPreview = jest.fn<Promise<{ dirty: number; open: readonly string[]; supervisorWork: boolean; branchMerged: boolean } | null>, unknown[]>();
@@ -32,7 +32,7 @@ jest.mock("../../ui", () => {
 jest.mock("./WorktreesProvider", () => ({
   useFleetState: () => ({ sections: [{ key: "account:studio", name: "studio", capabilities: [] }] }),
   useWorktrees: () => ({
-    fleet: { computer: () => currentComputer },
+    fleet: { computer: () => mockComputer },
     messages: { say: mockSay },
   }),
 }));
@@ -68,7 +68,7 @@ beforeEach(() => {
 test("restore looks up the current computer from fleet instead of using the stale instance", async () => {
   const firstComputer = { machineId: "studio-1" } as unknown as Computer;
   const secondComputer = { machineId: "studio-2" } as unknown as Computer;
-  currentComputer = firstComputer;
+  mockComputer = firstComputer;
 
   const navigation = {
     goBack: jest.fn(),
@@ -81,20 +81,20 @@ test("restore looks up the current computer from fleet instead of using the stal
     params: { machine: "account:studio", worktree: "w:app/feature" },
   } as unknown as Props["route"];
 
-  const { getByTestId } = render(<DeleteWorktreeSheet navigation={navigation} route={route} />);
+  const { getByTestId } = await render(<DeleteWorktreeSheet navigation={navigation} route={route} />);
   await act(async () => {
     await settle();
   });
 
   await act(async () => {
-    fireEvent.press(getByTestId("confirm-delete"));
+    await fireEvent.press(getByTestId("confirm-delete"));
     await settle();
   });
 
   const action = mockSay.mock.calls[0]?.[1];
   expect(action).toBeDefined();
 
-  currentComputer = secondComputer;
+  mockComputer = secondComputer;
   await act(async () => {
     action?.onPress();
     await settle();
@@ -102,7 +102,7 @@ test("restore looks up the current computer from fleet instead of using the stal
   expect(mockRestoreWorktree).toHaveBeenCalledWith(secondComputer, "ws-1", "rcpt-1");
 
   mockRestoreWorktree.mockClear();
-  currentComputer = null;
+  mockComputer = null;
   await act(async () => {
     action?.onPress();
     await settle();

@@ -1,6 +1,6 @@
 import { useNavigation } from "@react-navigation/native";
 import * as Clipboard from "expo-clipboard";
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { Alert, Linking } from "react-native";
 
 import { strings } from "../../strings";
@@ -22,10 +22,22 @@ export function useWorktreeActions() {
   const navigation = useNavigation<WorktreeNavigation>();
   const { data } = useAccount();
   const wide = useWide();
+  const openToken = useRef(0);
+  useEffect(() => {
+    const cancel = () => {
+      openToken.current += 1;
+    };
+    const unsubscribe = navigation.addListener("blur", cancel);
+    return () => {
+      unsubscribe();
+      cancel();
+    };
+  }, [navigation]);
   return useMemo(() => {
     const say = strings.worktrees;
     const show = (target: SessionTarget | null) => {
       if (!target) return;
+      openToken.current += 1;
       // Goes back to the home that is open. Not `popTo`: the sheet that asked may be closed by now.
       if (wide) navigation.navigate("Home", { session: target }, { pop: true });
       else navigation.navigate("Session", target);
@@ -42,11 +54,15 @@ export function useWorktreeActions() {
       },
       show,
       async open(place: Place) {
-        show(await opener.open(place));
+        const token = ++openToken.current;
+        const target = await opener.open(place);
+        if (openToken.current === token) show(target);
       },
       openSession: (place: Place, session: SessionEntry, title: string) => show(targetOf(place, session, title)),
       async start(place: Place, agent: string | null) {
-        show(await opener.start(place, agent));
+        const token = ++openToken.current;
+        const target = await opener.start(place, agent);
+        if (openToken.current === token) show(target);
       },
       sessions: ({ section, node }: Place) => navigation.navigate("Sessions", { machine: section.key, worktree: node.key }),
       lane({ section: { machineId }, node, label }: Place, action: LaneAction) {

@@ -42,6 +42,7 @@ export type RowProps = {
 
 /** One line of a list. With large text its trailing part moves below the title instead of squeezing it. */
 export function Row({ menu, choices, ...props }: RowProps) {
+  if (props.disabled) return <RowBody {...props} />;
   if (choices) return <Menu actions={choices}>{open => <RowBody {...props} onPress={open ?? undefined} inMenu={!open} />}</Menu>;
   if (!menu) return <RowBody {...props} />;
   return (

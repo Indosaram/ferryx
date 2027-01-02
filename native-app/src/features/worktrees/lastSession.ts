@@ -33,6 +33,7 @@ export function createLastSession({ continuity, network, stored, say }: LastSess
     const known = fromPointer(state.pointer);
     if (!known || same(known, last)) return;
     last = known;
+    stored.setLastTarget(known);
     for (const listener of [...listeners]) listener();
   });
   void reader.read();

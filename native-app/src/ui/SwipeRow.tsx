@@ -30,14 +30,15 @@ const WIDTH = 80;
 export function SwipeRow({ id, leading = [], trailing = [], children }: SwipeRowProps) {
   const { colors } = useTheme();
   const row = useRef<SwipeableMethods>(null);
+  const hasActions = leading.length > 0 || trailing.length > 0;
   useEffect(() => {
     const mine = row.current;
     return () => {
       mine?.reset();
       if (opened === mine) opened = null;
     };
-  }, [id]);
-  if (leading.length === 0 && trailing.length === 0) return children;
+  }, [id, hasActions]);
+  if (!hasActions) return children;
   const buttons = (actions: readonly SwipeAction[]) => (
     <View style={styles.actions}>
       {actions.map(({ label, icon, destructive = false, onPress }) => {

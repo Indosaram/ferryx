@@ -27,7 +27,7 @@ export async function createWorktree({ computer, name, workspaceId, slug, reques
   } catch (error) {
     console.warn("A worktree was not created", faultOf(error).code);
     await computer.refresh();
-    if (!answered(error)) return { ok: false, message: say.unreachable(name) };
+    if (!answered(error) || error.code === "OPERATION_OUTCOME_UNKNOWN" || error.status === 408 || error.status >= 500) return { ok: false, message: say.unreachable(name) };
     return { ok: false, message: error.status === 409 ? say.exists(slug) : say.failed };
   }
 }

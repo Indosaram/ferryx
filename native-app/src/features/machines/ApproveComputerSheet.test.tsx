@@ -1,4 +1,4 @@
-import { act, render } from "@testing-library/react-native";
+import { act, fireEvent, render } from "@testing-library/react-native";
 import type { ComponentProps } from "react";
 
 import { deferred, settle } from "../../connection/testing/fakes";
@@ -28,7 +28,7 @@ jest.mock("../../ui", () => {
 jest.mock("../account/AccountProvider", () => ({
   useAccount: () => ({
     service: { approve: mockApprove, deny: mockDeny },
-    session: () => ({ token: "tok", origin: "[https://example.test](https://example.test)" }),
+    session: () => ({ token: "tok", origin: "https://example.test" }),
     refused: mockRefused,
   }),
 }));
@@ -68,13 +68,12 @@ test("rapid taps on Approve and Deny before re-render only send one request", as
   mockApprove.mockReturnValue(pending.promise);
   mockDeny.mockResolvedValue(undefined);
   const { navigation, route, popTo } = makeProps();
-  const { getByTestId } = render(<ApproveComputerSheet navigation={navigation} route={route} />);
-  const onApprove = getByTestId("approve").props.onPress as () => void;
-  const onDeny = getByTestId("deny").props.onPress as () => void;
+  const { getByTestId } = await render(<ApproveComputerSheet navigation={navigation} route={route} />);
+  const approve = getByTestId("approve");
+  const deny = getByTestId("deny");
 
   await act(async () => {
-    onApprove();
-    onDeny();
+    await Promise.all([fireEvent.press(approve), fireEvent.press(deny)]);
   });
 
   expect(mockApprove).toHaveBeenCalledTimes(1);
