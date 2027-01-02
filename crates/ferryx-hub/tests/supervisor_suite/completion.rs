@@ -1116,8 +1116,9 @@ async fn a_correction_needing_a_withheld_operation_waits_for_the_owner() {
 /// in the order they were written.
 pub(super) async fn reports_of(pool: &SqlitePool, goal_id: &str) -> Vec<String> {
     let rt = ferryx_hub::supervisor::SupervisorRuntime::of_test_thread();
-    let soon = Utc::now().timestamp_millis() + 1_000;
-    deliver_due(pool, &rt, soon).await.unwrap();
+    // Past the objection window the test settled after.
+    let later = Utc::now().timestamp_millis() + 8 * 24 * 60 * 60 * 1000;
+    deliver_due(pool, &rt, later).await.unwrap();
     sqlx::query_scalar(
         "SELECT t.text FROM supervisor_app_transcript t
            JOIN work_outbox o ON o.notice_key = t.request_id

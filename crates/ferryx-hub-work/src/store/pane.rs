@@ -119,17 +119,21 @@ pub async fn close_session(conn: &mut SqliteConnection, session: &str) -> Result
     Ok(())
 }
 
-/// Records the request a steered correction gave the run's pane.
+/// Records the request a steered correction gave the run's pane. Only a pane the queue launched
+/// has one: with a request, any other pane would read as the queue's own.
 pub async fn record_request(
     conn: &mut SqliteConnection,
     run_id: &str,
     request: &str,
 ) -> Result<(), StoreError> {
-    sqlx::query("UPDATE supervisor_goal_runs SET pane_request = ? WHERE run_id = ?")
-        .bind(request)
-        .bind(run_id)
-        .execute(conn)
-        .await?;
+    sqlx::query(
+        "UPDATE supervisor_goal_runs SET pane_request = ?
+          WHERE run_id = ? AND pane_request IS NOT NULL",
+    )
+    .bind(request)
+    .bind(run_id)
+    .execute(conn)
+    .await?;
     Ok(())
 }
 

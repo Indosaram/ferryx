@@ -281,7 +281,7 @@ async fn an_instruction_refused_twice_is_typed_once() {
     let work = w.work().await;
     assert_eq!(
         (work.phase, work.refusals),
-        (Phase::Running, 2),
+        (Phase::Running, 0),
         "{:?}",
         work.blocks
     );

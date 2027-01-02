@@ -355,7 +355,7 @@ const RUN_DEFAULT = "e2b,daytona,daytona-alt,freestyle";
 export const r2 = () => new Bun.S3Client({
   // The defaults of scripts/sccache/sccache-wrap.
   endpoint: process.env.SCCACHE_ENDPOINT || "https://b1c1bfc44b1313b6f51553095ccb2eb4.r2.cloudflarestorage.com",
-  bucket: process.env.SCCACHE_BUCKET || "ferryx-sccache", region: "auto",
+  bucket: process.env.SCCACHE_BUCKET || "ferryx-sccache", region: process.env.SCCACHE_REGION || "auto",
   accessKeyId: env("AWS_ACCESS_KEY_ID"), secretAccessKey: env("AWS_SECRET_ACCESS_KEY"),
 });
 
