@@ -20,6 +20,7 @@ export function TerminalLinkActions() {
       const detail = (event as CustomEvent<TerminalLinkActionRequest>).detail;
       const url = detail?.url;
       if (!url) return;
+      const source = detail.source ?? "terminal";
 
       let rememberChoice = false;
       toast.custom(
@@ -27,10 +28,11 @@ export function TerminalLinkActions() {
           const open = async (destination: "builtin" | "external") => {
             toast.dismiss(t);
             try {
-              await routeHttpLink(url, { source: "terminal", destination });
+              await routeHttpLink(url, { source, destination });
               if (rememberChoice) {
                 saveBrowserSettings({
                   linkClickTarget: destination,
+                  modifierClickTarget: destination,
                   openLinksInBuiltInBrowser: destination === "builtin",
                   showTerminalLinkActions: false,
                 });
@@ -38,6 +40,13 @@ export function TerminalLinkActions() {
             } catch {
               // ignore routing error
             }
+          };
+
+          const copy = async () => {
+            toast.dismiss(t);
+            const ok = await copyTextToClipboard(url).catch(() => false);
+            if (ok) toast.success("Link copied");
+            else toast.error("Could not copy to clipboard.");
           };
 
           return (
@@ -50,7 +59,7 @@ export function TerminalLinkActions() {
               <div className="flex items-start gap-3">
                 <Globe className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
                 <div className="min-w-0 flex-1">
-                  <div className="text-xs font-semibold">Open terminal link</div>
+                  <div className="text-xs font-semibold">{source === "chat" ? "Open link" : "Open terminal link"}</div>
                   <div className="mt-1 truncate font-mono text-[10px] text-muted-foreground" title={url}>
                     {url}
                   </div>
@@ -77,6 +86,14 @@ export function TerminalLinkActions() {
                 Change later in Settings &gt; Browser &gt; Link Routing.
               </div>
               <div className="mt-3 flex flex-wrap justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => void copy()}
+                  className="flex h-8 items-center gap-1.5 rounded-md border border-border px-2.5 text-[11px] hover:bg-accent"
+                >
+                  <Copy className="size-3.5" />
+                  Copy link
+                </button>
                 <button
                   type="button"
                   onClick={() => void open("external")}

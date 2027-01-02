@@ -94,7 +94,11 @@ export function ChatSection() {
         </SettingRow>
         <SettingRow
           label="Links in chat"
-          description={`Currently opens in ${browserSettings.linkClickTarget === "external" ? "System browser" : "Built-in browser"}. Managed in Browser > Link Routing.`}
+          description={
+            browserSettings.showTerminalLinkActions
+              ? `Plain click shows open choices; Cmd/Ctrl-click opens in ${browserSettings.modifierClickTarget === "external" ? "System browser" : "Built-in browser"}. Managed in Browser > Link Routing.`
+              : `Currently opens in ${browserSettings.linkClickTarget === "external" ? "System browser" : "Built-in browser"}. Managed in Browser > Link Routing.`
+          }
         >
           <MicroButton
             type="button"

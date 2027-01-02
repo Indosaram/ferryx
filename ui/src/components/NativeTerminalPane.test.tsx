@@ -5033,11 +5033,13 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
     }
   });
 
-  it("handles Cmd+click to resolve line text and open URLs", () =>
+  it("handles Cmd+click to resolve line text and open URLs directly even when showTerminalLinkActions is enabled", () =>
     withMacHost(async () => {
       const session = createSession("term-session-cmd-click");
       let openedUrl: string | null = null;
-      saveBrowserSettings({ showTerminalLinkActions: false, openLinksInBuiltInBrowser: true });
+      saveBrowserSettings({ showTerminalLinkActions: true, modifierClickTarget: "builtin", openLinksInBuiltInBrowser: true });
+      const chooserSpy = vi.fn();
+      window.addEventListener("ferryx:terminal-link-actions", chooserSpy);
       const unregister = registerBuiltInBrowserLinkOpener((url) => {
         openedUrl = url;
       });
@@ -5098,11 +5100,13 @@ describe("NativeTerminalPane focus, keyboard, and IME prototype contract", () =>
           );
         });
 
-        // Assert that the real browser opener was invoked with the exact target URL
+        // Assert that the real browser opener was invoked directly without popping a chooser
         await waitFor(() => {
           expect(openedUrl).toBe("https://ferryx.dev/guide");
         });
+        expect(chooserSpy).not.toHaveBeenCalled();
       } finally {
+        window.removeEventListener("ferryx:terminal-link-actions", chooserSpy);
         unregister();
       }
     }));

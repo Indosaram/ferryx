@@ -353,11 +353,12 @@ export function TerminalFileLinkActions() {
                     <button
                       type="button"
                       role="menuitem"
-                      aria-label="Open"
+                      aria-label="Built-in browser"
                       onClick={() => void handleOpen(false)}
                       className="flex h-8 items-center gap-1.5 rounded-md bg-foreground px-2.5 text-[11px] text-background hover:opacity-90"
                     >
-                      Open
+                      <Globe className="size-3.5" />
+                      Built-in browser
                     </button>
                   </>
                 )}

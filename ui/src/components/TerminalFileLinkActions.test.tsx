@@ -228,6 +228,8 @@ describe("TerminalFileLinkActions", () => {
     expect(screen.getByText("Open terminal link")).toBeInTheDocument();
     expect(screen.getByText("https://example.com/docs")).toBeInTheDocument();
     expect(screen.getByRole("menuitem", { name: "Copy link" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Open in browser" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Built-in browser" })).toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: "Copy path" })).not.toBeInTheDocument();
     expect(screen.queryByRole("menuitem", { name: "Reveal in folder" })).not.toBeInTheDocument();
 

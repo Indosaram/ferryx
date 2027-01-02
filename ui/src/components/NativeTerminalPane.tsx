@@ -1502,6 +1502,7 @@ export function NativeTerminalPane({
               sessionId: targetSessionId,
               editor: overrides?.editor ?? loadFileLinkEditor(),
               origin: linkOrigin,
+              ...(overrides?.modifierKey ? { modifierKey: overrides.modifierKey } : {}),
               ...(overrides?.urlDestination ? { destination: overrides.urlDestination } : {}),
               ...(overrides?.remoteLocalhostMode ? { remoteLocalhostMode: overrides.remoteLocalhostMode } : {}),
               ...(overrides?.skipChooser ? { skipChooser: overrides.skipChooser } : {}),
@@ -1594,8 +1595,8 @@ export function NativeTerminalPane({
                 await openAction(actionShiftKey, {
                   ...overrides,
                   skipChooser: true,
-                  ...(token.type === "url" && actionShiftKey && !overrides?.urlDestination
-                    ? { urlDestination: "external" as const }
+                  ...(token.type === "url" && !isRemoteLoopbackUrl && !overrides?.urlDestination && !overrides?.remoteLocalhostMode
+                    ? { urlDestination: actionShiftKey ? ("external" as const) : ("builtin" as const) }
                     : {}),
                 });
               };
@@ -1625,7 +1626,7 @@ export function NativeTerminalPane({
             return;
           }
 
-          await openAction(shiftKey);
+          await openAction(shiftKey, { skipChooser: true, modifierKey: true });
         }
       } catch (error) {
         toastError(error, "Could not open terminal link.");

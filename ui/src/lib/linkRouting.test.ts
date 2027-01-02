@@ -685,27 +685,46 @@ describe("contextual link routing and terminal link fixes", () => {
         expect.objectContaining({ mode: "remote-browser", url: "http://localhost:5173/app" }),
       );
 
-      // SSH origin automatically resolves remote-browser preference to port-forward.
-      remoteOpener.mockResolvedValueOnce("port-forward");
+      // Plain click in chat shows the remote localhost chooser when showTerminalLinkActions is on;
+      // Cmd/Ctrl-click opens immediately using the configured remote action (SSH -> port-forward).
       await expect(
         routeContextualLink("http://localhost:8000/", {
           source: "chat",
           origin: { kind: "ssh", hostId: "ssh-1", hostLabel: "Dev Box" },
         }),
+      ).resolves.toBe("chooser");
+      expect(chooserEvents).toEqual(["http://localhost:8000/"]);
+
+      remoteOpener.mockResolvedValueOnce("port-forward");
+      await expect(
+        routeContextualLink("http://localhost:8000/", {
+          source: "chat",
+          modifierKey: true,
+          origin: { kind: "ssh", hostId: "ssh-1", hostLabel: "Dev Box" },
+        }),
       ).resolves.toBe("port-forward");
       expect(remoteOpener).toHaveBeenLastCalledWith(
-        expect.objectContaining({ mode: "port-forward", url: "http://localhost:8000/" }),
+        expect.objectContaining({ mode: "port-forward", url: "http://localhost:8000/", modifierKey: true }),
       );
 
-      // Ask mode dispatches chooser event unless skipChooser is set.
-      saveBrowserSettings({ remoteLocalhostAction: "ask" });
+      // Ask mode dispatches chooser event on plain click, while Cmd/Ctrl-click opens directly.
+      saveBrowserSettings({ remoteLocalhostAction: "ask", showTerminalLinkActions: false });
       await expect(
         routeContextualLink("http://127.0.0.1:3000", {
           source: "terminal",
           origin: { kind: "paired", hostId: "host-pro", hostLabel: "Pro" },
         }),
       ).resolves.toBe("chooser");
-      expect(chooserEvents).toEqual(["http://127.0.0.1:3000"]);
+      expect(chooserEvents).toEqual(["http://localhost:8000/", "http://127.0.0.1:3000"]);
+
+      remoteOpener.mockResolvedValueOnce("remote-browser");
+      await expect(
+        routeContextualLink("http://127.0.0.1:3000", {
+          source: "terminal",
+          modifierKey: true,
+          origin: { kind: "paired", hostId: "host-pro", hostLabel: "Pro" },
+        }),
+      ).resolves.toBe("remote-browser");
     } finally {
       window.removeEventListener(REMOTE_LOCALHOST_ACTION_EVENT, listener);
       unreg();
@@ -728,8 +747,53 @@ describe("contextual link routing and terminal link fixes", () => {
         { skipChooser: true, destination: "external" },
       );
       expect(openExternalUrl).toHaveBeenCalledWith("https://example.com/forced-external");
+
+      // Cmd/Ctrl-click (modifierKey: true) bypasses chooser and follows modifierClickTarget.
+      saveBrowserSettings({ showTerminalLinkActions: true, modifierClickTarget: "external" });
+      await openTerminalToken(
+        { type: "url", target: "https://example.com/cmd-direct" },
+        { modifierKey: true },
+      );
+      expect(chooserSpy).not.toHaveBeenCalled();
+      expect(openExternalUrl).toHaveBeenCalledWith("https://example.com/cmd-direct");
     } finally {
       window.removeEventListener(TERMINAL_LINK_ACTION_EVENT, chooserSpy);
+      unreg();
+    }
+  });
+
+  it("shows chooser on plain click in chat and opens directly via configured target on Cmd/Ctrl-click", async () => {
+    const openBuiltIn = vi.fn(() => Promise.resolve());
+    const unreg = registerBuiltInBrowserLinkOpener(openBuiltIn);
+    const chooserEvents: Array<{ url: string; source?: string }> = [];
+    const onChooser = (e: Event) => chooserEvents.push((e as CustomEvent<{ url: string; source?: string }>).detail);
+    window.addEventListener(TERMINAL_LINK_ACTION_EVENT, onChooser);
+    try {
+      saveBrowserSettings({ showTerminalLinkActions: true, modifierClickTarget: "external", linkClickTarget: "builtin" });
+
+      // Plain click in chat -> shows chooser
+      await expect(
+        routeContextualLink("https://example.com/chat-plain", { source: "chat" }),
+      ).resolves.toBe("chooser");
+      expect(chooserEvents).toEqual([{ url: "https://example.com/chat-plain", source: "chat" }]);
+      expect(openBuiltIn).not.toHaveBeenCalled();
+      expect(openExternalUrl).not.toHaveBeenCalled();
+
+      // Cmd/Ctrl-click in chat -> skips chooser and opens using modifierClickTarget ("external")
+      await expect(
+        routeContextualLink("https://example.com/chat-cmd", { source: "chat", modifierKey: true }),
+      ).resolves.toBe("external");
+      expect(openExternalUrl).toHaveBeenCalledWith("https://example.com/chat-cmd");
+      expect(chooserEvents).toHaveLength(1);
+
+      // Switching modifierClickTarget to builtin routes Cmd/Ctrl-click to built-in browser.
+      saveBrowserSettings({ modifierClickTarget: "builtin" });
+      await expect(
+        routeContextualLink("https://example.com/chat-cmd-builtin", { source: "chat", modifierKey: true }),
+      ).resolves.toBe("builtin");
+      expect(openBuiltIn).toHaveBeenCalledWith("https://example.com/chat-cmd-builtin");
+    } finally {
+      window.removeEventListener(TERMINAL_LINK_ACTION_EVENT, onChooser);
       unreg();
     }
   });

@@ -22,6 +22,8 @@ export interface TerminalLinkOpenOverrides {
   urlDestination?: LinkDestination;
   /** Explicit routing mode for remote loopback URLs. */
   remoteLocalhostMode?: RemoteLocalhostDestination;
+  /** Whether the user held Cmd/Ctrl to open directly with configured settings. */
+  modifierKey?: boolean;
   /** Skip the secondary URL destination chooser toast when already triggered from an action UI. */
   skipChooser?: boolean;
 }

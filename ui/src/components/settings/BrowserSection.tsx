@@ -537,7 +537,10 @@ export function BrowserSection() {
               onCheckedChange={(checked) => void update({ shiftOpensSystemBrowser: checked })}
             />
           </SettingRow>
-          <SettingRow label="Show terminal link actions" description="Clicking a terminal URL shows explicit built-in and system-browser actions. Turn off for immediate default routing.">
+          <SettingRow
+            label="Show terminal link actions"
+            description="Plain-clicking a link in terminal or chat shows open choices. Command/Ctrl-click opens immediately with your configured browser. Turn off to open immediately on plain click too."
+          >
             <Switch
               id="browser-show-terminal-actions"
               aria-label="Show terminal link actions"

@@ -76,6 +76,7 @@ export type LinkRoutingOptions = {
 
 export type TerminalLinkActionRequest = {
   url: string;
+  source?: LinkRoutingSource;
   forwardLocalhost?: () => Promise<void>;
 };
 
@@ -210,6 +211,13 @@ export async function routeContextualLink(
 
   const origin = options.origin ?? { kind: "local" };
   const source: LinkRoutingSource = options.source ?? "app";
+  const settings = loadBrowserSettings();
+  const isPlainClick =
+    !options.modifierKey &&
+    !options.shiftKey &&
+    !options.skipChooser &&
+    !options.destination &&
+    !options.remoteLocalhostMode;
 
   const parsedLoopback = origin.kind !== "local" ? parseRemoteLoopbackUrl(normalized) : null;
   if (origin.kind !== "local" && parsedLoopback) {
@@ -228,9 +236,12 @@ export async function routeContextualLink(
       });
     }
 
-    const settings = loadBrowserSettings();
     const configured = options.remoteLocalhostMode ?? settings.remoteLocalhostAction;
-    if (configured === "ask" && !options.skipChooser && typeof window !== "undefined") {
+    const shouldAskRemote =
+      isPlainClick &&
+      typeof window !== "undefined" &&
+      (configured === "ask" || (source === "chat" && settings.showTerminalLinkActions));
+    if (shouldAskRemote) {
       window.dispatchEvent(
         new CustomEvent<RemoteLocalhostActionRequest>(REMOTE_LOCALHOST_ACTION_EVENT, {
           detail: {
@@ -267,6 +278,16 @@ export async function routeContextualLink(
       modifierKey: options.modifierKey,
     });
     return outcome ?? resolvedMode;
+  }
+
+  if (source === "chat" && isPlainClick && settings.showTerminalLinkActions && typeof window !== "undefined") {
+    if (!isHttpUrl(normalized)) throw new Error("Only http(s) links can be opened by the browser router.");
+    window.dispatchEvent(
+      new CustomEvent<TerminalLinkActionRequest>(TERMINAL_LINK_ACTION_EVENT, {
+        detail: { url: normalized, source: "chat" },
+      }),
+    );
+    return "chooser";
   }
 
   return routeHttpLink(normalized, {
@@ -329,6 +350,7 @@ export function filePathToFileUrl(path: string): string {
 
 export type OpenTerminalTokenOptions = {
   shiftKey?: boolean;
+  modifierKey?: boolean;
   cwd?: string;
   sessionId?: string;
   editor?: "system" | "vscode" | "cursor" | "zed";
@@ -361,6 +383,7 @@ export async function openTerminalToken(
         source: "terminal",
         origin: options.origin,
         shiftKey: options.shiftKey,
+        modifierKey: options.modifierKey,
         destination: options.destination,
         remoteLocalhostMode: options.remoteLocalhostMode,
         skipChooser: options.skipChooser,
@@ -368,10 +391,11 @@ export async function openTerminalToken(
       return true;
     }
 
-    if (options.skipChooser || options.destination) {
+    if (options.skipChooser || options.destination || options.modifierKey) {
       await routeHttpLink(token.target, {
         source: "terminal",
         shiftKey: options.shiftKey,
+        modifierKey: options.modifierKey,
         destination: options.destination,
       });
       return true;
