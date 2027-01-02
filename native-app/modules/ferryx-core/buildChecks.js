@@ -94,18 +94,64 @@ function checkPermissions(names) {
   if (wrong.length > 0) throw new Error(`ferryx-core: app permissions: ${wrong.join(", ")}`);
 }
 
+const NO_ARG_INIT = /\bvoid <init>\(\).* -> <init>$/;
+const WORKER_INIT = /\bvoid <init>\(android\.content\.Context,\s*androidx\.work\.WorkerParameters\).* -> <init>$/;
+const NON_STARTUP_INITIALIZERS = new Set([
+  "androidx.startup.Initializer",
+  "androidx.startup.AppInitializer",
+  "androidx.lifecycle.viewmodel.ViewModelInitializer",
+]);
+
+function requiredConstructor(className) {
+  if (className.includes("$")) return null;
+  if (/^com\.google\.(?:mlkit|firebase)\..*Registrar$/.test(className) && className !== "com.google.firebase.components.ComponentRegistrar") {
+    return NO_ARG_INIT;
+  }
+  if (/Database_Impl$/.test(className)) return NO_ARG_INIT;
+  if (/^(?:androidx|com\.ferryx)\..*Initializer$/.test(className) && !NON_STARTUP_INITIALIZERS.has(className)) {
+    return NO_ARG_INIT;
+  }
+  if (/^(?:androidx\.work|com\.ferryx)\..*Worker$/.test(className)) return WORKER_INIT;
+  return null;
+}
+
+/**
+ * Libraries and AndroidX create registrars, Room databases, startup initializers and WorkManager
+ * workers by name, which R8 does not see. Reads the map of what it kept.
+ */
+function checkRegistrars(mapping) {
+  let current = null;
+  let pattern = null;
+  const constructors = new Map();
+  for (const rawLine of mapping.split("\n")) {
+    const line = rawLine.replace(/\r$/, "");
+    if (/^\S.* -> .*:$/.test(line)) {
+      const name = line.slice(0, line.indexOf(" -> "));
+      pattern = requiredConstructor(name);
+      current = pattern ? name : null;
+      if (current && !constructors.has(current)) constructors.set(current, false);
+    } else if (current && pattern.test(line)) {
+      constructors.set(current, true);
+    }
+  }
+  if (constructors.size === 0) throw new Error("no registrar of ML Kit in the map");
+  const missing = [...constructors].filter(([, kept]) => !kept).map(([name]) => name);
+  if (missing.length > 0) throw new Error(`${missing.join(", ")} lost its constructor`);
+}
+
 const webrtcRoot = () => require("node:path").dirname(require.resolve("react-native-webrtc/package.json"));
 
-module.exports = { checkWebrtcPatch, checkPermissions, apkPermissions, aabPermissions, checkAab, webrtcRoot };
+module.exports = { checkRegistrars, checkWebrtcPatch, checkPermissions, apkPermissions, aabPermissions, checkAab, webrtcRoot };
 
 if (require.main === module) {
   const [what, file] = process.argv.slice(2);
   if (what === "patch") checkWebrtcPatch(webrtcRoot());
   else if (what === "permissions") checkPermissions(apkPermissions(readFileSync(0, "utf8")));
+  else if (what === "registrars" && file) checkRegistrars(readFileSync(file, "utf8"));
   else if (what === "aab" && file) {
     checkAab(file).catch((error) => {
       console.error(error.message);
       process.exit(1);
     });
-  } else throw new Error("usage: buildChecks.js <patch | permissions | aab file>");
+  } else throw new Error("usage: buildChecks.js <patch | permissions | registrars file | aab file>");
 }
