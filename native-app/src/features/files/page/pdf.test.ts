@@ -64,7 +64,13 @@ beforeEach(async () => {
   const high = (element: HTMLElement) => Number.parseFloat(element.style.height) || 0;
   Object.defineProperty(HTMLElement.prototype, "offsetHeight", { configurable: true, get(this: HTMLElement) { return high(this); } });
   Object.defineProperty(HTMLElement.prototype, "offsetTop", { configurable: true, get(this: HTMLElement) { return (Number(this.dataset.page) - 1) * high(this); } });
-  window.IntersectionObserver = class { observe() {} } as unknown as typeof IntersectionObserver;
+  mockRenderCalls = 0;
+  window.IntersectionObserver = class {
+    constructor(callback: IntersectionObserverCallback) {
+      onIntersect = callback;
+    }
+    observe() {}
+  } as unknown as typeof IntersectionObserver;
   window.scrollTo = scrolled as typeof window.scrollTo;
   URL.createObjectURL = () => "blob:worker";
   const script = document.createElement("script");
@@ -76,6 +82,7 @@ beforeEach(async () => {
   const outlined = told("outline");
   jest.requireActual("./pdf");
   await outlined;
+  openedScroll = scrolled.mock.calls.at(-1)?.[0];
   scrolled.mockClear();
 });
 

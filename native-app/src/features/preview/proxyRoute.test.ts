@@ -2,11 +2,11 @@ import { SESSION } from "../../connection/testing/fakes";
 import type { PairedComputer } from "../../connection/types";
 import { proxyRouteTo } from "./proxyRoute";
 
-const actualReference = jest.requireActual<typeof import("./reference")>("./reference");
-let mockDialRelay: typeof actualReference.dialRelay | null = null;
+const mockReference = jest.requireActual<typeof import("./reference")>("./reference");
+let mockDialRelay: typeof mockReference.dialRelay | null = null;
 jest.mock("./reference", () => ({
   ...jest.requireActual<typeof import("./reference")>("./reference"),
-  dialRelay: (...args: Parameters<typeof actualReference.dialRelay>) => (mockDialRelay ?? actualReference.dialRelay)(...args),
+  dialRelay: (...args: Parameters<typeof mockReference.dialRelay>) => (mockDialRelay ?? mockReference.dialRelay)(...args),
 }));
 
 const MACHINE = { machineId: "m", attachPublicKey: "key-m", enrollmentEpoch: 3 };
@@ -84,7 +84,7 @@ test("aborting the caller signal cancels relay allocation even when dialRelay pa
   mockDialRelay = (async (options) => {
     const answer = await options.allocate(options.relayOrigin, attempt.signal);
     return options.open(options.relayOrigin, answer.sessionId);
-  }) as typeof actualReference.dialRelay;
+  }) as typeof mockReference.dialRelay;
   try {
     await expect(
       proxyRouteTo({ fetch: fetch as unknown as typeof globalThis.fetch, session: () => SESSION }, { kind: "paired", computer: PAIRED, name: "Mac" }, "relay", caller.signal),
