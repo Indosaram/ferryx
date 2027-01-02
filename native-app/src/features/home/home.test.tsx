@@ -120,6 +120,15 @@ describe("the list", () => {
     screen.getByText(say.allOffline);
   });
 
+  it("does not claim that there are no projects when the computers could not be loaded", async () => {
+    const phone = await openPhone({ stored: SIGNED_IN, service: { computers: jest.fn(async () => { throw new Error("no answer"); }) } });
+    await phone.settled();
+    screen.getByText(strings.machines.failed);
+    expect(screen.queryByText(say.none)).toBeNull();
+    await act(async () => phone.network.change(false));
+    screen.getByText(say.phoneOffline);
+  });
+
   it("does not blame the computers while the phone itself has no network", async () => {
     const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("laptop", { online: false })] });
     await layOut("home");

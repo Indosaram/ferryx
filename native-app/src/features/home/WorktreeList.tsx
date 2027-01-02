@@ -49,6 +49,8 @@ export function WorktreeList({ fleet, view, query = "", header, testID }: Worktr
   const away = phoneOnline
     ? { title: strings.home.allOffline, message: strings.home.allOfflineDetail }
     : { title: strings.home.phoneOffline, message: strings.home.phoneOfflineDetail };
+  // Without any computer the list could not be loaded, which its header says: nothing is known about projects.
+  const content = reading ? undefined : fleet.sections.length > 0 ? empty : phoneOnline ? undefined : away;
   const allAway = query.trim() === "" && !isFiltered(view) && fleet.sections.every(({ state }) => state === "away");
   return (
     <List
@@ -61,7 +63,7 @@ export function WorktreeList({ fleet, view, query = "", header, testID }: Worktr
       onRefresh={onRetry}
       renderItem={(row) => <HomeRowView row={row} actions={actions} now={now} opening={opening} onCollapse={onCollapse} onAway={onAway} onRetry={onRetry} />}
       header={header}
-      empty={reading ? undefined : <EmptyState {...empty} />}
+      empty={content && <EmptyState {...content} />}
       // One spinner for all computers that still answer, below what is there already.
       footer={reading ? <Loading label={strings.home.loading} inline /> : onlyAway ? <EmptyState {...(allAway ? away : empty)} /> : undefined}
     />
