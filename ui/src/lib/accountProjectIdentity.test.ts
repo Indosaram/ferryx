@@ -469,6 +469,69 @@ describe("account project identity", () => {
       .toMatchObject({ workspaceId: MINTED, repoRoot: "/home/b/ferryx" });
   });
 
+  it("keeps a good late inventory answer after timeout or noteHostReturned, and schedules failure once", async () => {
+    vi.useFakeTimers();
+    const peer = host(PEER);
+    let answerLate!: (rows: readonly AccountInventoryRow[]) => void;
+    const hostProjects = vi.fn<AccountProjectIdentityDependencies["hostProjects"]>()
+      .mockImplementationOnce(() => new Promise((resolve) => { answerLate = resolve; }));
+    const { identity } = setup({ hostProjects });
+    expect(await identity.projectFromAccountEntry(entry(PEER, "ferryx"), SELF, remote(peer), 1))
+      .toMatchObject({ unavailable: "machineOffline" });
+    expect(hostProjects).toHaveBeenCalledTimes(1);
+
+    // The attempt timeout schedules one back-off timer, but keeps a good answer arriving before a replacement call.
+    await vi.advanceTimersByTimeAsync(INVENTORY_ATTEMPT_TIMEOUT_MS);
+    expect(vi.getTimerCount()).toBe(1);
+    let changes = 0;
+    identity.subscribe(() => { changes += 1; });
+    answerLate([inventoryRow(peer.hostId, "ferryx", "/home/b/ferryx")]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(changes).toBe(1);
+    expect(hostProjects).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(await identity.projectFromAccountEntry(entry(PEER, "ferryx"), SELF, remote(peer), 1))
+      .toMatchObject({ workspaceId: MINTED, repoRoot: "/home/b/ferryx" });
+
+    // A timed-out call that later rejects must not schedule a second failure timer.
+    let rejectLate!: (error: Error) => void;
+    const hostProjects2 = vi.fn<AccountProjectIdentityDependencies["hostProjects"]>()
+      .mockImplementationOnce(() => new Promise((_, reject) => { rejectLate = reject; }))
+      .mockResolvedValue([inventoryRow(peer.hostId, "ferryx", "/home/b/ferryx")]);
+    const second = setup({ hostProjects: hostProjects2 });
+    const resolveSecond = async () => {
+      await second.identity.projectFromAccountEntry(entry(PEER, "ferryx"), SELF, remote(peer), 1);
+    };
+    second.identity.subscribe(() => { void resolveSecond(); });
+    await resolveSecond();
+    await vi.advanceTimersByTimeAsync(INVENTORY_ATTEMPT_TIMEOUT_MS);
+    expect(vi.getTimerCount()).toBe(1);
+    rejectLate(new Error("timed out"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(vi.getTimerCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(hostProjects2).toHaveBeenCalledTimes(2);
+    expect(await second.identity.projectFromAccountEntry(entry(PEER, "ferryx"), SELF, remote(peer), 1))
+      .toMatchObject({ workspaceId: MINTED, repoRoot: "/home/b/ferryx" });
+
+    // noteHostReturned while a read is in flight keeps its answer if it arrives before a replacement read starts.
+    let answerReturned!: (rows: readonly AccountInventoryRow[]) => void;
+    const hostProjects3 = vi.fn<AccountProjectIdentityDependencies["hostProjects"]>()
+      .mockImplementationOnce(() => new Promise((resolve) => { answerReturned = resolve; }));
+    const third = setup({ hostProjects: hostProjects3 });
+    expect(await third.identity.projectFromAccountEntry(entry(PEER, "ferryx"), SELF, remote(peer), 1))
+      .toMatchObject({ unavailable: "machineOffline" });
+    third.identity.noteHostReturned(peer.hostId);
+    let returnedChanges = 0;
+    third.identity.subscribe(() => { returnedChanges += 1; });
+    answerReturned([inventoryRow(peer.hostId, "ferryx", "/home/b/ferryx")]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(returnedChanges).toBe(1);
+    expect(hostProjects3).toHaveBeenCalledTimes(1);
+    expect(await third.identity.projectFromAccountEntry(entry(PEER, "ferryx"), SELF, remote(peer), 1))
+      .toMatchObject({ workspaceId: MINTED, repoRoot: "/home/b/ferryx" });
+  });
+
   it("wakes a machine at once on noteHostReturned after a long outage or exhausted notOnHost retries", async () => {
     vi.useFakeTimers();
     const peer = host(PEER);
