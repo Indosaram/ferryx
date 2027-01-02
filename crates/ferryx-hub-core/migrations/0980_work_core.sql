@@ -299,12 +299,6 @@ INSERT INTO work_blocks(goal_id, kind, releaser, ref, detail, goal_revision, ope
 SELECT goal_id, 'owner_decision', 'owner', 'DEPENDENCY_FAILED', 'DEPENDENCY_FAILED', revision, clock.now, 'upgrade:' || goal_id
   FROM supervisor_goals JOIN temp.lost_child USING(goal_id), clock;
 
--- Queued with no instruction at all: only the owner can say what to do.
-INSERT INTO work_blocks(goal_id, kind, releaser, ref, detail, goal_revision, opened_at_ms, notice_key)
-SELECT goal_id, 'owner_decision', 'owner', 'NOTHING_TO_SEND', 'NOTHING_TO_SEND', revision, clock.now, 'upgrade:' || goal_id
-  FROM supervisor_goals, clock
- WHERE phase = 'queued' AND NOT EXISTS(SELECT 1 FROM supervisor_dispatches d WHERE d.goal_id = supervisor_goals.goal_id AND d.state = 'ready');
-
 INSERT INTO work_blocks(goal_id, kind, releaser, detail, goal_revision, opened_at_ms, notice_key)
 SELECT goal_id, CASE WHEN EXISTS(SELECT 1 FROM lane_pauses p WHERE p.lane_key = supervisor_goals.lane_key
                                 AND p.resumed_at IS NULL AND p.paused_by = 'oversight:ceiling') THEN 'ceiling_pause' ELSE 'owner_pause' END,
@@ -353,6 +347,15 @@ SELECT goal_id,
   FROM supervisor_goals JOIN why USING(goal_id), clock
  WHERE under = 'degraded' AND run_state NOT IN ('completed','cancelled') AND reason <> 'REMOTE_HOST_UNMAPPED'
    AND observed = 0 AND (phase NOT IN ('sending','running') OR reason LIKE 'PAIRED_HOST_UNREACHABLE%');
+
+-- Queued with no instruction at all: only the owner can say what to do. A goal that already
+-- waits for his decision is not asked about twice: once he answers, the work core sends its latest
+-- instruction again or opens this block itself.
+INSERT INTO work_blocks(goal_id, kind, releaser, ref, detail, goal_revision, opened_at_ms, notice_key)
+SELECT goal_id, 'owner_decision', 'owner', 'NOTHING_TO_SEND', 'NOTHING_TO_SEND', revision, clock.now, 'upgrade:' || goal_id
+  FROM supervisor_goals, clock
+ WHERE phase = 'queued' AND NOT EXISTS(SELECT 1 FROM supervisor_dispatches d WHERE d.goal_id = supervisor_goals.goal_id AND d.state = 'ready')
+   AND NOT EXISTS(SELECT 1 FROM work_blocks b WHERE b.goal_id = supervisor_goals.goal_id AND b.kind = 'owner_decision');
 
 INSERT INTO work_blocks(goal_id, kind, releaser, ref, detail, goal_revision, opened_at_ms, escalate_at_ms)
 SELECT DISTINCT w.goal_id, w.kind, 'dependency', ifnull(w.child_goal_id, w.event_key), '', g.revision, clock.now, clock.now + 86400000

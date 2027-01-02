@@ -213,7 +213,8 @@ fn held_case(
         }
     };
     let direct = under == "awaiting_owner";
-    if direct {
+    // One decision is asked for, also of a goal that has nothing to send.
+    if direct && !blocks.contains(&"owner_decision") {
         blocks.push("owner_decision");
     }
     blocks.push("owner_pause");

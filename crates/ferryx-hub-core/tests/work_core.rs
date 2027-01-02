@@ -74,6 +74,11 @@ async fn work_core_converts_every_old_state() {
             "a block names a notice that does not exist",
         ),
         (
+            "SELECT count(*) FROM (SELECT 1 FROM work_blocks WHERE kind = 'owner_decision'
+              AND closed_at_ms IS NULL GROUP BY goal_id HAVING count(*) > 1)",
+            "a goal asks the owner for two decisions at once",
+        ),
+        (
             "SELECT count(*) FROM work_outbox o JOIN supervisor_goals g USING(goal_id)
               WHERE g.phase IN ('done','cancelled')",
             "a finished goal got an upgrade notice",

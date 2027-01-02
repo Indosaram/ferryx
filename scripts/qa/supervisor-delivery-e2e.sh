@@ -15,7 +15,8 @@
 #                         not copied back, so use a login made for this run.
 #   FERRYX_E2E_RELEASE_CLI  release-profile ferryx-cli; checked not to hold the debug setting names
 #   FERRYX_E2E_MHC        the mhc program (default: mhc on PATH)
-#   FERRYX_E2E_ROOT       where runs are made (default: ~/.cache/fxde; keep it short, sockets)
+#   FERRYX_E2E_ROOT       where runs are made (default: /var/tmp/fxde-<uid>; keep it short, sockets, and out of
+#                         the home folder: mhc takes ~/.omo/settings.json for project settings there)
 #   FERRYX_E2E_TIMEOUT    seconds one wait may take (default: 900)
 #   SLACK_MOCK_PY         python3 with aiohttp for mock-slack.py (default: /tmp/slackmock-venv/bin/python or python3)
 #
@@ -71,7 +72,7 @@ if [ -f "$AGENT_DIR/models.json" ]; then
 fi
 
 TIMEOUT="${FERRYX_E2E_TIMEOUT:-900}"
-BASE="${FERRYX_E2E_ROOT:-$HOME/.cache/fxde}"
+BASE="${FERRYX_E2E_ROOT:-/var/tmp/fxde-$(id -u)}"
 mkdir -p "$BASE"
 ROOT="$(mktemp -d "$BASE/XXXXXX")"
 RUN_ID="$(basename "$ROOT")"
