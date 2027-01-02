@@ -20,11 +20,27 @@ export function DeleteWorktreeSheet({ navigation, route: { params } }: Props) {
   // The row can leave the list while the sheet is open; what the person decides about stays.
   const [place] = useState(() => placeOf(sections.find(({ key }) => key === params.machine), params.worktree));
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => () => { mounted.current = false; }, []);
+  const onBusy = useCallback((next: boolean) => {
+    busyRef.current = next;
+    setBusy(next);
+  }, []);
+  const onDone = useCallback(() => {
+    if (mounted.current) navigation.goBack();
+  }, [navigation]);
   useEffect(() => navigation.setOptions({ gestureEnabled: !busy }), [navigation, busy]);
+  useEffect(
+    () => navigation.addListener("beforeRemove", (event) => {
+      if (busyRef.current) event.preventDefault();
+    }),
+    [navigation],
+  );
   const say = strings.worktrees.remove;
   return (
-    <Sheet title={say.title} onClose={() => busy || navigation.goBack()}>
-      {place?.node.worktreeSlug ? <Deletion place={place} slug={place.node.worktreeSlug} busy={busy} onBusy={setBusy} onDone={navigation.goBack} /> : <EmptyState title={say.refused.WORKTREE_NOT_FOUND} />}
+    <Sheet title={say.title} onClose={() => busyRef.current || navigation.goBack()}>
+      {place?.node.worktreeSlug ? <Deletion place={place} slug={place.node.worktreeSlug} busy={busy} onBusy={onBusy} onDone={onDone} /> : <EmptyState title={say.refused.WORKTREE_NOT_FOUND} />}
     </Sheet>
   );
 }

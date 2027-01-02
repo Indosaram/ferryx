@@ -48,7 +48,15 @@ export function NewWorktreeSheet({ navigation, route: { params } }: NativeStackS
   const slug = slugFrom(typed);
   /** Known at once, where `busy` is known after the next drawing. */
   const running = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => () => { mounted.current = false; }, []);
   useEffect(() => navigation.setOptions({ gestureEnabled: !busy }), [navigation, busy]);
+  useEffect(
+    () => navigation.addListener("beforeRemove", (event) => {
+      if (running.current) event.preventDefault();
+    }),
+    [navigation],
+  );
 
   /** Another name or another project is another request. */
   function anew(): void {
@@ -71,6 +79,7 @@ export function NewWorktreeSheet({ navigation, route: { params } }: NativeStackS
     setError(null);
     const result = await createWorktree({ computer, name: section.name, workspaceId: project.primaryWorkspaceId, slug, requestId: requestId.current });
     running.current = false;
+    if (!mounted.current) return;
     setBusy(false);
     if (!result.ok) {
       haptic("error");
@@ -84,7 +93,7 @@ export function NewWorktreeSheet({ navigation, route: { params } }: NativeStackS
   }
 
   return (
-    <Sheet title={say.title} onClose={() => busy || navigation.goBack()} scrolls>
+    <Sheet title={say.title} onClose={() => running.current || navigation.goBack()} scrolls>
       <Screen>
         <View style={styles.form}>
           {site && !host ? <ErrorNote message={say.sshElsewhere(site.section.name)} /> : null}

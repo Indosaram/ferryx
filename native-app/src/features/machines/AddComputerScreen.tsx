@@ -16,37 +16,46 @@ export function AddComputerScreen({ navigation, route }: NativeStackScreenProps<
   const [finding, setFinding] = useState(false);
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState<string>();
+  const findingRef = useRef(false);
+  const scanningRef = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => () => { mounted.current = false; }, []);
   const say = strings.machines.addComputer;
 
   const find = async (text: string) => {
     const signedIn = session();
-    if (finding || !signedIn) return;
+    if (findingRef.current || !signedIn) return;
     const entered = enteredCode(text, signedIn.origin);
     if (!entered || "error" in entered) {
       haptic("error");
       return setError(entered ? say.errors[entered.error] : say.errors.code);
     }
+    findingRef.current = true;
     setFinding(true);
     setError(undefined);
     try {
       const request = await service.findRequest(signedIn, entered.code);
-      navigation.navigate("ApproveComputer", { code: entered.code, request });
+      if (mounted.current) navigation.navigate("ApproveComputer", { code: entered.code, request });
     } catch (failure) {
       if (refused(signedIn, failure)) return;
+      if (!mounted.current) return;
       haptic("error");
       setError(joinError(failure));
     } finally {
-      setFinding(false);
+      findingRef.current = false;
+      if (mounted.current) setFinding(false);
     }
   };
 
   const scan = async () => {
     if (Platform.OS !== "android") return navigation.navigate("ScanCode");
+    if (scanningRef.current || findingRef.current) return;
+    scanningRef.current = true;
     setError(undefined);
     setOpening(true);
     try {
       const text = await scanCode();
-      if (text === null) return;
+      if (!mounted.current || text === null) return;
       const found = scannedCode(text, session()?.origin ?? "");
       if ("error" in found) {
         haptic("error");
@@ -55,10 +64,12 @@ export function AddComputerScreen({ navigation, route }: NativeStackScreenProps<
       haptic("success");
       navigation.setParams({ scanned: found.code });
     } catch {
+      if (!mounted.current) return;
       haptic("error");
       setError(strings.machines.scanner.unavailable);
     } finally {
-      setOpening(false);
+      scanningRef.current = false;
+      if (mounted.current) setOpening(false);
     }
   };
 

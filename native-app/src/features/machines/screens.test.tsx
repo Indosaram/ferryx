@@ -237,3 +237,54 @@ test("a pairing is forgotten after the question, with the key of its computer", 
   expect(phone.data.hosts()).toHaveLength(0);
   expect(phone.engine).toMatchObject({ forgotten: ["attic"] });
 });
+
+test("approving a computer from empty Home returns to Home instead of pushing Machines", async () => {
+  const phone = await openPhone({
+    stored: SIGNED_IN,
+    computers: [],
+    service: { findRequest: jest.fn(async () => request) },
+  });
+  await fireEvent.press(screen.getByText(say.add));
+  await fireEvent.changeText(screen.getByTestId("join-code"), "ABCD-EFGH");
+  await press("find-computer");
+  await phone.settled();
+  await press("approve");
+  await phone.settled();
+  expect(phone.navigation.getCurrentRoute()?.name).toBe("Home");
+  expect(phone.navigation.getRootState().routes.map(({ name }) => name)).toEqual(["Home"]);
+});
+
+test("AddComputerScreen ignores concurrent find and Android scan re-entry and skips unmount scan results", async () => {
+  let finishFind = (_value: typeof request) => {};
+  const findRequest = jest.fn(() => new Promise<typeof request>((resolve) => { finishFind = resolve; }));
+  const phone = await openPhoneAtComputers({ stored: SIGNED_IN, service: { findRequest } });
+  await phone.header(say.add);
+  const input = screen.getByTestId("join-code");
+  await fireEvent.changeText(input, "ABCD-EFGH");
+  await act(async () => {
+    input.props.onSubmitEditing();
+    input.props.onSubmitEditing();
+  });
+  expect(findRequest).toHaveBeenCalledTimes(1);
+  finishFind(request);
+  await phone.settled();
+  await act(async () => phone.navigation.goBack());
+
+  jest.replaceProperty(Platform, "OS", "android");
+  let finishScan = (_text: string | null) => {};
+  const scan = jest.mocked(scanCode);
+  scan.mockClear();
+  scan.mockReturnValue(new Promise((resolve) => { finishScan = resolve; }));
+  const openScanner = screen.getByTestId("open-scanner");
+  await act(async () => {
+    openScanner.props.onPress();
+    openScanner.props.onPress();
+  });
+  expect(scan).toHaveBeenCalledTimes(1);
+  const errorSpy = jest.spyOn(console, "error").mockImplementation(() => undefined);
+  await act(async () => phone.navigation.goBack());
+  finishScan(`${RELAY}/approve?code=ABCD-EFGH`);
+  await phone.settled();
+  expect(errorSpy).not.toHaveBeenCalled();
+  expect(findRequest).toHaveBeenCalledTimes(1);
+});

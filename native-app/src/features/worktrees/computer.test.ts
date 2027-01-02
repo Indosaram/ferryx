@@ -155,3 +155,13 @@ test("an event about a session that is not listed yet counts once it is", async 
   studio.subscribed("registration");
   expect(computer.state().sessions?.entries[0]?.activityState).toBe("waiting");
 });
+
+test("refresh reads sessions once", async () => {
+  const studio = worktreeComputer({ projects: [project("app", ["login"])], sessions: [session("s1", "app", "login")] });
+  const { computer } = await connect(studio);
+  studio.subscribed();
+  await settle();
+  expect(studio.count("/api/v1/sessions")).toBe(0);
+  await computer.refresh();
+  expect(studio.count("/api/v1/sessions")).toBe(1);
+});
