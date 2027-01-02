@@ -1037,6 +1037,26 @@ mod tests {
         unsafe { XSync(gdk_x11_get_default_xdisplay(), 0) };
     }
 
+    /// Ends the process when a count inside the handle is lost, see `[patch.crates-io]` in the root
+    /// `Cargo.toml`.
+    #[test]
+    #[ignore = "needs an X server; run under xvfb-run with --ignored"]
+    fn an_app_handle_survives_clones_on_many_threads() {
+        let app = tauri::Builder::<tauri::Wry>::default()
+            .any_thread()
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..100_000 {
+                        drop(app.handle().clone());
+                    }
+                });
+            }
+        });
+    }
+
     #[test]
     #[ignore = "needs an X server; run under xvfb-run with --ignored"]
     fn an_x11_child_without_bounds_is_off_screen_until_the_next_frame() {

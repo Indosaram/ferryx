@@ -559,6 +559,7 @@ export class Phone extends Session {
   }
 
   async home(timeoutMs = 30_000) {
+    let backs = 0;
     await this.until('home', async () => {
       if (await this.count('[data-testid="mobile-session-switcher-sheet"]')) {
         await this.press('escape');
@@ -566,11 +567,15 @@ export class Phone extends Session {
       }
       const back = await this.find('[data-testid="mobile-session-back"]');
       if (back) {
-        if (await this.rests(back)) await this.tapElement(back);
+        if (await this.rests(back)) {
+          await this.tapElement(back);
+          backs += 1;
+        }
         return false;
       }
       return (await this.worktrees()).length > 0;
     }, timeoutMs);
+    if (backs > 1) console.log(`${this.name}: home needed ${backs} presses of Back`);
   }
 
   async openWorktree(worktree) {
