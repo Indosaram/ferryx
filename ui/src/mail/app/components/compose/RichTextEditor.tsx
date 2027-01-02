@@ -1,10 +1,7 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { EditorContent, useEditor } from "@tiptap/react";
-import StarterKit from "@tiptap/starter-kit";
-import Link from "@tiptap/extension-link";
-import Image from "@tiptap/extension-image";
-import { mahoComposeMarkers } from "./mahoComposeMarkers";
+import { mailExtensions } from "@ferryx/mail-editor/extensions";
 import {
   Bold,
   ImagePlus,
@@ -137,18 +134,7 @@ export const RichTextEditor = forwardRef<RichTextEditorHandle, RichTextEditorPro
     return () => document.removeEventListener("keydown", handleKeyDown);
   }, [showLinkInput]);
   const editor = useEditor({
-    extensions: [
-      StarterKit,
-      Link.configure({
-        openOnClick: false,
-        HTMLAttributes: { class: "text-primary underline" },
-      }),
-      Image.configure({
-        inline: true,
-        allowBase64: true,
-      }),
-      ...mahoComposeMarkers,
-    ],
+    extensions: mailExtensions("text-primary underline"),
     content,
     onUpdate: (props) => {
       const activeEditor = props?.editor ?? editorRef.current;

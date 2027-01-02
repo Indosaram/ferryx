@@ -11,6 +11,9 @@ import { buildSearchSuggestions, parseRecent, queryOf, remember, written } from 
 import { listDate, quickTime, typedTime } from "./times";
 import { listWords as say } from "./words";
 
+// Shows the text of a message where its page would be.
+jest.mock("../../../../modules/ferryx-mail-webview", () => ({ canTranslate: () => false, askOffline: () => new Promise(() => undefined), MessageView: () => null }));
+
 beforeEach(() => void jest.useFakeTimers({ doNotFake: ["nextTick", "setImmediate", "queueMicrotask"] }));
 afterEach(() => void jest.useRealTimers());
 
@@ -82,14 +85,13 @@ test("without a trash folder nothing is deleted before the person agrees", async
   ask.mockRestore();
 });
 
-test("a folder opens from the mailboxes, and its account may leave", async () => {
+test("a folder opens from the mailboxes", async () => {
   const { mail, phone } = await open([inbox(1)]);
   await phone.header(say.folders);
   await phone.settled();
   await press("folder-own");
   await phone.settled();
   expect(mail.called("ListEmails").at(-1)?.slice(0, 2)).toEqual(["a", "own"]);
-  expect(screen.getAllByText("Receipts").length).toBeGreaterThan(0);
 });
 
 test("snoozed mail leaves the list and carries the chosen time", async () => {

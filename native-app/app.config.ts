@@ -43,7 +43,7 @@ function versionCode(): number {
 function build(): string {
   const git = (...args: string[]) => execFileSync("git", args, { cwd: __dirname, stdio: ["ignore", "pipe", "ignore"] }).toString().trim();
   try {
-    const dirty = git("status", "--porcelain", "--", ".", "../packages/remote-core/src", "../packages/mail-html/src") !== "";
+    const dirty = git("status", "--porcelain", "--", ".", "../packages/remote-core/src", "../packages/mail-html/src", "../packages/mail-editor/src") !== "";
     return `${version} ${git("rev-parse", "--short=9", "HEAD")}${dirty ? "+dirty" : ""}`;
   } catch {
     return `${version} unknown`;

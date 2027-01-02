@@ -4,6 +4,7 @@ import { View } from "react-native";
 
 import { ErrorNote, type IconName, Loading, Row, RowGroup, Screen, space } from "../../../ui";
 import { type Mailbox, useAccounts, useFolders, useMailStore, useUnread, type Wire } from "../data";
+import { scheduledWords } from "../compose/words";
 import { useNotices } from "../reader/Notices";
 import { INBOX } from "./Mailbox";
 import type { MailParams } from "./params";
@@ -41,7 +42,10 @@ export function FoldersScreen({ navigation }: NativeStackScreenProps<MailParams,
           <Row testID="mailbox-Inbox" icon="mail" title={accounts && accounts.length > 1 ? listWords.allInboxes : say.Inbox} value={unread(waiting)} onPress={() => open(INBOX.title, INBOX.mailbox)} />
           {rows(COMMON)}
         </RowGroup>
-        <RowGroup title={say.views}>{rows(VIEWS)}</RowGroup>
+        <RowGroup title={say.views}>
+          {rows(VIEWS)}
+          <Row testID="mailbox-scheduled" icon="clock" title={scheduledWords.title} opens onPress={() => navigation.navigate("MailScheduled")} />
+        </RowGroup>
         <RowGroup title={say.categories}>{rows(CATEGORIES)}</RowGroup>
         <SavedSearches onOpen={(query) => navigation.replace("MailSearch", { query })} />
         {accounts?.map((account) => <AccountFolders key={account.id} account={account} alone={accounts.length === 1} onOpen={open} />)}

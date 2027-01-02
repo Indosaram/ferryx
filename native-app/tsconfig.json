@@ -23,6 +23,7 @@
     "modules/ferryx-core/src/remoteCore*.ts",
     "src/connection/wire",
     "src/features/files/page",
-    "src/features/chat/transcript/page"
+    "src/features/chat/transcript/page",
+    "src/features/mail/compose/page"
   ]
 }

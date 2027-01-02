@@ -13,6 +13,14 @@ export type ListParams = {
   MailSearch: { query?: string; scope?: OpenMailbox } | undefined;
   /** Puts messages off: they leave the list until then, or only remind. */
   MailTime: { kind: "snooze" | "remind"; ids: readonly string[] };
+  /** `id` names a message of the `ComposeLayer`. */
+  MailCompose: { id: string };
+  MailComposeTime: { id: string };
+  MailComposeLink: { id: string; href: string | null };
+  MailComposeTemplate: { id: string };
+  /** `id` stands out: its notice was tapped. */
+  MailScheduled: { id: string } | undefined;
+  MailScheduledTime: { id: string };
   MailMove: { ids: readonly string[]; accountId: string };
 };
 

@@ -4,7 +4,7 @@ import { Fragment, Slice } from "@tiptap/pm/model";
 import { NodeSelection, TextSelection } from "@tiptap/pm/state";
 import StarterKit from "@tiptap/starter-kit";
 import { mahoComposeMarkers } from "../mahoComposeMarkers";
-import { replaceSignatureHtml } from "../ComposeForm";
+import { replaceSignatureHtml } from "@ferryx/mail-editor/body";
 
 const OLD_SIG = '<br><br><div data-maho-signature="true" class="email-signature">--<br>Old Sig</div>';
 const NEW_SIG = '<br><br><div data-maho-signature="true" class="email-signature">--<br>New Sig</div>';

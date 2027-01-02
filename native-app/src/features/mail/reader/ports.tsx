@@ -10,9 +10,11 @@ export type ComposeStart =
   | { kind: "forward"; email: Wire.Email };
 
 export interface ReaderPorts {
-  /** Opens the composer (todo 24). Rejects when it cannot start. */
+  /** Opens the composer. Rejects when it cannot start. */
   compose?(start: ComposeStart): void | Promise<void>;
-  /** Sends with the delay that can be undone (todo 24). Without it a quick reply is sent at once. */
+  /** Goes on writing a draft. */
+  openDraft?(emailId: string): void;
+  /** Sends with the delay that can be undone. Without it a quick reply is sent at once. */
   send?(request: Wire.ComposeEmailRequest): Promise<void>;
   /** The pickers of the lists (todo 22). */
   snooze?(emailId: string): void;

@@ -9,7 +9,7 @@ const config = getDefaultConfig(__dirname);
 // worktree list, src/features/mail/accounts its list of mail providers, src/features/terminal/shared.js
 // the terminal code of the previous app, the file, browser and chat features the protocols and models
 // of ui/src/remote, src/connection/wire the shared protocol code, and the mail reader the mail code. Files out there find packages here.
-config.watchFolders = [...config.watchFolders, path.join(__dirname, "../ui/src"), path.join(__dirname, "../packages/remote-core/src"), path.join(__dirname, "../packages/mail-html/src")];
+config.watchFolders = [...config.watchFolders, path.join(__dirname, "../ui/src"), path.join(__dirname, "../packages/remote-core/src"), path.join(__dirname, "../packages/mail-html/src"), path.join(__dirname, "../packages/mail-editor/src")];
 // Only the mail check of src/navigation/RootStack.tsx reads the hostile mail of the unit tests.
 if (process.env.EXPO_PUBLIC_FERRYX_MAIL_CHECK) config.watchFolders.push(path.join(__dirname, "../packages/mail-html/test"));
 config.resolver.nodeModulesPaths = [path.join(__dirname, "node_modules")];

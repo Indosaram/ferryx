@@ -5,6 +5,10 @@ import { View } from "react-native";
 import type { ProviderId } from "../../../../../ui/src/mail/common/mail/mail_onboarding_config";
 import { strings } from "../../../strings";
 import { Loading, Screen, space, useSheetOptions } from "../../../ui";
+import { ComposeScreen } from "../compose/ComposeScreen";
+import { ScheduledScreen, ScheduledTimeSheet } from "../compose/ScheduledScreen";
+import { ComposeLinkSheet, ComposeTemplateSheet, ComposeTimeSheet } from "../compose/sheets";
+import { composeWords, scheduledWords } from "../compose/words";
 import { useMailStoreNow, usePhoneMailNow } from "../data";
 import { FoldersScreen, MoveScreen } from "../lists/FoldersScreen";
 import type { MailParams, OpenMailbox } from "../lists/params";
@@ -52,6 +56,12 @@ const Folders = opened(FoldersScreen);
 const Move = opened(MoveScreen);
 const Search = opened(SearchScreen);
 const Time = opened(TimeSheet);
+const Compose = opened(ComposeScreen);
+const Scheduled = opened(ScheduledScreen);
+const ScheduledTime = opened(ScheduledTimeSheet);
+const ComposeTime = opened(ComposeTimeSheet);
+const ComposeLink = opened(ComposeLinkSheet);
+const ComposeTemplate = opened(ComposeTemplateSheet);
 
 function AddScreen({ navigation }: NativeStackScreenProps<MailAccountParams, "MailAdd">) {
   return (
@@ -78,6 +88,12 @@ export function useMailScreens() {
       <Stack.Screen name="MailSearch" component={Search} options={{ title: listWords.find.title }} />
       <Stack.Screen name="MailMove" component={Move} options={{ title: listWords.actions.move }} />
       <Stack.Screen name="MailTime" component={Time} options={sheet()} />
+      <Stack.Screen name="MailCompose" component={Compose} options={{ title: composeWords.title.new }} />
+      <Stack.Screen name="MailComposeTime" component={ComposeTime} options={sheet()} />
+      <Stack.Screen name="MailComposeLink" component={ComposeLink} options={sheet()} />
+      <Stack.Screen name="MailComposeTemplate" component={ComposeTemplate} options={sheet()} />
+      <Stack.Screen name="MailScheduled" component={Scheduled} options={{ title: scheduledWords.title }} />
+      <Stack.Screen name="MailScheduledTime" component={ScheduledTime} options={sheet()} />
       {reader}
       <Stack.Screen name="MailAdd" component={AddScreen} options={{ title: say.addAccount }} />
       <Stack.Screen name="MailSignIn" component={SignIn} options={{ title: say.addAccount }} />

@@ -5,6 +5,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { Button, haptic, IconButton, List, type MenuAction, space, SwipeRow, Text, Touch, Icon, useTheme } from "../../../ui";
 import { type Mailbox, useAccounts, type Wire } from "../data";
+import { usePorts } from "../reader/ports";
 import { MailRow } from "./MailRow";
 import type { MailNavigation } from "./params";
 import { useListActions } from "./useListActions";
@@ -44,6 +45,7 @@ export function Messages({ messages, mailbox, sections = false, header, empty, r
   const navigation = useNavigation<MailNavigation>();
   const accounts = useAccounts().value;
   const actions = useListActions();
+  const { openDraft } = usePorts();
   const [chosen, setChosen] = useState<ReadonlySet<string> | null>(null);
   const [folded, setFolded] = useState<ReadonlySet<Section>>(new Set<Section>(["newsletter", "promotion"]));
   const mixed = new Set(messages.map((message) => message.account_id)).size > 1;
@@ -111,7 +113,11 @@ export function Messages({ messages, mailbox, sections = false, header, empty, r
         account={mixed ? emails.get(message.account_id) : undefined}
         selected={chosen ? chosen.has(message.id) : undefined}
         actions={menuOf(message)}
-        onPress={() => (chosen ? toggle(message.id) : navigation.navigate("MailMessage", { emailId: message.id }))}
+        onPress={() => {
+          if (chosen) toggle(message.id);
+          else if (message.is_draft && openDraft) openDraft(message.id);
+          else navigation.navigate("MailMessage", { emailId: message.id });
+        }}
         onLongPress={
           chosen
             ? undefined

@@ -36,6 +36,8 @@ export function List<Item>({ data, keyOf, renderItem, estimatedItemSize, header,
       keyExtractor={keyOf}
       estimatedItemSize={estimatedItemSize}
       recycleItems
+      // Rows may depend on more than their item, such as a selection.
+      extraData={renderItem}
       renderItem={({ item }) => <View style={styles.item}>{renderItem(item)}</View>}
       ListHeaderComponent={header}
       ListEmptyComponent={empty}

@@ -52,7 +52,8 @@ const alias = {
   "@": path.resolve(__dirname, "./src"),
   "@ferryx/remote-core": path.resolve(REMOTE_CORE, "src"),
   "@ferryx/mail-html": path.resolve(MAIL_HTML, "src"),
-  // packages/mail-html has no node_modules of its own.
+  "@ferryx/mail-editor": path.resolve(__dirname, "../packages/mail-editor/src"),
+  // The packages have no node_modules of their own.
   dompurify: path.resolve(__dirname, "node_modules/dompurify"),
 };
 
@@ -66,7 +67,7 @@ export default defineConfig({
       }
     },
   }],
-  resolve: { alias },
+  resolve: { alias, dedupe: ["@tiptap/core", "@tiptap/pm", "@tiptap/starter-kit", "@tiptap/extension-image", "@tiptap/extension-link"] },
   test: {
     environment: "jsdom",
     setupFiles: ["./src/test/setup.ts"],

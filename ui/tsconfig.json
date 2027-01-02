@@ -20,6 +20,9 @@
       "@/*": ["./src/*"],
       "@ferryx/remote-core/*": ["../packages/remote-core/src/*"],
       "@ferryx/mail-html/*": ["../packages/mail-html/src/*"],
+      "@ferryx/mail-editor/*": ["../packages/mail-editor/src/*"],
+      "@tiptap/pm/*": ["./node_modules/@tiptap/pm/dist/*"],
+      "@tiptap/*": ["./node_modules/@tiptap/*"],
       "dompurify": ["./node_modules/dompurify"]
     }
   },

@@ -1,0 +1,11 @@
+{
+  "extends": "../../../../../tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2024", "DOM", "DOM.Iterable"],
+    "types": [],
+    "module": "preserve",
+    "moduleResolution": "bundler"
+  },
+  "include": ["./editor.ts"],
+  "exclude": []
+}

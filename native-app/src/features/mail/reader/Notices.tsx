@@ -11,7 +11,7 @@ export const UNDO_MS = 6_000;
 const SHOWN_MS = 4_000;
 
 type Action = { label: string; onPress: () => void };
-type Notice = { id: number; text: string; failed?: boolean; action?: Action };
+type Notice = { id: number; text: string; failed?: boolean; action?: Action; shownMs?: number };
 
 export type Undoable = {
   text: string;
@@ -23,7 +23,7 @@ export type Undoable = {
 };
 
 export interface Notices {
-  say(text: string, action?: Action): void;
+  say(text: string, action?: Action, shownMs?: number): void;
   fail(text: string): void;
   undoable(work: Undoable): void;
 }
@@ -51,7 +51,7 @@ export function MailNoticeProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (!notice) return;
-    const timer = setTimeout(() => setNotice((shown) => (shown === notice ? null : shown)), notice.action ? UNDO_MS : SHOWN_MS);
+    const timer = setTimeout(() => setNotice((shown) => (shown === notice ? null : shown)), notice.shownMs ?? (notice.action ? UNDO_MS : SHOWN_MS));
     return () => clearTimeout(timer);
   }, [notice]);
 
@@ -74,7 +74,7 @@ export function MailNoticeProvider({ children }: { children: ReactNode }) {
 
   const notices = useMemo<Notices>(
     () => ({
-      say: (text, action) => show({ text, action }),
+      say: (text, action, shownMs) => show({ text, action, shownMs }),
       fail(text) {
         haptic("error");
         show({ text, failed: true });

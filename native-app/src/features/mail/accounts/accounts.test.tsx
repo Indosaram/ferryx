@@ -402,7 +402,7 @@ test("POP3 accounts do not offer None as incoming encryption", async () => {
   expect(menuLabels("imap-encryption")).toEqual([say.credentials.encryptions.Tls, say.credentials.encryptions.StartTls]);
   expect(menuLabels("smtp-encryption")).toContain(say.credentials.encryptions.None);
   await act(async () => phone.back());
-  await phone.headerMenu(listWords.more, say.addAccount);
+  await press("mail-account-add");
   await press("provider-other");
   expect(menuLabels("imap-encryption")).toContain(say.credentials.encryptions.None);
   await press("protocol-pop3");

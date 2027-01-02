@@ -8,6 +8,7 @@ import path from "node:path";
 /** The shared client core: compiled from source, so it needs no install and no lockfile entry. */
 const REMOTE_CORE_SRC = path.resolve(__dirname, "../packages/remote-core/src");
 const MAIL_HTML_SRC = path.resolve(__dirname, "../packages/mail-html/src");
+const MAIL_EDITOR_SRC = path.resolve(__dirname, "../packages/mail-editor/src");
 
 const DEV_HOST = "127.0.0.1";
 const DEV_PORT = Number(process.env.FERRYX_DEV_PORT ?? 5173);
@@ -125,16 +126,18 @@ export default defineConfig({
       "@": path.resolve(__dirname, "./src"),
       "@ferryx/remote-core": REMOTE_CORE_SRC,
       "@ferryx/mail-html": MAIL_HTML_SRC,
-      // packages/mail-html has no node_modules of its own.
+      "@ferryx/mail-editor": MAIL_EDITOR_SRC,
+      // The packages have no node_modules of their own.
       dompurify: path.resolve(__dirname, "node_modules/dompurify"),
     },
+    dedupe: ["@tiptap/core", "@tiptap/pm", "@tiptap/starter-kit", "@tiptap/extension-image", "@tiptap/extension-link"],
   },
   clearScreen: false,
   server: {
     host: DEV_HOST,
     port: DEV_PORT,
     strictPort: true,
-    fs: { allow: [__dirname, REMOTE_CORE_SRC, MAIL_HTML_SRC] },
+    fs: { allow: [__dirname, REMOTE_CORE_SRC, MAIL_HTML_SRC, MAIL_EDITOR_SRC] },
     hmr: {
       protocol: "ws",
       host: DEV_HOST,

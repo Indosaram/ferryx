@@ -1,4 +1,4 @@
-import { createContext, type ReactNode, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import type { HandOffAction } from "../../../../modules/ferryx-mail-background";
 import { useConnection, useEngine } from "../../../connection/ConnectionProvider";
@@ -10,7 +10,7 @@ import { useRosterState } from "../../machines/MachinesProvider";
 import { soundForNewMail } from "./behavior";
 import { type ComputerMail, createComputerMail } from "./computer";
 import { createDueMail, type DueMail, type DueMailNow } from "./dueMail";
-import type { HandoffComputer } from "./handoff";
+import { type HandoffComputer, SCHEDULE_HANDOFF_CAPABILITY } from "./handoff";
 import { createLocalMail, type LocalMail, type LocalMailNow } from "./localMail";
 import { MailStoreProvider } from "./MailProvider";
 import { createPhoneMail, type PhoneMail, type PhoneMailNative } from "./phone";
@@ -36,6 +36,8 @@ export type PhoneMailNow = {
   places: readonly MailPlace[];
   place: MailPlace;
   choose(id: string): void;
+  /** The mail of a computer that is not chosen, until `release`. Null when it cannot be reached. */
+  reach(id: string): { mail: ComputerMail; release: () => void } | null;
   /** The computer of `place`, and its connection while there is one. */
   computer: { target: Target; link: Link | null; mail: ComputerMail | null } | null;
 };
@@ -89,6 +91,23 @@ export function PhoneMailProvider({ children, enablePush = noPush, phone: givenP
   const target = machines.find(({ key }) => key === place.machine)?.target ?? null;
   const link = useConnection(target);
 
+  const reach = useCallback(
+    (id: string) => {
+      const target = machines.find(({ key }) => key === id)?.target;
+      if (!target) return null;
+      const { link, release } = engine.take(target);
+      const mail = createComputerMail(id, link, { clock, app: engine.app, network: engine.network, random: Math.random, handOffBytes: device.handOffBytes });
+      return {
+        mail,
+        release() {
+          mail.dispose();
+          release();
+        },
+      };
+    },
+    [machines, engine, device, clock],
+  );
+
   const [opened, setComputer] = useState<ComputerMail | null>(null);
   // For one render after a switch the last computer is still there.
   const computer = opened?.id === place.machine ? opened : null;
@@ -117,8 +136,8 @@ export function PhoneMailProvider({ children, enablePush = noPush, phone: givenP
   }, [source, engine, device, clock]);
 
   const value = useMemo(
-    (): PhoneMailNow | null => (mail ? { ...mail, places, place, choose, computer: target && { target, link, mail: computer } } : null),
-    [mail, places, place, target, link, computer],
+    (): PhoneMailNow | null => (mail ? { ...mail, places, place, choose, reach, computer: target && { target, link, mail: computer } } : null),
+    [mail, places, place, reach, target, link, computer],
   );
   if (!value) return null;
   return (
@@ -161,9 +180,30 @@ export function useDueMail(): DueMailNow {
   return useSyncExternalStore(due.subscribe, due.get);
 }
 
-/** The chosen computer as `handoff.ts` takes it. */
-export function useHandoffComputer(): HandoffComputer | null {
-  const { place, computer } = usePhoneMail();
-  const mail = computer?.mail;
-  return useMemo(() => (mail ? { label: place.label, source: mail } : null), [mail, place.label]);
+/** The computers that can take over scheduled mail of this phone, while a screen asks for them. */
+export function useHandoffComputers(): readonly HandoffComputer[] {
+  const { places, reach } = usePhoneMail();
+  const [computers, setComputers] = useState<readonly HandoffComputer[]>([]);
+  useEffect(() => {
+    let wanted = true;
+    const held = places.flatMap(({ id, label, machine }) => {
+      const computer = machine === null ? null : reach(id);
+      return computer ? [{ ...computer, label }] : [];
+    });
+    for (const { mail, label } of held) {
+      mail.capabilities().then(
+        (can) => {
+          if (wanted && can.has(SCHEDULE_HANDOFF_CAPABILITY)) setComputers((now) => [...now, { label, source: mail }]);
+        },
+        // It is away, and is not offered.
+        () => undefined,
+      );
+    }
+    return () => {
+      wanted = false;
+      setComputers([]);
+      for (const { release } of held) release();
+    };
+  }, [places, reach]);
+  return computers;
 }

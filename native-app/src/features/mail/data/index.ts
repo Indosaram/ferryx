@@ -13,7 +13,7 @@ export type { Mailbox, MessageList, MessagePage } from "./mailbox";
 export { MailStoreProvider, type Read, useAccounts, useFolders, useMailHealth, useMailStore, useMailStoreNow, useMessage, useMessages, useThread, useUnread } from "./MailProvider";
 export type { MailCommands, MailMethods } from "./methods";
 export type { Inbound, PhoneMail, SignInProvider } from "./phone";
-export { type MailPlace, PhoneMailProvider, type PhoneMailProviderProps, useDueMail, useHandoffComputer, useLocalMail, useMailRequests, usePhoneMail, usePhoneMailNow } from "./PhoneMailProvider";
+export { type MailPlace, PhoneMailProvider, type PhoneMailProviderProps, useDueMail, useHandoffComputers, useLocalMail, useMailRequests, usePhoneMail, usePhoneMailNow } from "./PhoneMailProvider";
 export { reconnectAccount } from "./reconnect";
 export type { MailRequest } from "./requests";
 export type { Resource, Snapshot } from "./resource";

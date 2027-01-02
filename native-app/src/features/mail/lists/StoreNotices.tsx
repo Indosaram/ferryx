@@ -15,9 +15,9 @@ const words = {
   flushed: (count: number) => (count === 1 ? "The waiting message was sent" : `${count} waiting messages were sent`),
   unsent: "A waiting message could not be sent. It is still in the outbox.",
   scheduled: {
-    sent: "A scheduled message was sent",
-    failed: "A scheduled message could not be sent.",
-    uncertain: "The mail server did not confirm a scheduled message. Look in Sent before you send it again.",
+    sent: "The message was sent",
+    failed: "A message could not be sent. It is under Scheduled.",
+    uncertain: "The mail server did not confirm a message. Look in Sent before you send it again.",
   },
   agent: { queued: "An agent is about to send mail", sent: "An agent sent mail", cancelled: "The mail of an agent was stopped", failed: "The mail of an agent could not be sent." },
   retried: "The change was saved after signing in",
