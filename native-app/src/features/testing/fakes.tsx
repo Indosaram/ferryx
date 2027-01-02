@@ -9,8 +9,8 @@ import type { Engine } from "../../connection/engine";
 import { initialState } from "../../connection/machine";
 import { fakeAccess, FakeSocket, SESSION } from "../../connection/testing/fakes";
 import type { LiveConnection, RequestOptions, ResponseLike, RoutePreferences, Target } from "../../connection/types";
-import { RootStack } from "../../navigation/RootStack";
 import { createMemoryThemeStorage, ThemeProvider } from "../../ui";
+import { ComputerStack } from "./ComputerStack";
 import { memoryHosts } from "./memoryHosts";
 
 export const MAC: Target = { kind: "account", machineId: "m", name: "Mac" };
@@ -62,7 +62,7 @@ export function engineFor(live: LiveConnection | null): Engine {
 
 export const goTo = createNavigationContainerRef<ParamListBase>();
 
-/** The app's own navigator, opened on a screen of a feature. */
+/** The screens of a computer, opened on a screen of a feature. */
 export function App({ live, screen, params }: { live: LiveConnection | null; screen: string; params: object }) {
   return (
     <GestureHandlerRootView>
@@ -70,7 +70,7 @@ export function App({ live, screen, params }: { live: LiveConnection | null; scr
         <ThemeProvider storage={createMemoryThemeStorage()}>
           <ConnectionProvider access={fakeAccess().port} hosts={memoryHosts()} engine={engineFor(live)}>
             <NavigationContainer ref={goTo} initialState={{ index: 1, routes: [{ name: "Home" }, { name: screen, params }] }}>
-              <RootStack />
+              <ComputerStack />
             </NavigationContainer>
           </ConnectionProvider>
         </ThemeProvider>

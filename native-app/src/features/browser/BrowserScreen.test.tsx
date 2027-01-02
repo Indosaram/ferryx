@@ -1,4 +1,5 @@
 import { act, fireEvent, screen, waitFor } from "@testing-library/react-native";
+import { StyleSheet } from "react-native";
 import { State } from "react-native-gesture-handler";
 import { fireGestureHandler, getByGestureTestId } from "react-native-gesture-handler/jest-utils";
 import { useKeyboardState } from "react-native-keyboard-controller";
@@ -14,6 +15,12 @@ test("the tabs of the worktree are listed, and the picture is acknowledged when 
   expect(browser.sent("browserFrameAck")).toEqual([]);
   await fireEvent(screen.getByTestId("page-picture-1"), "load");
   expect(browser.sent("browserFrameAck")).toHaveLength(1);
+});
+
+test("the page controls stay above the system bar, also once the keyboard was open", async () => {
+  await live();
+  // The library sets the bottom padding of its own view to the height of the keyboard, which is 0 without one.
+  expect(StyleSheet.flatten(screen.getByTestId("browser-body").props.style).paddingBottom).toBeGreaterThan(0);
 });
 
 test("a tap takes control by itself and clicks where the finger is", async () => {

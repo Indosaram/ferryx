@@ -1,6 +1,6 @@
 import type { NativeStackScreenProps } from "@react-navigation/native-stack";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Alert, ScrollView, StyleSheet } from "react-native";
+import { Alert, ScrollView, StyleSheet, View } from "react-native";
 import { KeyboardAvoidingView, useKeyboardState } from "react-native-keyboard-controller";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
@@ -79,24 +79,27 @@ export function BrowserScreen({ route, navigation }: NativeStackScreenProps<Brow
   }, [send, openId, remove]);
 
   return (
-    <KeyboardAvoidingView testID="browser" behavior="padding" automaticOffset style={[styles.screen, { paddingBottom: bottom }]}>
-      <ConnectionStrip link={computer.link} target={target} onSignIn={navigation.popToTop} />
-      {typing ? null : <HandoffCards handoffs={handoffs} open={openId ?? null} onAct={act} onMore={() => navigation.navigate("BrowserHandoffs", { pending: handoffs.pending, open: openId ?? null })} />}
-      {!typing && tabs && tabs.length > 0 ? (
-        <ScrollView horizontal testID="browser-tabs" accessibilityRole="tablist" showsHorizontalScrollIndicator={false} style={styles.tabs} contentContainerStyle={styles.tabRow}>
-          {tabs.map((tab) => (
-            <Button key={tab.browserId} testID={`tab-${tab.browserId}`} kind={tab.browserId === openId ? "secondary" : "plain"} label={nameOf(tab)} onPress={() => choose(tab.browserId)} />
-          ))}
-          <Button testID="tab-new" icon="add" kind={openId === undefined ? "secondary" : "plain"} label={say.newTab} onPress={() => choose(NEW)} />
-        </ScrollView>
-      ) : null}
-      {tabs === null ? (
-        computer.live ? <Loading label={say.listing} /> : null
-      ) : open ? (
-        <PageView key={open.browserId} computer={computer} tab={open} onTitle={onTitle} onActions={onActions} closeTab={isHeadlessBrowserId(open.browserId) ? close : undefined} />
-      ) : (
-        <NewTabForm computer={computer} listFailed={failed} onOpened={onOpened} onCheckAgain={reload} onLeave={navigation.goBack} />
-      )}
+    <KeyboardAvoidingView testID="browser" behavior="padding" automaticOffset style={styles.screen}>
+      {/* The bottom padding of the view above belongs to the keyboard: it replaces one given here. */}
+      <View testID="browser-body" style={[styles.screen, { paddingBottom: typing ? 0 : bottom }]}>
+        <ConnectionStrip link={computer.link} target={target} onSignIn={navigation.popToTop} />
+        {typing ? null : <HandoffCards handoffs={handoffs} open={openId ?? null} onAct={act} onMore={() => navigation.navigate("BrowserHandoffs", { pending: handoffs.pending, open: openId ?? null })} />}
+        {!typing && tabs && tabs.length > 0 ? (
+          <ScrollView horizontal testID="browser-tabs" accessibilityRole="tablist" showsHorizontalScrollIndicator={false} style={styles.tabs} contentContainerStyle={styles.tabRow}>
+            {tabs.map((tab) => (
+              <Button key={tab.browserId} testID={`tab-${tab.browserId}`} kind={tab.browserId === openId ? "secondary" : "plain"} label={nameOf(tab)} onPress={() => choose(tab.browserId)} />
+            ))}
+            <Button testID="tab-new" icon="add" kind={openId === undefined ? "secondary" : "plain"} label={say.newTab} onPress={() => choose(NEW)} />
+          </ScrollView>
+        ) : null}
+        {tabs === null ? (
+          computer.live ? <Loading label={say.listing} /> : null
+        ) : open ? (
+          <PageView key={open.browserId} computer={computer} tab={open} onTitle={onTitle} onActions={onActions} closeTab={isHeadlessBrowserId(open.browserId) ? close : undefined} />
+        ) : (
+          <NewTabForm computer={computer} listFailed={failed} onOpened={onOpened} onCheckAgain={reload} onLeave={navigation.goBack} />
+        )}
+      </View>
     </KeyboardAvoidingView>
   );
 }
