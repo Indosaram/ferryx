@@ -142,10 +142,12 @@ vi.mock("./state/pairedProjectWorktrees", async (importOriginal) => ({
   }],
 }));
 
-vi.mock("./lib/sshHosts", async (importOriginal) => ({
-  ...await importOriginal<typeof import("./lib/sshHosts")>(),
-  useSshHosts: () => ({ hosts: [], loading: false, error: null, refresh: async () => [] }),
-}));
+vi.mock("./lib/sshHosts", async (importOriginal) => {
+  // One value for every render, as the real hook holds its list in state: a list made per render
+  // runs each effect that reads it after every render, and the app then renders without end.
+  const none = { hosts: [], loading: false, error: null, refresh: async () => [] };
+  return { ...await importOriginal<typeof import("./lib/sshHosts")>(), useSshHosts: () => none };
+});
 
 vi.mock("./lib/pairedHostInventory", async (importOriginal) => ({
   ...await importOriginal<typeof import("./lib/pairedHostInventory")>(),
