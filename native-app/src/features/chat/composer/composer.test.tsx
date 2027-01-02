@@ -7,13 +7,10 @@ import { answer, refusal } from "../../worktrees/testing";
 import { chatPhone, composerOf, lost } from "../testing/chatPhone";
 import { press as key, willPick } from "./testing/phoneParts";
 
-const files = new Map<string, Uint8Array>();
-const mockFiles = files;
+const mockFiles = new Map<string, Uint8Array>();
 jest.mock("expo-file-system", () => ({
-  File: class {
-    constructor(readonly uri: string) {}
-    bytes = async () => mockFiles.get(this.uri);
-    delete = () => void mockFiles.delete(this.uri);
+  File: function (uri: string) {
+    return { bytes: async () => mockFiles.get(uri), delete: () => void mockFiles.delete(uri) };
   },
 }));
 jest.mock("expo-clipboard", () => ({ hasImageAsync: jest.fn(async () => false), getImageAsync: jest.fn(), getStringAsync: jest.fn(async () => ""), setStringAsync: jest.fn() }));
@@ -32,12 +29,12 @@ const say = strings.chatWriting;
 
 const clipboard = jest.requireMock<{ hasImageAsync: jest.Mock; getImageAsync: jest.Mock; getStringAsync: jest.Mock }>("expo-clipboard");
 afterEach(() => {
-  files.clear();
+  mockFiles.clear();
   willPick({});
 });
 function picked(name: string, type: string, text = "content", size?: number) {
   const bytes = new TextEncoder().encode(text);
-  files.set(`cache:${name}`, bytes);
+  mockFiles.set(`cache:${name}`, bytes);
   return { uri: `cache:${name}`, name, type, size: size ?? bytes.byteLength };
 }
 const QUEUED = { id: "q1", text: "then the tests", state: "queued" };
@@ -77,7 +74,7 @@ it("a draft is saved for later, listed with its files and used again", async () 
   screen.getByText(say.saved.done);
   expect(phone.kept.get("ferryx.chat.composerStash:v1")).toContain("write the release notes");
   await phone.choose("attach", say.saved.open);
-  await press(screen.getByText("write the release notes").props.testID ?? savedRow());
+  await press(savedRow());
   expect(text()).toBe("write the release notes");
   expect(phone.kept.get("ferryx.chat.composerStash:v1") ?? "[]").not.toContain("release notes");
 });
@@ -131,7 +128,7 @@ it("pictures and files are uploaded, named in the message and sent with it", asy
   await press("send");
   expect(chat.of("POST submit")[0]?.body?.params?.text).toContain("@.ferryx/b.png");
   expect(screen.queryByTestId("tile")).toBeNull();
-  expect(files.size).toBe(0);
+  expect(mockFiles.size).toBe(0);
 });
 
 it("a picture on the clipboard is attached, and short text goes into the message", async () => {
@@ -324,7 +321,7 @@ it("a queued message can stop the turn and go at once", async () => {
 });
 
 it("held messages open, and each can be sent, edited or removed with a way back", async () => {
-  const held = JSON.stringify([{ id: "h1", text: "alpha" }, { id: "h2", text: "beta" }, { id: "h3", text: "gamma" }]);
+  const held = JSON.stringify({ version: 1, messages: [{ id: "h1", text: "alpha" }, { id: "h2", text: "beta" }, { id: "h3", text: "gamma" }] });
   const { phone, chat, press, text } = await chatPhone({ stored: { ...SIGNED_IN, "ferryx.referenceChat.queue:host-1|one": held } });
   await press("held-toggle");
   await press("held-send:h1");

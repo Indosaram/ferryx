@@ -189,7 +189,7 @@ it("the texts of the previous app are there after the upgrade", async () => {
   const { text } = await chatPhone({ stored: {
     ...SIGNED_IN,
     "ferryx.referenceChat.draft:host-1|one": "half a thought",
-    "ferryx.referenceChat.queue:host-1|one": JSON.stringify([{ id: "h1", text: "later" }]),
+    "ferryx.referenceChat.queue:host-1|one": JSON.stringify({ version: 1, messages: [{ id: "h1", text: "later" }] }),
   } });
   expect(text()).toBe("half a thought");
   screen.getByText(say.held.title(1));

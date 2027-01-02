@@ -267,7 +267,7 @@ it("a new chat starts with the chosen agent, model, effort and access, which are
   studio.has.routes["POST /api/v1/sessions"] = () => answer({ sessionId: "three", daemonEpoch: "7" });
   await press("chat-settings");
   await press("new-chat-options");
-  expect(screen.getByTestId("agent:omo").props.accessibilityState).toMatchObject({ selected: true });
+  expect(screen.getByTestId("agent:omo").props.accessibilityState).toMatchObject({ checked: true });
   await press("agent:claude");
   await press("model:opus");
   await press("next-effort:high");
@@ -287,7 +287,7 @@ it("a chat that did not start says why and can be tried again with its message",
   await press("new-chat-options");
   await fireEvent.changeText(screen.getByTestId("first-message"), "hello");
   await press("start-chat");
-  screen.getByText(strings.sessions.startFailed.notInstalled("OmO", "studio"));
+  screen.getByText(strings.sessions.startFailed.notInstalled("OMO", "studio"));
   expect(screen.getByTestId("first-message").props.value).toBe("hello");
   await press("start-chat");
   expect(launches(studio)).toHaveLength(2);
@@ -320,7 +320,7 @@ it("where no agent runs, the message starts a new chat and arrives there once", 
   const { phone, chat, studio, type, press, text } = await chatPhone({ before: ({ has }) => void (has.routes["POST submit"] = () => refusal("AGENT_NOT_RUNNING", 409)) });
   studio.has.routes["POST /api/v1/sessions"] = () => {
     studio.has.sessions = [agent("one"), agent("three")];
-    return answer({ sessionId: "three", daemonEpoch: "7" });
+    return answer(agent("three"));
   };
   await type("fix the login");
   await press("send");
@@ -344,7 +344,7 @@ it("the conversation can go on as a copy in a new session", async () => {
 });
 
 it("the branch and its pull request are in the settings of the chat", async () => {
-  const open = jest.spyOn(Linking, "openURL").mockResolvedValue(true);
+  const open = jest.spyOn(Linking, "openURL").mockResolvedValue(undefined);
   const { press } = await chatPhone({ pullRequest: true });
   await press("chat-settings");
   screen.getByText("ferryx/app/login");
