@@ -215,7 +215,7 @@ impl DaemonSessionService {
         if !self.should_persist_scrollback(session_id) {
             return false;
         }
-        let Some((bytes, end_seq)) = self
+        let Some((bytes, end_seq, missing_output)) = self
             .terminal_service
             .output_hub()
             .scrollback_snapshot_bytes(session_id)
@@ -228,12 +228,14 @@ impl DaemonSessionService {
         if self.pane_continuity.writes_closed() {
             return false;
         }
-        match self
-            .scrollback_persistence
-            .store()
-            .save(session_id.to_string(), bytes)
-            .await
-        {
+        let store = self.scrollback_persistence.store();
+        let id = session_id.to_string();
+        let saved = if missing_output {
+            store.save_partial(id, bytes).await
+        } else {
+            store.save(id, bytes).await
+        };
+        match saved {
             Ok(_) => {
                 self.scrollback_persistence.mark_saved(session_id, end_seq);
                 true

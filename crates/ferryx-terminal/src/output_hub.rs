@@ -10,6 +10,7 @@ use thiserror::Error;
 use tokio::sync::broadcast;
 
 use super::scrollback_budget::{Eviction, ScrollbackBudget};
+use super::scrollback_store::ScrollbackSnapshot;
 use super::PtyError;
 
 const DEFAULT_BUFFER_CAPACITY: usize = 512 * 1024; // 512 KiB
@@ -2385,8 +2386,9 @@ impl TerminalOutputHub {
     }
 
     /// Returns the session's current text-only retained scrollback reconstruction along with its
-    /// sequence revision so callers can skip persisting unchanged sessions.
-    pub fn scrollback_snapshot_bytes(&self, session_id: &str) -> Option<(Vec<u8>, u64)> {
+    /// sequence revision so callers can skip persisting unchanged sessions, and whether output
+    /// is missing from that history.
+    pub fn scrollback_snapshot_bytes(&self, session_id: &str) -> Option<(Vec<u8>, u64, bool)> {
         let session_hub = self.sessions.read().get(session_id).cloned()?;
         let hub = session_hub.read();
         if hub.buffer.retained.text_bytes() == 0 && hub.buffer.retained.pending().bytes.is_empty() {
@@ -2396,19 +2398,17 @@ impl TerminalOutputHub {
         if bytes.is_empty() {
             return None;
         }
-        Some((bytes, hub.buffer.end_sequence().unwrap_or(0)))
+        let sequence = hub.buffer.end_sequence().unwrap_or(0);
+        Some((bytes, sequence, hub.history_incomplete()))
     }
 
     /// Preloads persisted scrollback bytes into `RetainedHistory`, `BoundedBuffer`, and
     /// `ScreenMirror`, followed by a clean dim ANSI restart separator, before the fresh process
     /// begins writing. Feeds the mirror muted so historical BEL / OSC 9·777 alerts, OSC 7501
-    /// program status updates, and VT queries are never re-fired on restore.
-    pub fn preload_scrollback(
-        &self,
-        session_id: &str,
-        bytes: &[u8],
-        saved_at_unix_ms: u64,
-    ) -> bool {
+    /// program status updates, and VT queries are never re-fired on restore. A partial snapshot
+    /// carries a gap seam and makes the session's history incomplete, so attaches report it.
+    pub fn preload_scrollback(&self, session_id: &str, snapshot: &ScrollbackSnapshot) -> bool {
+        let bytes = snapshot.bytes.as_slice();
         if bytes.is_empty() {
             return false;
         }
@@ -2419,11 +2419,15 @@ impl TerminalOutputHub {
         if cleaned.is_empty() {
             return false;
         }
-        let separator = crate::scrollback_store::format_restored_separator(saved_at_unix_ms);
+        let separator = crate::scrollback_store::format_restored_separator(snapshot.saved_at_unix_ms);
         let needs_sgr_reset = !cleaned.ends_with(b"\x1b[0m");
         let mut payload = Vec::with_capacity(
             cleaned.len() + if needs_sgr_reset { 4 } else { 0 } + separator.len(),
         );
+        // A history saved after an earlier partial restore already shows where output is missing.
+        if snapshot.truncated && !cleaned.windows(GAP_SEAM.len()).any(|seen| seen == GAP_SEAM) {
+            payload.extend_from_slice(GAP_SEAM);
+        }
         payload.extend_from_slice(&cleaned);
         if needs_sgr_reset {
             payload.extend_from_slice(b"\x1b[0m");
@@ -2442,6 +2446,9 @@ impl TerminalOutputHub {
             hub.buffer.retained.seal();
             if let Some(screen) = hub.screen.as_ref() {
                 screen.lock().feed_replay(&payload);
+            }
+            if snapshot.truncated {
+                hub.note_missing_history();
             }
             hub.buffer.retained.retained_bytes()
         };

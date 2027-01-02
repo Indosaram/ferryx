@@ -8483,12 +8483,9 @@ impl DaemonSessionService {
                             attribution_bin: pane_options.attribution_bin,
                             ..Default::default()
                         },
-                        restore.as_ref().and_then(|restore| {
-                            restore
-                                .preloaded_scrollback
-                                .as_ref()
-                                .map(|snap| (snap.bytes.as_slice(), snap.saved_at_unix_ms))
-                        }),
+                        restore
+                            .as_ref()
+                            .and_then(|restore| restore.preloaded_scrollback.as_ref()),
                         restore.as_ref().and_then(|restore| restore.notice.as_deref()),
                     )
                     .map_err(|e| SpawnError::Other(e.to_string()))?;

@@ -70,6 +70,8 @@ pub enum ScrollbackStoreError {
 pub struct ScrollbackSnapshot {
     pub bytes: Vec<u8>,
     pub saved_at_unix_ms: u64,
+    /// Part of the session's history is not in `bytes`: the tail was cut to the size cap, or
+    /// output had already been lost when it was saved. A restore reports it as a gap.
     pub truncated: bool,
 }
 
@@ -159,6 +161,21 @@ impl ScrollbackDiskStore {
         .map_err(|err| ScrollbackStoreError::Blocking(err.message))?
     }
 
+    /// [`Self::save`] for a history that is already missing output, so that the snapshot is
+    /// marked partial even when it fits the cap.
+    pub async fn save_partial(
+        &self,
+        session_id: String,
+        raw_bytes: Vec<u8>,
+    ) -> Result<ScrollbackSnapshot, ScrollbackStoreError> {
+        let store = self.clone();
+        ferryx_foundation::blocking::run_blocking(move || {
+            Ok(store.write_blocking(&session_id, &raw_bytes, current_unix_ms(), true))
+        })
+        .await
+        .map_err(|err| ScrollbackStoreError::Blocking(err.message))?
+    }
+
     /// Loads and verifies the saved snapshot for `session_id` via `run_blocking`.
     /// Returns `Ok(None)` when no snapshot exists; corrupt or future-version files return `Err`.
     pub async fn load(
@@ -211,6 +228,16 @@ impl ScrollbackDiskStore {
         raw_bytes: &[u8],
         saved_at_unix_ms: u64,
     ) -> Result<ScrollbackSnapshot, ScrollbackStoreError> {
+        self.write_blocking(session_id, raw_bytes, saved_at_unix_ms, false)
+    }
+
+    fn write_blocking(
+        &self,
+        session_id: &str,
+        raw_bytes: &[u8],
+        saved_at_unix_ms: u64,
+        missing_output: bool,
+    ) -> Result<ScrollbackSnapshot, ScrollbackStoreError> {
         let safe = sanitize_session_id(session_id)?;
         let path = self.snapshot_path(&safe)?;
 
@@ -227,7 +254,7 @@ impl ScrollbackDiskStore {
             }
             (slice.to_vec(), true)
         } else {
-            (prepared, false)
+            (prepared, missing_output)
         };
 
         let encoded = encode_snapshot(&tail, saved_at_unix_ms, truncated)?;
@@ -1805,8 +1832,11 @@ mod tests {
         // Include a BEL and a device query (`CSI c`) to verify preload mutes alerts and strips queries.
         assert!(hub.preload_scrollback(
             "restored-1",
-            b"\x1b[31mprior output\x07\x1b[c",
-            1_798_865_252_000,
+            &ScrollbackSnapshot {
+                bytes: b"\x1b[31mprior output\x07\x1b[c".to_vec(),
+                saved_at_unix_ms: 1_798_865_252_000,
+                truncated: false,
+            },
         ));
         // Check alerts immediately after preload (before any live publish drains them).
         let alerts = hub.take_terminal_alerts("restored-1").unwrap();
@@ -1855,16 +1885,63 @@ mod tests {
         );
 
         // `scrollback_snapshot_bytes` returns the text timeline and advances its revision on output.
-        let (snap1, seq1) = hub
+        let (snap1, seq1, _) = hub
             .scrollback_snapshot_bytes("restored-1")
             .expect("snapshot");
         assert!(String::from_utf8_lossy(&snap1).contains("fresh prompt$ "));
         hub.publish("restored-1", b"ls\r\n".as_slice());
-        let (snap2, seq2) = hub
+        let (snap2, seq2, _) = hub
             .scrollback_snapshot_bytes("restored-1")
             .expect("snapshot2");
         assert!(seq2 > seq1);
         assert!(String::from_utf8_lossy(&snap2).contains("ls\r\n"));
+    }
+
+    #[test]
+    fn a_partial_snapshot_is_restored_with_one_gap_and_stays_partial_when_saved_again() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = ScrollbackDiskStore::with_limits(dir.path().to_path_buf(), 32, 1024 * 1024);
+        let cut = store
+            .save_blocking("cut", b"an early line that is cut off\r\nthe last line\r\n")
+            .unwrap();
+        assert!(cut.truncated);
+        let whole = store.save_blocking("whole", b"short\r\n").unwrap();
+        assert!(!whole.truncated);
+
+        let hub = TerminalOutputHub::new(512 * 1024);
+        let restore = |id: &str, snapshot: &ScrollbackSnapshot| {
+            drop(hub.register_session(id));
+            hub.record_initial_size(id, 80, 24);
+            assert!(hub.preload_scrollback(id, snapshot));
+            let (attachment, _, _) = hub
+                .subscribe_with_screen_mirror_for_owner(id, Some(1), false)
+                .expect("attach");
+            let (bytes, _, missing_output) = hub.scrollback_snapshot_bytes(id).expect("history");
+            (attachment.snapshot.gap, bytes, missing_output)
+        };
+        let seams = |bytes: &[u8]| {
+            String::from_utf8_lossy(bytes)
+                .matches("output stream gap")
+                .count()
+        };
+
+        let (gap, bytes, missing_output) = restore("whole-again", &whole);
+        assert_eq!((gap, seams(&bytes), missing_output), (None, 0, false));
+
+        let (gap, bytes, missing_output) = restore("cut-again", &cut);
+        assert!(gap.is_some());
+        assert!(missing_output);
+        assert_eq!(seams(&bytes), 1);
+
+        // The next restart restores what this one saved, without stacking a second seam.
+        let again = ScrollbackSnapshot {
+            bytes,
+            saved_at_unix_ms: cut.saved_at_unix_ms,
+            truncated: true,
+        };
+        let (gap, bytes, _) = restore("cut-twice", &again);
+        assert!(gap.is_some());
+        assert_eq!(seams(&bytes), 1);
     }
 
     #[test]

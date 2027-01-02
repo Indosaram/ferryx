@@ -1260,7 +1260,7 @@ impl TerminalService {
         workspace_id: Option<String>,
         vault_env: Option<ferryx_terminal::pty::VaultSessionEnv>,
         pane_env: super::spawn_env::PaneEnvInputs,
-        preloaded_scrollback: Option<(&[u8], u64)>,
+        preloaded_scrollback: Option<&super::scrollback_store::ScrollbackSnapshot>,
         preamble: Option<&str>,
     ) -> Result<(String, watch::Receiver<()>), PtyError> {
         let (session_id, pty_rx) = self.pty_manager.spawn_in_worktree_resolved_with_pane_env(
@@ -1395,7 +1395,7 @@ impl TerminalService {
         mut pty_rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
         cols: u16,
         rows: u16,
-        preloaded_scrollback: Option<(&[u8], u64)>,
+        preloaded_scrollback: Option<&super::scrollback_store::ScrollbackSnapshot>,
         preamble: Option<&str>,
     ) -> (String, watch::Receiver<()>) {
         self.lifecycle.lock().mark_running(session_id.clone());
@@ -1404,9 +1404,8 @@ impl TerminalService {
         // Preload persisted scrollback before enabling live program-status/query capture and
         // before pumping PTY bytes so historical alerts/queries never re-fire and live output
         // lands cleanly after the restart separator.
-        if let Some((bytes, saved_at_unix_ms)) = preloaded_scrollback {
-            self.output_hub
-                .preload_scrollback(&session_id, bytes, saved_at_unix_ms);
+        if let Some(snapshot) = preloaded_scrollback {
+            self.output_hub.preload_scrollback(&session_id, snapshot);
         }
         // A local PTY: this daemon owns OSC 7501 and unattached VT query replies.
         self.output_hub.enable_program_status(&session_id);

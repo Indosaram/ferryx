@@ -300,32 +300,43 @@ pub fn simple_input_ack_message(input_seq: u64) -> Message {
     )
 }
 
-/// Writes one additive [`InputDeliveryEnvelope`] to `backend` and returns its
-/// [`simple_input_ack_message`] ONLY when the PTY write succeeds.
+/// Writes one additive [`InputDeliveryEnvelope`] to `backend` as `device` and returns its
+/// [`simple_input_ack_message`] ONLY when the PTY write succeeds. The input fence runs first:
+/// `Err` carries the `inputHeld` frame of a device that does not hold input, or nothing when the
+/// frame may not be written or its write failed. `on_admitted` runs just before the write.
+#[allow(clippy::too_many_arguments)]
 pub async fn write_simple_input_envelope(
     backend: &Arc<dyn RemoteSessionBackend>,
     session_id: &str,
     envelope: &InputDeliveryEnvelope,
+    device: &crate::remote::input_fence::InputDevice,
     can_control: bool,
     is_ssh: bool,
     is_outage: bool,
-) -> Option<Message> {
+    on_admitted: impl FnOnce(),
+) -> Result<Message, Option<Message>> {
     if !can_control || is_outage || envelope.input_seq == 0 {
-        return None;
+        return Err(None);
     }
-    if is_ssh {
-        let generation = envelope.generation.as_deref()?.parse::<u64>().ok()?;
-        backend
-            .write_generation(session_id, generation, envelope.data.as_bytes())
-            .await
-            .ok()?;
+    let generation = if is_ssh {
+        let generation = envelope.generation.as_deref().and_then(|g| g.parse::<u64>().ok());
+        Some(generation.ok_or(None)?)
     } else {
-        backend
-            .write_input(session_id, envelope.data.as_bytes())
-            .await
-            .ok()?;
+        None
+    };
+    let data = envelope.data.as_bytes();
+    if let Some(refusal) =
+        crate::remote::server::input_writes::input_fence_refusal_message(device, session_id, data)
+    {
+        return Err(Some(refusal));
     }
-    Some(simple_input_ack_message(envelope.input_seq))
+    on_admitted();
+    match generation {
+        Some(generation) => backend.write_generation(session_id, generation, data).await,
+        None => backend.write_input(session_id, data).await,
+    }
+    .map_err(|_| None)?;
+    Ok(simple_input_ack_message(envelope.input_seq))
 }
 
 pub async fn handle_terminal_socket(
@@ -773,43 +784,39 @@ pub async fn handle_terminal_socket(
                             )
                         });
                         if can_control && !is_outage {
-                            let bytes = envelope.data.as_bytes();
-                            let valid_target = !is_ssh
-                                || envelope
-                                    .generation
-                                    .as_deref()
-                                    .is_some_and(|g| g.parse::<u64>().is_ok());
-                            if valid_target {
-                                note_remote_input(&read_state, bytes);
-                                agent_control_service::note_raw_write(
-                                    &input_marks,
-                                    &session_id_clone,
-                                    bytes,
-                                );
-                                if !is_ssh {
-                                    agent_control_service::note_human_keystrokes_bytes(
-                                        &session_id_clone,
-                                        bytes,
-                                    );
-                                }
-                            }
                             let ack = write_simple_input_envelope(
                                 &session_backend,
                                 &session_id_clone,
                                 &envelope,
+                                &input_device,
                                 can_control,
                                 is_ssh,
                                 is_outage,
+                                || {
+                                    let bytes = envelope.data.as_bytes();
+                                    note_remote_input(&read_state, bytes);
+                                    agent_control_service::note_raw_write(
+                                        &input_marks,
+                                        &session_id_clone,
+                                        bytes,
+                                    );
+                                    if !is_ssh {
+                                        agent_control_service::note_human_keystrokes_bytes(
+                                            &session_id_clone,
+                                            bytes,
+                                        );
+                                    }
+                                },
                             )
                             .await;
-                            if !is_ssh && ack.is_some() {
+                            if !is_ssh && ack.is_ok() {
                                 reference_chat_runtime().input.note_raw_input(
                                     &session_id_clone,
                                     reference_input::SystemReferenceClock.now_ms(),
                                 );
                             }
-                            if let Some(ack) = ack {
-                                if input_answer_tx.send(ack).await.is_err() {
+                            if let Some(answer) = ack.map_or_else(|refusal| refusal, Some) {
+                                if input_answer_tx.send(answer).await.is_err() {
                                     break;
                                 }
                             }
@@ -915,6 +922,7 @@ pub async fn ssh_control(
 mod tests {
     use super::*;
     use crate::remote::backend::RemoteSessionDetails;
+    use crate::remote::input_fence::InputDevice;
     use futures_util::future::BoxFuture;
 
     #[derive(Default)]
@@ -1055,6 +1063,7 @@ mod tests {
     async fn write_simple_input_envelope_acks_monotonic_local_writes_and_suppresses_failures() {
         let stub = Arc::new(StubSessionBackend::default());
         let backend: Arc<dyn RemoteSessionBackend> = stub.clone();
+        let device = InputDevice::PairedDevice("simple-input".into());
 
         for (seq, payload) in [(1u64, "echo ok"), (2u64, "\r")] {
             let env = InputDeliveryEnvelope {
@@ -1063,7 +1072,7 @@ mod tests {
                 input_seq: seq,
                 generation: None,
             };
-            let msg = write_simple_input_envelope(&backend, "sess-1", &env, true, false, false)
+            let msg = write_simple_input_envelope(&backend, "sess-1", &env, &device, true, false, false, || ())
                 .await
                 .expect("ack returned on successful write");
             let Message::Text(text) = msg else {
@@ -1091,15 +1100,15 @@ mod tests {
             generation: None,
         };
         assert!(
-            write_simple_input_envelope(&backend, "sess-1", &view_only, false, false, false)
+            write_simple_input_envelope(&backend, "sess-1", &view_only, &device, false, false, false, || ())
                 .await
-                .is_none()
+                .is_err()
         );
         // Outage must neither write nor ack.
         assert!(
-            write_simple_input_envelope(&backend, "sess-1", &view_only, true, false, true)
+            write_simple_input_envelope(&backend, "sess-1", &view_only, &device, true, false, true, || ())
                 .await
-                .is_none()
+                .is_err()
         );
         assert_eq!(stub.local_writes.lock().len(), 2);
 
@@ -1107,9 +1116,9 @@ mod tests {
         stub.fail_writes
             .store(true, std::sync::atomic::Ordering::Release);
         assert!(
-            write_simple_input_envelope(&backend, "sess-1", &view_only, true, false, false)
+            write_simple_input_envelope(&backend, "sess-1", &view_only, &device, true, false, false, || ())
                 .await
-                .is_none()
+                .is_err()
         );
     }
 
@@ -1117,6 +1126,7 @@ mod tests {
     async fn write_simple_input_envelope_enforces_ssh_generation_fencing() {
         let stub = Arc::new(StubSessionBackend::default());
         let backend: Arc<dyn RemoteSessionBackend> = stub.clone();
+        let device = InputDevice::PairedDevice("simple-input".into());
 
         // Missing or invalid generation on SSH is rejected without writing or acking.
         let missing_gen = InputDeliveryEnvelope {
@@ -1126,9 +1136,9 @@ mod tests {
             generation: None,
         };
         assert!(
-            write_simple_input_envelope(&backend, "ssh-1", &missing_gen, true, true, false)
+            write_simple_input_envelope(&backend, "ssh-1", &missing_gen, &device, true, true, false, || ())
                 .await
-                .is_none()
+                .is_err()
         );
         assert!(stub.ssh_writes.lock().is_empty());
 
@@ -1139,7 +1149,7 @@ mod tests {
             input_seq: 2,
             generation: Some("9".into()),
         };
-        let msg = write_simple_input_envelope(&backend, "ssh-1", &valid_ssh, true, true, false)
+        let msg = write_simple_input_envelope(&backend, "ssh-1", &valid_ssh, &device, true, true, false, || ())
             .await
             .expect("ssh ack");
         let Message::Text(text) = msg else {
@@ -1151,6 +1161,49 @@ mod tests {
             *stub.ssh_writes.lock(),
             vec![("ssh-1".to_owned(), 9, b"\r".to_vec())]
         );
+    }
+
+    #[tokio::test]
+    async fn write_simple_input_envelope_refuses_a_device_that_does_not_hold_input() {
+        let stub = Arc::new(StubSessionBackend::default());
+        let backend: Arc<dyn RemoteSessionBackend> = stub.clone();
+        let holder = InputDevice::PairedDevice("simple-holder".into());
+        let other = InputDevice::PairedDevice("simple-other".into());
+        let env = InputDeliveryEnvelope {
+            kind: "input".into(),
+            data: "ls\r".into(),
+            input_seq: 1,
+            generation: None,
+        };
+        let session = "sess-simple-fence";
+        let write = |device, admitted| {
+            write_simple_input_envelope(
+                &backend, session, &env, device, true, false, false, admitted,
+            )
+        };
+
+        write(&holder, || ()).await.expect("the first writer holds input");
+        let mut noted = false;
+        let refusal = write_simple_input_envelope(
+            &backend,
+            session,
+            &env,
+            &other,
+            true,
+            false,
+            false,
+            || noted = true,
+        )
+        .await
+        .expect_err("a non-holder is refused");
+        let Some(Message::Text(text)) = refusal else {
+            panic!("expected an inputHeld frame, got {refusal:?}");
+        };
+        let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(frame["type"], crate::remote::input_fence::INPUT_HELD_MESSAGE);
+        assert!(!noted);
+        write(&holder, || ()).await.expect("the holder still types");
+        assert_eq!(stub.local_writes.lock().len(), 2);
     }
 
     use super::grant_refusal_response;

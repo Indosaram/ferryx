@@ -835,43 +835,39 @@ pub async fn handle_terminal_grid_socket(
                             )
                         });
                         if can_control && !is_outage {
-                            let bytes = envelope.data.as_bytes();
-                            let valid_target = !is_ssh
-                                || envelope
-                                    .generation
-                                    .as_deref()
-                                    .is_some_and(|g| g.parse::<u64>().is_ok());
-                            if valid_target {
-                                note_remote_input(&read_state, bytes);
-                                agent_control_service::note_raw_write(
-                                    &input_marks,
-                                    &session_id_clone,
-                                    bytes,
-                                );
-                                if !is_ssh {
-                                    agent_control_service::note_human_keystrokes_bytes(
-                                        &session_id_clone,
-                                        bytes,
-                                    );
-                                }
-                            }
                             let ack = write_simple_input_envelope(
                                 &session_backend,
                                 &session_id_clone,
                                 &envelope,
+                                &input_device,
                                 can_control,
                                 is_ssh,
                                 is_outage,
+                                || {
+                                    let bytes = envelope.data.as_bytes();
+                                    note_remote_input(&read_state, bytes);
+                                    agent_control_service::note_raw_write(
+                                        &input_marks,
+                                        &session_id_clone,
+                                        bytes,
+                                    );
+                                    if !is_ssh {
+                                        agent_control_service::note_human_keystrokes_bytes(
+                                            &session_id_clone,
+                                            bytes,
+                                        );
+                                    }
+                                },
                             )
                             .await;
-                            if !is_ssh && ack.is_some() {
+                            if !is_ssh && ack.is_ok() {
                                 reference_chat_runtime().input.note_raw_input(
                                     &session_id_clone,
                                     reference_input::SystemReferenceClock.now_ms(),
                                 );
                             }
-                            if let Some(ack) = ack {
-                                if !send_bounded_grid_message(&recv_tx, ack).await {
+                            if let Some(answer) = ack.map_or_else(|refusal| refusal, Some) {
+                                if !send_bounded_grid_message(&recv_tx, answer).await {
                                     break;
                                 }
                             }
