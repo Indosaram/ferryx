@@ -367,6 +367,9 @@ test("another computer's mail replaces this phone's, over its own connection", a
   expect(screen.getByText(say.oauthStep.onComputer("Gmail", "attic"))).toBeTruthy();
 });
 
+// The system menu as a plain view, so that its entries can be read.
+jest.mock("@expo/ui/community/menu", () => ({ MenuView: jest.requireActual("react-native").View }));
+
 const menuLabels = (testID: string): string[] => {
   let node: ReturnType<typeof screen.getByTestId> | null = screen.getByTestId(testID);
   while (node && !Array.isArray(node.props.actions)) node = node.parent;
