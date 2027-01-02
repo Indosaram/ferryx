@@ -10,18 +10,12 @@ use std::collections::HashSet;
 use ferryx_hub::spend_guard::{account_fallback_chain, authorize_account_switch, Refusal};
 use serde::Serialize;
 
-use super::{AccountProvider, AgentAccountProfile, QuotaStatus};
+use super::{AccountProvider, AgentAccountProfile};
 
-/// Weight of an account whose headroom is not known (never sampled, stale, probe off/failed):
-/// neither preferred nor treated as exhausted.
-pub const NEUTRAL_WEIGHT: u32 = 5;
-pub const MAX_WEIGHT: u32 = 10;
-/// A weekly window resetting within this long with unused quota earns the urgency boost.
-pub const WEEKLY_URGENCY_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
-pub const WEEKLY_URGENCY_MIN_REMAINING_PCT: f64 = 25.0;
-pub const WEEKLY_URGENCY_BOOST: u32 = 3;
-/// Below this weekly headroom an account is only used at the lowest weight.
-pub const WEEKLY_RESERVE_PCT: f64 = 10.0;
+pub use super::{
+    account_weight, MAX_WEIGHT, NEUTRAL_WEIGHT, WEEKLY_RESERVE_PCT, WEEKLY_URGENCY_BOOST,
+    WEEKLY_URGENCY_MIN_REMAINING_PCT, WEEKLY_URGENCY_WINDOW_MS,
+};
 
 pub const AUTOMATIC_ROUND_ROBIN_REASON: &str = "automatic_round_robin";
 pub const MANUAL_SELECTION_REASON: &str = "manual_selection";
@@ -58,49 +52,6 @@ impl AccountRouteError {
             Self::ProviderMismatch => "PROVIDER_MISMATCH",
         }
     }
-}
-
-fn pct_weight(remaining_pct: f64) -> u32 {
-    if remaining_pct.is_nan() || remaining_pct <= 0.0 {
-        0
-    } else {
-        ((remaining_pct.min(100.0) / 10.0).ceil() as u32).clamp(1, MAX_WEIGHT)
-    }
-}
-
-/// The routing weight of `profile` at `now_ms`.
-///
-/// `Fresh` readings weigh by five-hour headroom (0 when exhausted) with a boost when a weekly
-/// window with unused quota resets soon, and drop to 1 when weekly headroom is nearly gone.
-/// Every other state weighs [`NEUTRAL_WEIGHT`], capped by its last good numbers but never 0:
-/// an old or missing reading is not evidence of exhaustion.
-pub fn account_weight(profile: &AgentAccountProfile, now_ms: u64) -> u32 {
-    let Some(snapshot) = profile
-        .last_quota
-        .as_ref()
-        .map(|snapshot| snapshot.effective(now_ms, profile.provider.probe_cadence_ms()))
-    else {
-        return NEUTRAL_WEIGHT;
-    };
-    let headroom = snapshot.five_hour_remaining_pct.map(pct_weight);
-    if snapshot.status != QuotaStatus::Fresh {
-        return headroom.map_or(NEUTRAL_WEIGHT, |weight| weight.clamp(1, NEUTRAL_WEIGHT));
-    }
-    let mut weight = headroom.unwrap_or(NEUTRAL_WEIGHT);
-    if weight == 0 {
-        return 0;
-    }
-    if let Some(weekly) = snapshot.weekly_remaining_pct {
-        let resets_soon = snapshot
-            .weekly_resets_at_ms
-            .is_some_and(|reset| reset > now_ms && reset - now_ms <= WEEKLY_URGENCY_WINDOW_MS);
-        if resets_soon && weekly >= WEEKLY_URGENCY_MIN_REMAINING_PCT {
-            weight += WEEKLY_URGENCY_BOOST;
-        } else if weekly < WEEKLY_RESERVE_PCT {
-            weight = 1;
-        }
-    }
-    weight
 }
 
 /// Interleaved weighted round robin over the owner chain.
@@ -218,7 +169,7 @@ pub fn authorize_account_selection(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::QuotaSnapshot;
+    use crate::{QuotaSnapshot, QuotaStatus};
 
     const NOW: u64 = 10_000_000_000;
 

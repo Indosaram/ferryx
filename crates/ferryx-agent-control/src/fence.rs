@@ -392,6 +392,94 @@ pub async fn admit_stamped_on(ratchet: &FenceRatchet) -> Result<(), FenceRefusal
     }
 }
 
+/// Wire code when an automated dispatch (such as usage-limit auto-resume) is cancelled because
+/// human or foreign input reached the pane after the pause began.
+pub const CANCELLED_BY_HUMAN_INPUT: &str = "CANCELLED_BY_HUMAN_INPUT";
+
+/// Per-pane human-input fence for automated dispatches (e.g. usage-limit auto-resume).
+///
+/// Captures the pane's input watermark (`paused_at_seq`) when an automated hold begins. Before
+/// the automated resume types any byte into the pane, [`Self::check`] proves that no human or
+/// foreign input arrived in `session_id` after `paused_at_seq`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HumanInputFence {
+    pub session_id: String,
+    pub paused_at_seq: u64,
+}
+
+/// Why an automated send gated by [`HumanInputFence`] was refused before typing.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum HumanInputFenceError {
+    #[error(
+        "{CANCELLED_BY_HUMAN_INPUT}: human or foreign input arrived in session {session_id} after sequence {paused_at_seq} (current {current_seq})"
+    )]
+    HumanInputObserved {
+        session_id: String,
+        paused_at_seq: u64,
+        current_seq: u64,
+    },
+    #[error(transparent)]
+    SupervisorFence(#[from] FenceRefusal),
+}
+
+impl HumanInputFenceError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::HumanInputObserved { .. } => CANCELLED_BY_HUMAN_INPUT,
+            Self::SupervisorFence(refusal) => refusal.code(),
+        }
+    }
+}
+
+impl HumanInputFence {
+    /// Captures the current input watermark of `bus` for `session_id`.
+    pub fn capture(bus: &crate::events::AgentEventBus, session_id: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            paused_at_seq: bus.input_cursor(),
+        }
+    }
+
+    /// Constructs a fence from an already-recorded `paused_at_seq` watermark.
+    pub fn at(session_id: impl Into<String>, paused_at_seq: u64) -> Self {
+        Self {
+            session_id: session_id.into(),
+            paused_at_seq,
+        }
+    }
+
+    /// Verifies that no human or foreign input (other than `request_id` itself) reached
+    /// `self.session_id` after `self.paused_at_seq`.
+    pub fn check(
+        &self,
+        bus: &crate::events::AgentEventBus,
+        request_id: &str,
+    ) -> Result<(), HumanInputFenceError> {
+        if bus.foreign_input_since(&self.session_id, self.paused_at_seq, request_id) {
+            return Err(HumanInputFenceError::HumanInputObserved {
+                session_id: self.session_id.clone(),
+                paused_at_seq: self.paused_at_seq,
+                current_seq: bus.latest_human_input_seq(&self.session_id, Some(request_id)),
+            });
+        }
+        Ok(())
+    }
+
+    /// Enforces both the per-pane human-input fence and the supervisor lease [`FenceRatchet`]
+    /// immediately before typing an automated resume into the pane.
+    pub async fn admit_automated_send(
+        &self,
+        bus: &crate::events::AgentEventBus,
+        ratchet: &FenceRatchet,
+        request_id: &str,
+    ) -> Result<(), HumanInputFenceError> {
+        self.check(bus, request_id)?;
+        admit_stamped_on(ratchet).await?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -660,5 +748,61 @@ mod tests {
             wire(Some(fence("acct", 9).for_bot("work"))),
             (Some(9), Some("acct".into()), Some("work".into()))
         );
+    }
+
+    #[tokio::test]
+    async fn human_input_fence_cancels_on_same_pane_typing_and_ignores_other_panes() {
+        install_source(None);
+        let bus = crate::events::AgentEventBus::new(32);
+        let ratchet = FenceRatchet::load(None);
+        // Prior input before pause is below the fence watermark.
+        bus.note_input("pane-a", None);
+        let fence = HumanInputFence::capture(&bus, "pane-a");
+
+        // Typing into a sibling pane never trips pane-a's fence.
+        bus.note_input("pane-b", None);
+        assert_eq!(fence.check(&bus, "auto-resume:pane-a:100:1"), Ok(()));
+        assert_eq!(
+            fence
+                .admit_automated_send(&bus, &ratchet, "auto-resume:pane-a:100:1")
+                .await,
+            Ok(())
+        );
+
+        // The automated send's own request_id is idempotent and does not self-cancel.
+        bus.note_input("pane-a", Some("auto-resume:pane-a:100:1"));
+        assert_eq!(fence.check(&bus, "auto-resume:pane-a:100:1"), Ok(()));
+
+        // Raw human typing into pane-a trips the fence immediately.
+        bus.note_input("pane-a", None);
+        let err = fence
+            .admit_automated_send(&bus, &ratchet, "auto-resume:pane-a:100:1")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), CANCELLED_BY_HUMAN_INPUT);
+        assert!(matches!(
+            err,
+            HumanInputFenceError::HumanInputObserved {
+                ref session_id,
+                paused_at_seq: 1,
+                current_seq,
+            } if session_id == "pane-a" && current_seq > 1
+        ));
+    }
+
+    #[tokio::test]
+    async fn human_input_fence_also_enforces_supervisor_ratchet() {
+        let bus = crate::events::AgentEventBus::new(32);
+        let ratchet = FenceRatchet::load(None);
+        ratchet.admit(&fence("acct", 12)).await.unwrap();
+        install_source(Some(Arc::new(BotSource("default"))));
+
+        let hf = HumanInputFence::capture(&bus, "pane-a");
+        let err = hf
+            .admit_automated_send(&bus, &ratchet, "auto-resume:pane-a:200:0")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), STALE_SUPERVISOR_FENCE);
+        install_source(None);
     }
 }

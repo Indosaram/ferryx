@@ -22,6 +22,10 @@ import {
   type QuotaSnapshot,
 } from "../../lib/agentAccounts";
 import { cn } from "../../lib/cn";
+import {
+  saveAutoResumeOnLimitReset,
+  useAutoResumeOnLimitReset,
+} from "../../lib/usageLimitAutoResume";
 import { userFacingError, type PlainError } from "../../lib/userFacingError";
 import { Button } from "../ui/button";
 import { ErrorNote } from "../ui/ErrorNote";
@@ -142,6 +146,7 @@ export function AgentAccountsSection({
   const [draftLabel, setDraftLabel] = useState("");
   const [draftProbeOptIn, setDraftProbeOptIn] = useState(false);
   const [chainPick, setChainPick] = useState<Partial<Record<AccountProvider, string>>>({});
+  const autoResumeOnLimitReset = useAutoResumeOnLimitReset();
 
   const reload = useCallback(async () => {
     try {
@@ -510,6 +515,23 @@ export function AgentAccountsSection({
             </div>
           );
         })}
+      </SettingsGroup>
+
+      <SettingsGroup
+        title="Usage-limit auto-resume"
+        description="Opt-in automatic continuation when a Claude or Codex pane hits a usage cap."
+      >
+        <SettingRow
+          label="Auto-resume on usage-limit reset"
+          description="Off by default. When enabled, Ferryx first checks your owner-approved fallback chain for an account with remaining quota; otherwise it waits until the limit resets (or an early fresh quota probe shows headroom) and resumes automatically. Typing in the pane cancels auto-resume immediately."
+        >
+          <Switch
+            id="settings-auto-resume-on-limit-reset"
+            aria-label="Auto-resume on usage-limit reset"
+            checked={autoResumeOnLimitReset}
+            onCheckedChange={(checked) => saveAutoResumeOnLimitReset(checked)}
+          />
+        </SettingRow>
       </SettingsGroup>
     </div>
   );
