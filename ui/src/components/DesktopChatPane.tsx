@@ -27,7 +27,11 @@ import type { AnnounceLevel } from "../remote/chat/messages/announcer";
 import { imageActionHandlers } from "../remote/chat/messages/imageActions";
 import type { HostSttOption } from "../remote/chat/useMultiDictation";
 import { usePaneChatPreferences } from "../lib/usePaneChatPreferences";
-import type { VoiceCallPort, VoiceCallStatus } from "../lib/voiceCall";
+import {
+  VOICE_SETTINGS_CHANGED_EVENT,
+  type VoiceCallPort,
+  type VoiceCallStatus,
+} from "../lib/voiceCall";
 import { desktopVoicePort } from "../lib/voiceCallPort";
 import { useVoiceConversation } from "../lib/useVoiceConversation";
 import {
@@ -129,7 +133,7 @@ export interface DesktopChatPaneProps {
   readonly readsWithoutAgent?: boolean;
   /** Told whether the transcript's last read failed; the owner then shows it and the pane draws no warning. */
   readonly onReconnecting?: (reconnecting: boolean) => void;
-  /** The Live conversation port; the desktop one when absent, none when null. */
+  /** Explicit voice conversation port (e.g. SupervisorChatSurface); omitted in regular coding tabs. */
   readonly voicePort?: VoiceCallPort | null;
   /** Optional checkpoint IPC override for worktree checkpoints and turn rewind actions. */
   readonly checkpointsApi?: WorktreeCheckpointsApi;
@@ -274,16 +278,21 @@ export function DesktopChatPane({
       return;
     }
     let alive = true;
-    void voicePort
-      .status()
-      .then((next) => {
-        if (alive) setProbedVoiceStatus(next);
-      })
-      .catch(() => {
-        if (alive) setProbedVoiceStatus(null);
-      });
+    const probe = () => {
+      void voicePort
+        .status()
+        .then((next) => {
+          if (alive) setProbedVoiceStatus(next);
+        })
+        .catch(() => {
+          if (alive) setProbedVoiceStatus(null);
+        });
+    };
+    probe();
+    window.addEventListener(VOICE_SETTINGS_CHANGED_EVENT, probe);
     return () => {
       alive = false;
+      window.removeEventListener(VOICE_SETTINGS_CHANGED_EVENT, probe);
     };
   }, [hostStt, ownVoicePort, voicePort]);
 
@@ -563,7 +572,8 @@ export function DesktopChatPane({
             onOpenExternal={onOpenExternal}
             hostStt={resolvedHostStt}
             disabled={lane.exited || lane.target === null}
-            dictationSuspended={!visible}
+            dictationFence={session.id}
+            dictationSuspended={!visible || !paneActive}
           />
         </div>
       )}

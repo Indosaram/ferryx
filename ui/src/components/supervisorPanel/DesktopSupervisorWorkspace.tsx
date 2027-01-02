@@ -781,7 +781,7 @@ export function DesktopSupervisorWorkspace({
             view={call?.view ?? null}
             client={call?.client ?? null}
             projectId={call?.projectId ?? null}
-            port={call?.port !== undefined ? call.port : call?.client ? undefined : null}
+            port={call?.port !== undefined ? call.port : voicePort ? () => voicePort : call?.client ? undefined : null}
             activeSessionRef={activeSessionRef}
             activeSessionTitle={activeSessionTitle}
             onConverse={callConverse}
@@ -981,7 +981,7 @@ export function DesktopSupervisorWorkspace({
                   view={call?.view ?? null}
                   client={call?.client ?? null}
                   projectId={call?.projectId ?? null}
-                  port={call?.port !== undefined ? call.port : call?.client ? undefined : null}
+                  port={call?.port !== undefined ? call.port : voicePort ? () => voicePort : call?.client ? undefined : null}
                   activeSessionRef={activeSessionRef}
                   activeSessionTitle={activeSessionTitle}
                   onConverse={callConverse}

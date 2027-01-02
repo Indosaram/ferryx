@@ -97,6 +97,33 @@ describe("remoteVoicePort", () => {
         code: "VOICE_MIC_REFUSED",
         message: "The microphone was refused. Allow it in system settings, or type the request.",
       });
+
+      // Cancelling while getUserMedia is pending must immediately stop late-resolving tracks
+      // and never open an AudioContext.
+      const stopTrack = vi.fn();
+      const ctxCtorSpy = vi.fn();
+      scope.AudioContext = class SpyAudioContext {
+        constructor() {
+          ctxCtorSpy();
+        }
+      };
+      let resolveStream!: (stream: unknown) => void;
+      Object.defineProperty(navigator, "mediaDevices", {
+        value: {
+          getUserMedia: () =>
+            new Promise((resolve) => {
+              resolveStream = resolve;
+            }),
+        },
+        configurable: true,
+      });
+      const port = remoteVoicePort(fetchLike);
+      const recordPromise = port.record(take);
+      port.stopRecording();
+      resolveStream({ getTracks: () => [{ stop: stopTrack }] });
+      await expect(recordPromise).rejects.toMatchObject({ code: "NOTHING_RECORDED" });
+      expect(stopTrack).toHaveBeenCalledOnce();
+      expect(ctxCtorSpy).not.toHaveBeenCalled();
     } finally {
       scope.AudioContext = origAudioContext;
       scope.webkitAudioContext = origWebkitAudioContext;

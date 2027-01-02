@@ -44,6 +44,7 @@ import {
   type TerminalDictationPasteDetail,
   type ToggleChatDictationDetail,
 } from "./lib/useTerminalDictation";
+import { VOICE_SETTINGS_CHANGED_EVENT } from "./lib/voiceCall";
 import { desktopVoicePort } from "./lib/voiceCallPort";
 import { RemoteBrowserSharingIndicator } from "./components/RemoteBrowserSharingIndicator";
 import { remoteHostStore, selectActiveHost, selectHostList } from "./state/remoteHostStore";
@@ -6282,9 +6283,8 @@ function WorkspaceApp({
     }
     if (
       activeRemoteHostRef.current ||
-      activityModeRef.current === "mail" ||
-      activityModeRef.current === "remoteDesktop" ||
-      activityModeRef.current === "browser"
+      activityModeRef.current !== "worktrees" ||
+      isBrowserModeBlockedByModal()
     ) {
       return;
     }
@@ -6297,6 +6297,8 @@ function WorkspaceApp({
     if (!activeTab || !isTerminalTab(activeTab)) return;
     const tabLayout = live.layout.layoutsByTabId?.[activeTab.id];
     const leafId = tabLayout?.activeLeafId ?? (tabLayout?.root ? collectLeafIds(tabLayout.root)[0] : null);
+    const leafContent = leafId ? tabLayout?.contentsByLeafId?.[leafId] : undefined;
+    if (leafContent && leafContent.kind !== "terminal") return;
     const sessionId = (leafId && tabLayout?.sessionIdsByLeafId?.[leafId]) || activeTab.sessionId;
     const session = sessionId ? live.sessions[sessionId] : undefined;
     if (!session) return;
@@ -8703,7 +8705,10 @@ function WorkspaceApp({
         "terminal.copyMode": browserShortcutsActive ? undefined : handleToggleTerminalCopyMode,
         "terminal.restart": browserShortcutsActive ? undefined : restartFocusedPane,
         "pane.toggleChatView": browserShortcutsActive ? undefined : handleToggleActivePaneChatView,
-        "voice.dictate": browserShortcutsActive ? undefined : handleToggleVoiceDictation,
+        "voice.dictate":
+          browserShortcutsActive || activityMode !== "worktrees" || Boolean(activeRemoteHost)
+            ? undefined
+            : handleToggleVoiceDictation,
         "sidebar.left.toggle": toggleSidebar,
         "project.add": handleOpenAddProject,
         "commandPalette.open": handleOpenCommandPalette,
@@ -9287,18 +9292,48 @@ function WorkspaceApp({
   useEffect(() => {
     if (!isNativeRuntime || !isPrimary) return;
     let alive = true;
-    void desktopVoicePort()
-      .status()
-      .then((status) => {
-        if (alive && status.available) setVoiceDictationEnabled(true);
-      })
-      .catch(() => undefined);
+    const port = desktopVoicePort();
+    const probe = () => {
+      void port
+        .status()
+        .then((status) => {
+          if (alive) setVoiceDictationEnabled(status.available);
+        })
+        .catch(() => undefined);
+    };
+    probe();
+    window.addEventListener(VOICE_SETTINGS_CHANGED_EVENT, probe);
     return () => {
       alive = false;
+      window.removeEventListener(VOICE_SETTINGS_CHANGED_EVENT, probe);
     };
   }, [isNativeRuntime, isPrimary]);
 
   const focusedLiveVoiceSession = useMemo<{ readonly sessionRef: string; readonly title?: string | null } | null>(() => {
+    if (activeRemoteHost) return null;
+    const focusedGroup = state.layout.focusedGroupId
+      ? state.layout.tabGroups?.[state.layout.focusedGroupId]
+      : undefined;
+    const tabId = focusedGroup?.activeTabId ?? state.layout.activeTabId ?? state.layout.tabs[0]?.id;
+    const tab = tabId ? state.layout.tabs.find((candidate) => candidate.id === tabId) : undefined;
+    if (!tab || !isTerminalTab(tab)) return null;
+    const tabLayout = state.layout.layoutsByTabId?.[tab.id];
+    const leafId = tabLayout?.activeLeafId ?? (tabLayout?.root ? collectLeafIds(tabLayout.root)[0] : null);
+    const leafContent = leafId ? tabLayout?.contentsByLeafId?.[leafId] : undefined;
+    if (leafContent && leafContent.kind !== "terminal") return null;
+    const sessionId = (leafId && tabLayout?.sessionIdsByLeafId?.[leafId]) || tab.sessionId;
+    const session = sessionId ? state.sessions[sessionId] : undefined;
+    if (!session?.backendSessionId || session.lifecycle === "exited") return null;
+    const hostId = hostIdForProject(activeProject);
+    const backendId = owningBackendSessionId(session.id, session.backendSessionId);
+    return {
+      sessionRef: `${hostId}:${backendId}`,
+      title: tab.label || null,
+    };
+  }, [activeProject, activeRemoteHost, pairedOwnersVersion, state.layout, state.sessions]);
+
+  const terminalDictationFence = useMemo(() => {
+    if (activityMode !== "worktrees" || activeRemoteHost) return null;
     const focusedGroup = state.layout.focusedGroupId
       ? state.layout.tabGroups?.[state.layout.focusedGroupId]
       : undefined;
@@ -9308,21 +9343,19 @@ function WorkspaceApp({
     const tabLayout = state.layout.layoutsByTabId?.[tab.id];
     const leafId = tabLayout?.activeLeafId ?? (tabLayout?.root ? collectLeafIds(tabLayout.root)[0] : null);
     const sessionId = (leafId && tabLayout?.sessionIdsByLeafId?.[leafId]) || tab.sessionId;
-    const session = sessionId ? state.sessions[sessionId] : undefined;
-    if (!session?.backendSessionId) return null;
-    const hostId = activeProject.target?.kind === "pairedDaemon"
-      ? activeProject.target.hostId
-      : activeProject.target?.kind === "ssh"
-        ? activeProject.target.hostId
-        : "local";
-    const backendId = activeProject.target?.kind === "pairedDaemon"
-      ? owningBackendSessionId(session.id, session.backendSessionId) ?? session.backendSessionId
-      : session.backendSessionId;
-    return {
-      sessionRef: `${hostId}:${backendId}`,
-      title: tab.label || null,
-    };
-  }, [activeProject.target, state.layout, state.sessions]);
+    const backendId = sessionId ? state.sessions[sessionId]?.backendSessionId : null;
+    return `${activeProject.workspaceId}:${tab.id}:${leafId ?? ""}:${backendId ?? ""}`;
+  }, [activeProject.workspaceId, activeRemoteHost, activityMode, state.layout, state.sessions]);
+
+  const prevDictationFenceRef = useRef<string | null>(terminalDictationFence);
+  useEffect(() => {
+    if (prevDictationFenceRef.current !== terminalDictationFence) {
+      prevDictationFenceRef.current = terminalDictationFence;
+      if (terminalDictationRef.current.phase !== "idle") {
+        terminalDictationRef.current.cancel();
+      }
+    }
+  }, [terminalDictationFence]);
 
   // ---- Feature tips & star prompt (Orca parity) -------------------------------------------
   // Ferryx has no per-feature "already used this" flags yet, so only the CLI launcher and voice are known.
@@ -9393,7 +9426,6 @@ function WorkspaceApp({
       handleOpenSettings("voice");
       return;
     }
-    handleOpenSettings("voice");
   }, [
     activeProject,
     activeProjectHostLabel,
@@ -9654,6 +9686,20 @@ function WorkspaceApp({
           />
         ) : null}
         {!activeRemoteHost ? (
+          <TerminalDictationBadge
+            phase={terminalDictation.phase}
+            error={terminalDictation.error}
+            onStop={() => {
+              if (terminalDictation.targetSessionId) {
+                terminalDictation.toggle({ sessionId: terminalDictation.targetSessionId });
+              }
+            }}
+            onCancel={terminalDictation.cancel}
+            onDismissError={terminalDictation.dismissError}
+            onOpenVoiceSettings={() => handleOpenSettings("voice")}
+          />
+        ) : null}
+        {!activeRemoteHost ? (
           <DesktopSupervisorSetupBanner
             projects={setupProjects}
             className={cn("mx-3 mt-2", isMacPlatform && !isSidebarOpen && "ml-9")}
@@ -9802,18 +9848,6 @@ function WorkspaceApp({
             {runtimeError ? `Workspace unavailable (${runtimeError.code})` : "No workspace available"}
           </div>
         )}
-        <TerminalDictationBadge
-          phase={terminalDictation.phase}
-          error={terminalDictation.error}
-          onStop={() => {
-            if (terminalDictation.targetSessionId) {
-              terminalDictation.toggle({ sessionId: terminalDictation.targetSessionId });
-            }
-          }}
-          onCancel={terminalDictation.cancel}
-          onDismissError={terminalDictation.dismissError}
-          onOpenVoiceSettings={() => handleOpenSettings("voice")}
-        />
         </NativeTerminalVisibilityProvider>
       </main>
       {/* The Transient Mini Pane's slot outside Browser mode: Shift+click on a terminal link peeks

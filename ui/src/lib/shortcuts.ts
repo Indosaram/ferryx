@@ -1226,6 +1226,9 @@ export function useShortcuts(
           trace("reject", { action: shortcut.id, reason: "terminal-control-letter" });
           continue;
         }
+        const inDialogTarget =
+          event.target instanceof Element &&
+          event.target.closest('[role="dialog"], [role="alertdialog"]') !== null;
         if (
           isEditableTarget(event.target) &&
           !isTerminalTarget(event.target) &&
@@ -1234,7 +1237,7 @@ export function useShortcuts(
           !shortcut.id.startsWith("activity.") &&
           shortcut.id !== "settings.toggle" &&
           shortcut.id !== "notifications.toggle" &&
-          shortcut.id !== "voice.dictate" &&
+          !(shortcut.id === "voice.dictate" && !inDialogTarget) &&
           !(browserMode && BROWSER_MODE_EDITABLE_ACTIONS.has(shortcut.id) && isMahoTabChordTarget(event.target))
         ) {
           trace("reject", { action: shortcut.id, reason: "editable-target" });

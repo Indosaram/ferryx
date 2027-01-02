@@ -5,6 +5,8 @@
 
 #[cfg(all(target_os = "macos", feature = "desktop", feature = "hub"))]
 mod macos {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     use std::path::PathBuf;
     use std::sync::{mpsc, Arc, Mutex};
     use std::time::Duration;
@@ -156,8 +158,20 @@ mod macos {
                 std::process::id(),
                 uuid::Uuid::new_v4().simple()
             ));
-            std::fs::write(&temp_path, wav)
-                .map_err(|err| format!("Failed to write temporary WAV for Apple Speech: {err}"))?;
+            {
+                let mut temp_file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&temp_path)
+                    .map_err(|err| {
+                        format!("Failed to create temporary WAV for Apple Speech: {err}")
+                    })?;
+                temp_file.write_all(wav).map_err(|err| {
+                    let _ = std::fs::remove_file(&temp_path);
+                    format!("Failed to write temporary WAV for Apple Speech: {err}")
+                })?;
+            }
             let _temp_guard = TempWavFile {
                 path: temp_path.clone(),
             };
@@ -207,6 +221,14 @@ mod macos {
 
                 let supports_on_device: Bool =
                     unsafe { msg_send![&*recognizer, supportsOnDeviceRecognition] };
+                if !supports_on_device.as_bool() {
+                    return Err(match trimmed_locale {
+                        Some(loc) => format!(
+                            "On-device Apple Speech recognition is not available for locale `{loc}`. Download the dictation language in System Settings > Keyboard > Dictation or switch STT engines."
+                        ),
+                        None => "On-device Apple Speech recognition is not available for the current locale on this Mac. Download the dictation language in System Settings > Keyboard > Dictation or switch STT engines.".to_owned(),
+                    });
+                }
 
                 let path_str = temp_path
                     .to_str()
@@ -225,9 +247,7 @@ mod macos {
                 })?;
 
                 unsafe {
-                    if supports_on_device.as_bool() {
-                        let _: () = msg_send![&*request, setRequiresOnDeviceRecognition: Bool::YES];
-                    }
+                    let _: () = msg_send![&*request, setRequiresOnDeviceRecognition: Bool::YES];
                     let _: () = msg_send![&*request, setShouldReportPartialResults: Bool::NO];
                 }
 
@@ -249,36 +269,40 @@ mod macos {
                 let tx = Mutex::new(Some(tx));
                 let handler: RcBlock<dyn Fn(*mut AnyObject, *mut NSError)> =
                     RcBlock::new(move |result: *mut AnyObject, error: *mut NSError| {
-                        let outcome = if !result.is_null() {
-                            let is_final: Bool = unsafe { msg_send![result, isFinal] };
-                            if is_final.as_bool() {
-                                let best: Option<Retained<AnyObject>> =
-                                    unsafe { msg_send![result, bestTranscription] };
-                                let text = best
-                                    .and_then(|transcription| {
-                                        let formatted: Option<Retained<NSString>> =
-                                            unsafe { msg_send![&*transcription, formattedString] };
-                                        formatted.map(|s| s.to_string())
-                                    })
-                                    .unwrap_or_default();
-                                Ok(text)
+                        autoreleasepool(|_| {
+                            let outcome = if !result.is_null() {
+                                let is_final: Bool = unsafe { msg_send![result, isFinal] };
+                                if is_final.as_bool() {
+                                    let best: Option<Retained<AnyObject>> =
+                                        unsafe { msg_send![result, bestTranscription] };
+                                    let text = best
+                                        .and_then(|transcription| {
+                                            let formatted: Option<Retained<NSString>> = unsafe {
+                                                msg_send![&*transcription, formattedString]
+                                            };
+                                            formatted.map(|s| s.to_string())
+                                        })
+                                        .unwrap_or_default();
+                                    Ok(text)
+                                } else if !error.is_null() {
+                                    let desc =
+                                        unsafe { (*error).localizedDescription() }.to_string();
+                                    Err(format!("Apple Speech recognition failed: {desc}"))
+                                } else {
+                                    return;
+                                }
                             } else if !error.is_null() {
                                 let desc = unsafe { (*error).localizedDescription() }.to_string();
                                 Err(format!("Apple Speech recognition failed: {desc}"))
                             } else {
                                 return;
+                            };
+                            if let Ok(mut guard) = tx.lock() {
+                                if let Some(sender) = guard.take() {
+                                    let _ = sender.send(outcome);
+                                }
                             }
-                        } else if !error.is_null() {
-                            let desc = unsafe { (*error).localizedDescription() }.to_string();
-                            Err(format!("Apple Speech recognition failed: {desc}"))
-                        } else {
-                            return;
-                        };
-                        if let Ok(mut guard) = tx.lock() {
-                            if let Some(sender) = guard.take() {
-                                let _ = sender.send(outcome);
-                            }
-                        }
+                        });
                     });
 
                 let task: Option<Retained<AnyObject>> = unsafe {

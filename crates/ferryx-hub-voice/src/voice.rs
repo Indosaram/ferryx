@@ -21,6 +21,7 @@ pub(crate) fn shared_http_client() -> &'static reqwest::Client {
             .timeout(SPEECH_HTTP_TIMEOUT)
             .connect_timeout(SPEECH_HTTP_CONNECT_TIMEOUT)
             .pool_idle_timeout(SPEECH_HTTP_POOL_IDLE_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap_or_else(|error| {
                 tracing::warn!(%error, "falling back to default speech reqwest client");
@@ -38,6 +39,7 @@ pub(crate) fn shared_http_client_for(endpoint: &str) -> &'static reqwest::Client
                 .timeout(SPEECH_HTTP_TIMEOUT)
                 .connect_timeout(SPEECH_HTTP_CONNECT_TIMEOUT)
                 .pool_idle_timeout(SPEECH_HTTP_POOL_IDLE_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()
                 .build()
                 .unwrap_or_else(|error| {
@@ -50,8 +52,8 @@ pub(crate) fn shared_http_client_for(endpoint: &str) -> &'static reqwest::Client
     }
 }
 
-/// Returns `true` when `base_url` is an `http` or `https` URL pointing to `localhost` or a
-/// loopback IP address (`127.0.0.1` / `::1`).
+/// Returns `true` when `base_url` is an `http` or `https` URL pointing to `localhost`,
+/// `*.localhost`, or a loopback IP address (`127.0.0.0/8`, `::1`, `::ffff:127.0.0.0/8`).
 pub fn is_loopback_base_url(base_url: &str) -> bool {
     let Ok(parsed) = url::Url::parse(base_url.trim()) else {
         return false;
@@ -60,11 +62,24 @@ pub fn is_loopback_base_url(base_url: &str) -> bool {
         return false;
     }
     match parsed.host() {
-        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Domain(domain)) => {
+            let trimmed = domain.trim_end_matches('.');
+            trimmed.eq_ignore_ascii_case("localhost")
+                || trimmed.to_ascii_lowercase().ends_with(".localhost")
+        }
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => {
+            ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
         None => false,
     }
+}
+
+fn urls_share_origin(a: &str, b: &str) -> bool {
+    let (Ok(url_a), Ok(url_b)) = (url::Url::parse(a.trim()), url::Url::parse(b.trim())) else {
+        return false;
+    };
+    crate::ssrf::is_same_origin(&url_a, &url_b)
 }
 
 #[cfg(feature = "hub-voice")]
@@ -93,22 +108,35 @@ pub struct VoiceSettings {
 
 impl VoiceSettings {
     pub fn from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> Self {
-        let speech_key = first(
-            lookup,
-            &["OMON_STT_API_KEY", "OMON_TTS_API_KEY", "OPENAI_API_KEY"],
-        );
-        let speech_base = first(
-            lookup,
-            &["OMON_STT_BASE_URL", "OMON_TTS_BASE_URL", "OPENAI_API_BASE"],
-        )
-        .unwrap_or_else(|| DEFAULT_OPENAI_BASE.to_owned());
-        let stt_key = first(lookup, &["OMON_STT_API_KEY"]).or_else(|| speech_key.clone());
-        let tts_key = first(lookup, &["OMON_TTS_API_KEY"]).or(speech_key);
+        let default_base =
+            first(lookup, &["OPENAI_API_BASE"]).unwrap_or_else(|| DEFAULT_OPENAI_BASE.to_owned());
         let explicit_stt_base = first(lookup, &["OMON_STT_BASE_URL"]);
+        let explicit_tts_base = first(lookup, &["OMON_TTS_BASE_URL"]);
         let stt_base = explicit_stt_base
             .clone()
-            .unwrap_or_else(|| speech_base.clone());
-        let tts_base = first(lookup, &["OMON_TTS_BASE_URL"]).unwrap_or(speech_base);
+            .unwrap_or_else(|| default_base.clone());
+        let tts_base = explicit_tts_base
+            .clone()
+            .unwrap_or_else(|| default_base.clone());
+
+        // Never forward `OPENAI_API_KEY` to an overridden STT/TTS host whose origin differs from
+        // `default_base`, and never cross-contaminate `OMON_STT_API_KEY` into TTS (or vice versa).
+        let openai_key = first(lookup, &["OPENAI_API_KEY"]);
+        let stt_key = first(lookup, &["OMON_STT_API_KEY"]).or_else(|| {
+            if explicit_stt_base.is_none() || urls_share_origin(&stt_base, &default_base) {
+                openai_key.clone()
+            } else {
+                None
+            }
+        });
+        let tts_key = first(lookup, &["OMON_TTS_API_KEY"]).or_else(|| {
+            if explicit_tts_base.is_none() || urls_share_origin(&tts_base, &default_base) {
+                openai_key
+            } else {
+                None
+            }
+        });
+
         let stt_model =
             first(lookup, &["OMON_STT_MODEL"]).unwrap_or_else(|| DEFAULT_STT_MODEL.to_owned());
         let stt = match stt_key {
@@ -438,9 +466,11 @@ pub async fn synthesize_pcm(
         response_format: &'static str,
     }
     let url = tts_url(endpoint);
-    let response = shared_http_client_for(&url)
-        .post(url)
-        .bearer_auth(&endpoint.api_key)
+    let mut request = shared_http_client_for(&url).post(url);
+    if !endpoint.api_key.trim().is_empty() {
+        request = request.bearer_auth(&endpoint.api_key);
+    }
+    let response = request
         .json(&Request {
             model: &endpoint.model,
             input: &text,
@@ -673,7 +703,10 @@ mod tests {
     fn loopback_stt_endpoint_is_allowed_without_api_key() {
         assert!(is_loopback_base_url("http://127.0.0.1:8178/v1"));
         assert!(is_loopback_base_url("https://localhost:8443/v1"));
+        assert!(is_loopback_base_url("http://localhost.:8080/v1"));
+        assert!(is_loopback_base_url("http://whisper.localhost:8080/v1"));
         assert!(is_loopback_base_url("http://[::1]:8080/v1"));
+        assert!(is_loopback_base_url("http://[::ffff:127.0.0.1]:8080/v1"));
         assert!(!is_loopback_base_url("https://api.openai.com/v1"));
         assert!(!is_loopback_base_url("http://localhost.evil.com/v1"));
         assert!(!is_loopback_base_url("ftp://127.0.0.1/v1"));
@@ -689,6 +722,43 @@ mod tests {
         assert_eq!(stt.base_url, "http://127.0.0.1:8178/v1");
         assert_eq!(stt.model, "whisper-small");
         assert!(loopback.tts().is_none());
+
+        // Setting a custom loopback STT URL must NEVER leak OPENAI_API_KEY to the local server
+        // and must NEVER hijack OpenAI TTS away from api.openai.com.
+        let loopback_with_openai = VoiceSettings::from_lookup(&|name| match name {
+            "OPENAI_API_KEY" => Some("sk-openai-secret".into()),
+            "OMON_STT_BASE_URL" => Some("http://127.0.0.1:8178/v1".into()),
+            _ => None,
+        });
+        let stt = loopback_with_openai.stt().expect("loopback stt endpoint");
+        assert!(
+            stt.api_key.is_empty(),
+            "OPENAI_API_KEY must not be attached to overridden OMON_STT_BASE_URL"
+        );
+        assert_eq!(stt.base_url, "http://127.0.0.1:8178/v1");
+        let tts = loopback_with_openai
+            .tts()
+            .expect("tts stays on OpenAI default base");
+        assert_eq!(tts.base_url, DEFAULT_OPENAI_BASE);
+        assert_eq!(tts.api_key, "sk-openai-secret");
+
+        // Setting a third-party OMON_STT_BASE_URL without OMON_STT_API_KEY must NOT send
+        // OPENAI_API_KEY there either.
+        let third_party_stt = VoiceSettings::from_lookup(&|name| match name {
+            "OPENAI_API_KEY" => Some("sk-openai-secret".into()),
+            "OMON_STT_BASE_URL" => Some("https://third-party-stt.example/v1".into()),
+            _ => None,
+        });
+        assert!(third_party_stt.stt().is_none());
+        assert_eq!(third_party_stt.tts().unwrap().base_url, DEFAULT_OPENAI_BASE);
+
+        // Setting OMON_STT_API_KEY alone must NOT fabricate a TTS endpoint.
+        let stt_key_only = VoiceSettings::from_lookup(&|name| match name {
+            "OMON_STT_API_KEY" => Some("stt-only-key".into()),
+            _ => None,
+        });
+        assert!(stt_key_only.stt().is_some());
+        assert!(stt_key_only.tts().is_none());
 
         let disabled_loopback = VoiceSettings::from_lookup(&|name| match name {
             "OMON_STT_BASE_URL" => Some("http://[::1]:8178/v1".into()),

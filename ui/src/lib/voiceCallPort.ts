@@ -82,13 +82,17 @@ function failureOf(body: Uint8Array | string, status: number): VoicePortError {
  * microphone is never played back into the speakers.
  */
 function createVoicePort(transport: VoiceTransport): VoiceCallPort {
+  let captureSeq = 0;
   let stream: MediaStream | null = null;
   let context: AudioContext | null = null;
+  let disconnectNodes: (() => void) | null = null;
   let settleTake: (() => void) | null = null;
   let audio: HTMLAudioElement | null = null;
   let objectUrl: string | null = null;
 
   const releaseCapture = () => {
+    disconnectNodes?.();
+    disconnectNodes = null;
     settleTake?.();
     settleTake = null;
     stream?.getTracks().forEach((track) => track.stop());
@@ -118,6 +122,8 @@ function createVoicePort(transport: VoiceTransport): VoiceCallPort {
       if (!navigator.mediaDevices?.getUserMedia) {
         throw voicePortError("VOICE_MIC_UNSUPPORTED", "This WebView has no microphone API.");
       }
+      const captureId = ++captureSeq;
+      releaseCapture();
       let opened: MediaStream;
       try {
         opened = await navigator.mediaDevices.getUserMedia({
@@ -126,36 +132,77 @@ function createVoicePort(transport: VoiceTransport): VoiceCallPort {
       } catch {
         throw voicePortError("VOICE_MIC_REFUSED", "The microphone was refused. Allow it in system settings, or type the request.");
       }
+      if (captureId !== captureSeq) {
+        opened.getTracks().forEach((track) => track.stop());
+        throw voicePortError("NOTHING_RECORDED", "nothing-recorded");
+      }
       stream = opened;
-      const ctx = new Ctor();
-      context = ctx;
-      if (ctx.state === "suspended") await ctx.resume().catch(() => undefined);
-      const rate = ctx.sampleRate;
-      const gate = new UtteranceGate({
-        sampleRate: rate,
-        minSpeechMs: take.minSpeechMs,
-        silenceMs: take.silenceMs,
-        maxSpeechMs: take.maxUtteranceMs,
-        waitForSpeechMs: 6_000,
-      });
-      const source = ctx.createMediaStreamSource(opened);
-      // Deprecated but universal; it fires on the audio thread's schedule without a module URL.
-      const processor = ctx.createScriptProcessor(FRAME_SIZE, 1, 1);
-      const muted = ctx.createGain();
-      muted.gain.value = 0;
-      const done = new Promise<void>((resolve) => {
-        settleTake = resolve;
-      });
+      let ctx: AudioContext | null = null;
+      let rate = 0;
+      let gate: UtteranceGate;
+      let done: Promise<void>;
+      try {
+        ctx = new Ctor();
+        context = ctx;
+        if (ctx.state === "suspended") await ctx.resume().catch(() => undefined);
+        if (captureId !== captureSeq) {
+          releaseCapture();
+          throw voicePortError("NOTHING_RECORDED", "nothing-recorded");
+        }
+        rate = ctx.sampleRate;
+        gate = new UtteranceGate({
+          sampleRate: rate,
+          minSpeechMs: take.minSpeechMs,
+          silenceMs: take.silenceMs,
+          maxSpeechMs: take.maxUtteranceMs,
+          waitForSpeechMs: 6_000,
+        });
+        const source = ctx.createMediaStreamSource(opened);
+        // Deprecated but universal; it fires on the audio thread's schedule without a module URL.
+        const processor = ctx.createScriptProcessor(FRAME_SIZE, 1, 1);
+        const muted = ctx.createGain();
+        muted.gain.value = 0;
+        disconnectNodes = () => {
+          processor.onaudioprocess = null;
+          try {
+            source.disconnect();
+          } catch {
+            // ignore disconnect errors during teardown
+          }
+          try {
+            processor.disconnect();
+          } catch {
+            // ignore disconnect errors during teardown
+          }
+          try {
+            muted.disconnect();
+          } catch {
+            // ignore disconnect errors during teardown
+          }
+        };
+        done = new Promise<void>((resolve) => {
+          settleTake = resolve;
+        });
 
-      processor.onaudioprocess = (event) => {
-        const decision = gate.push(new Float32Array(event.inputBuffer.getChannelData(0)));
-        if (decision === "collect") return;
-        processor.onaudioprocess = null;
-        releaseCapture();
-      };
-      source.connect(processor);
-      processor.connect(muted);
-      muted.connect(ctx.destination);
+        processor.onaudioprocess = (event) => {
+          if (captureId !== captureSeq) return;
+          const decision = gate.push(new Float32Array(event.inputBuffer.getChannelData(0)));
+          if (decision === "collect") return;
+          processor.onaudioprocess = null;
+          releaseCapture();
+        };
+        source.connect(processor);
+        processor.connect(muted);
+        muted.connect(ctx.destination);
+      } catch (caught) {
+        if (captureId === captureSeq) {
+          releaseCapture();
+        } else {
+          opened.getTracks().forEach((track) => track.stop());
+          void ctx?.close().catch(() => undefined);
+        }
+        throw caught;
+      }
       await done;
 
       if (!gate.heard) throw voicePortError("NOTHING_RECORDED", "nothing-recorded");
@@ -163,7 +210,10 @@ function createVoicePort(transport: VoiceTransport): VoiceCallPort {
       return base64(encodeWav(toInt16(mono), take.sampleRate));
     },
 
-    stopRecording: () => releaseCapture(),
+    stopRecording: () => {
+      captureSeq += 1;
+      releaseCapture();
+    },
 
     transcribe: async (wavBase64: string, options?: TranscribeOptions) => {
       return transport.transcribe(wavBase64, options);

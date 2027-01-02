@@ -69,7 +69,14 @@ pub async fn http_status(
     if let Err(response) = agent_control_service::http_device_async(&state, &headers, false).await {
         return response;
     }
-    no_store_value(crate::ipc::voice_call::cmd_voice_call_status())
+    match ferryx_foundation::blocking::run_blocking(|| {
+        Ok(crate::ipc::voice_call::cmd_voice_call_status())
+    })
+    .await
+    {
+        Ok(status) => no_store_value(status),
+        Err(_) => machine_error(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR"),
+    }
 }
 
 /// `POST /api/v1/voice/transcribe`: one WAV recording becomes text.
@@ -84,7 +91,7 @@ pub async fn http_transcribe(
     let Ok(Json(body)) = body else {
         return reference_chat_error(
             ScopeErrorCode::InvalidRequest,
-            "the body must be {wavBase64}",
+            "the body must be {wavBase64, vocabulary?, locale?}",
         );
     };
     match crate::ipc::voice_call::cmd_voice_call_transcribe_with_options(

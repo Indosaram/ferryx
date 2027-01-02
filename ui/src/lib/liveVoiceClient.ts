@@ -891,6 +891,28 @@ function detectMobileTauriShell(): boolean {
   return /iPhone|iPad|iPod|Android/i.test(ua) || /iPhone|iPad|iPod|Android/i.test(platform);
 }
 
+function nativeErrorCode(error: unknown): string | null {
+  if (!error || typeof error !== "object") return null;
+  const raw = (error as { code?: unknown }).code;
+  return typeof raw === "string" && raw.trim() ? raw.trim().toUpperCase() : null;
+}
+
+function isNativeBridgeUnavailableError(error: unknown): boolean {
+  const code = nativeErrorCode(error);
+  if (code) {
+    return code === "LIVE_UNAVAILABLE" || code === "NOT_SIGNED_IN" || code === "STORE_FAILED";
+  }
+  const message =
+    error instanceof Error
+      ? error.message
+      : typeof error === "string"
+        ? error
+        : typeof error === "object" && error !== null && "message" in error
+          ? String((error as { message?: unknown }).message ?? "")
+          : "";
+  return /unknown command|command .* not found|not implemented|live_unavailable|not available/i.test(message);
+}
+
 /**
  * Mobile native Live Voice adapter: when running inside the iOS or Android Tauri shell,
  * delegates audio capture/playback to `native_live_audio_*` so screen-off & car Bluetooth HFP
@@ -979,7 +1001,14 @@ export function mobileNativeLiveVoicePort(
         return response;
       } catch (nativeError) {
         if (unlisten) unlisten();
-        if (fallback) return fallback.startSession(payload);
+        const code = nativeErrorCode(nativeError);
+        if (code === "TIMEOUT") {
+          void invoke("native_live_audio_stop", { sessionId: "" }).catch(() => undefined);
+          throw nativeError;
+        }
+        if (fallback && isNativeBridgeUnavailableError(nativeError)) {
+          return fallback.startSession(payload);
+        }
         throw nativeError;
       }
     },

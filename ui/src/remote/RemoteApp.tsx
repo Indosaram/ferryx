@@ -8863,6 +8863,7 @@ export const RemoteHostConnection: React.FC<{
     return {
       port: chatVoicePort,
       enabled: chatVoiceConversation.status.available === true,
+      transcribe: (wav, vocabulary) => chatVoicePort.transcribe(wav, { vocabulary }),
     };
   }, [chatVoiceConversation?.status, chatVoicePort]);
   const mobileKeyboardOpen = softKeyboardOpen && !desktopSidebar;

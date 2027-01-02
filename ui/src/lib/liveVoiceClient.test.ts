@@ -508,9 +508,12 @@ describe("mobileNativeLiveVoicePort", () => {
     await browserPort.stopSession(browserSession.sessionId);
     expect(fallback.stopSession).toHaveBeenCalledWith(sampleSession.sessionId);
 
-    // Inside mobile shell, native command fails -> seamless fallback
+    // Inside mobile shell, iOS WebView returns structured CarError LIVE_UNAVAILABLE -> seamless fallback
     const unlisten = vi.fn();
-    tauriCore.invoke.mockRejectedValueOnce(new Error("native_live_audio_start not implemented"));
+    tauriCore.invoke.mockRejectedValueOnce({
+      code: "LIVE_UNAVAILABLE",
+      message: "Native iOS WebView live audio bridge is unavailable; falling back to WebView audio.",
+    });
     const nativeFailPort = mobileNativeLiveVoicePort(fallback, {
       isMobileShell: () => true,
       listenEvents: async () => unlisten,
@@ -519,6 +522,29 @@ describe("mobileNativeLiveVoicePort", () => {
     expect(unlisten).toHaveBeenCalledOnce();
     expect(fallback.startSession).toHaveBeenCalledTimes(2);
     expect(fallbackSession.sessionId).toBe(sampleSession.sessionId);
+
+    // TIMEOUT must stop the Android foreground service and NOT open a competing WebView session
+    const unlistenTimeout = vi.fn();
+    tauriCore.invoke.mockRejectedValueOnce({ code: "TIMEOUT", message: "timed out" });
+    tauriCore.invoke.mockResolvedValueOnce(undefined);
+    const timeoutPort = mobileNativeLiveVoicePort(fallback, {
+      isMobileShell: () => true,
+      listenEvents: async () => unlistenTimeout,
+    });
+    await expect(timeoutPort.startSession()).rejects.toEqual({ code: "TIMEOUT", message: "timed out" });
+    expect(unlistenTimeout).toHaveBeenCalledOnce();
+    expect(tauriCore.invoke).toHaveBeenCalledWith("native_live_audio_stop", { sessionId: "" });
+    expect(fallback.startSession).toHaveBeenCalledTimes(2);
+
+    // Permanent permission refusal must NOT silently double-start over HTTP
+    const unlistenDenied = vi.fn();
+    tauriCore.invoke.mockRejectedValueOnce({ code: "NOT_PERMITTED", message: "denied" });
+    const deniedPort = mobileNativeLiveVoicePort(fallback, {
+      isMobileShell: () => true,
+      listenEvents: async () => unlistenDenied,
+    });
+    await expect(deniedPort.startSession()).rejects.toEqual({ code: "NOT_PERMITTED", message: "denied" });
+    expect(fallback.startSession).toHaveBeenCalledTimes(2);
   });
 
   it("attaches and retrieves LiveVoicePort via WeakMap without mutating target shape", () => {

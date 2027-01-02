@@ -20,8 +20,11 @@ pub const ENV_STT_BASE_URL: &str = "OMON_STT_BASE_URL";
 pub const DEFAULT_WHISPER_MODEL: &str = "small-q5_1";
 
 const MAX_VOCAB_ENTRIES: usize = 100;
+const MAX_VOCAB_ENTRY_CHARS: usize = 120;
 const MAX_VOCAB_CHARS: usize = 512;
+const MAX_LOCALE_CHARS: usize = 64;
 const WHISPER_CLI_TIMEOUT: Duration = Duration::from_secs(60);
+const WHISPER_REQUIRED_SAMPLE_RATE_HZ: u32 = 16_000;
 
 #[cfg(feature = "hub-voice")]
 const MODEL_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -120,6 +123,8 @@ struct WhisperModelSpec {
     url: &'static str,
     #[cfg_attr(not(feature = "hub-voice"), allow(dead_code))]
     min_bytes: u64,
+    #[cfg_attr(not(feature = "hub-voice"), allow(dead_code))]
+    max_bytes: u64,
 }
 
 const WHISPER_MODELS: &[WhisperModelSpec] = &[
@@ -130,6 +135,7 @@ const WHISPER_MODELS: &[WhisperModelSpec] = &[
         size_mb: 148,
         url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin",
         min_bytes: 50_000_000,
+        max_bytes: 250_000_000,
     },
     WhisperModelSpec {
         id: "small-q5_1",
@@ -138,6 +144,7 @@ const WHISPER_MODELS: &[WhisperModelSpec] = &[
         size_mb: 190,
         url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin",
         min_bytes: 80_000_000,
+        max_bytes: 300_000_000,
     },
     WhisperModelSpec {
         id: "large-v3-turbo-q5_0",
@@ -147,6 +154,7 @@ const WHISPER_MODELS: &[WhisperModelSpec] = &[
         url:
             "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
         min_bytes: 200_000_000,
+        max_bytes: 800_000_000,
     },
 ];
 
@@ -174,10 +182,16 @@ fn default_platform_data_dir(home: &Path) -> PathBuf {
     }
     #[cfg(target_os = "windows")]
     {
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return PathBuf::from(local_app_data).join("Ferryx");
+        }
         home.join("AppData").join("Local").join("Ferryx")
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(xdg).join("ferryx");
+        }
         home.join(".local").join("share").join("ferryx")
     }
 }
@@ -248,17 +262,54 @@ pub fn settings_snapshot() -> LocalSttSettingsSnapshot {
 fn whisper_cli_candidate_names() -> &'static [&'static str] {
     #[cfg(windows)]
     {
-        &[
-            "whisper-cli.exe",
-            "whisper-cpp.exe",
-            "whisper-cli",
-            "whisper-cpp",
-        ]
+        &["whisper-cli.exe", "whisper-cpp.exe"]
     }
     #[cfg(not(windows))]
     {
         &["whisper-cli", "whisper-cpp"]
     }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Validates an explicitly configured `whisper-cli` path (must be absolute, free of control
+/// characters, and not a Windows `.bat`/`.cmd` shell script).
+pub fn validate_whisper_cli_path(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("whisper CLI path must not be empty".to_owned());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("whisper CLI path must not contain control characters".to_owned());
+    }
+    let path = PathBuf::from(trimmed);
+    if !path.is_absolute() {
+        return Err(
+            "whisper CLI path must be an absolute path to the whisper-cli executable".to_owned(),
+        );
+    }
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd") {
+            return Err("whisper CLI path must not point to a .bat or .cmd script".to_owned());
+        }
+    }
+    Ok(path)
 }
 
 fn find_whisper_cli_with(
@@ -267,10 +318,20 @@ fn find_whisper_cli_with(
     fallback_paths: &[&Path],
 ) -> Option<PathBuf> {
     if let Some(raw) = explicit.map(str::trim).filter(|value| !value.is_empty()) {
-        let candidate = PathBuf::from(raw);
-        if candidate.is_file() {
+        let candidate = validate_whisper_cli_path(raw).ok()?;
+        if is_executable_file(&candidate) {
             return Some(candidate);
         }
+        #[cfg(windows)]
+        if candidate.extension().is_none() {
+            let with_exe = candidate.with_extension("exe");
+            if is_executable_file(&with_exe) {
+                return Some(with_exe);
+            }
+        }
+        // When an explicit path was configured and is invalid/missing, fail closed rather than
+        // silently executing a different binary from PATH.
+        return None;
     }
 
     if let Some(paths) = path_env {
@@ -280,7 +341,7 @@ fn find_whisper_cli_with(
             }
             for name in whisper_cli_candidate_names() {
                 let candidate = dir.join(name);
-                if candidate.is_file() {
+                if is_executable_file(&candidate) {
                     return Some(candidate);
                 }
             }
@@ -288,7 +349,7 @@ fn find_whisper_cli_with(
     }
 
     for candidate in fallback_paths {
-        if candidate.is_file() {
+        if is_executable_file(candidate) {
             return Some((*candidate).to_path_buf());
         }
     }
@@ -308,8 +369,14 @@ pub fn find_whisper_cli(explicit: Option<&str>) -> Option<PathBuf> {
     #[cfg(not(target_os = "macos"))]
     let fallbacks: &[&Path] = &[];
 
-    let path_env = std::env::var_os("PATH");
-    find_whisper_cli_with(explicit, path_env.as_deref(), fallbacks)
+    let child_path = crate::child_env::child_path();
+    let fallback_path = std::env::var_os("PATH");
+    let path_env = if !child_path.is_empty() {
+        Some(child_path)
+    } else {
+        fallback_path.as_deref()
+    };
+    find_whisper_cli_with(explicit, path_env, fallbacks)
 }
 
 fn is_ggml_magic(magic: &[u8; 4]) -> bool {
@@ -318,15 +385,16 @@ fn is_ggml_magic(magic: &[u8; 4]) -> bool {
 
 /// Validates that `path` exists as a regular file of at least 4 bytes starting with GGML magic.
 pub fn is_valid_ggml_file(path: &Path) -> bool {
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return false;
-    };
-    let Ok(meta) = file.metadata() else {
+    // Check metadata before `File::open` so an explicit path pointing to a Unix FIFO never hangs.
+    let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
     if !meta.is_file() || meta.len() < 4 {
         return false;
     }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
     let mut header = [0u8; 4];
     if file.read_exact(&mut header).is_err() {
         return false;
@@ -433,8 +501,49 @@ pub fn local_stt_status(apple_supported: bool, apple_auth_status: &str) -> Local
     )
 }
 
+/// Normalizes and bounds untrusted vocabulary hints (strips control characters including NUL,
+/// deduplicates case-insensitively, caps at 100 entries and 120 chars each) before dispatch to
+/// any STT engine (Apple Speech, whisper-cli, or OpenAI-compatible HTTP).
+pub fn sanitize_vocabulary(vocabulary: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut kept = Vec::new();
+    for raw in vocabulary {
+        if kept.len() >= MAX_VOCAB_ENTRIES {
+            break;
+        }
+        let cleaned: String = raw
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .collect::<String>();
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let bounded: String = trimmed.chars().take(MAX_VOCAB_ENTRY_CHARS).collect();
+        let bounded = bounded.trim();
+        if bounded.is_empty() {
+            continue;
+        }
+        if seen.insert(bounded.to_lowercase()) {
+            kept.push(bounded.to_owned());
+        }
+    }
+    kept
+}
+
+/// Sanitizes an optional locale hint by stripping control characters and bounding length.
+pub fn sanitize_locale(locale: Option<&str>) -> Option<String> {
+    let raw = locale?;
+    let cleaned: String = raw.chars().filter(|ch| !ch.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(MAX_LOCALE_CHARS).collect())
+}
+
 /// Formats a deduplicated vocabulary hint prompt (`"Vocabulary: a, b, c."`) capped at
-/// 100 entries and 512 characters.
+/// 100 entries and 512 characters, with control characters stripped.
 pub fn format_vocabulary_prompt(vocabulary: &[String]) -> Option<String> {
     const PREFIX: &str = "Vocabulary: ";
     const SUFFIX: &str = ".";
@@ -444,33 +553,21 @@ pub fn format_vocabulary_prompt(vocabulary: &[String]) -> Option<String> {
     let suffix_chars = SUFFIX.chars().count();
     let sep_chars = SEP.chars().count();
 
-    let mut seen = HashSet::new();
+    let sanitized = sanitize_vocabulary(vocabulary);
     let mut kept: Vec<String> = Vec::new();
     let mut body_chars = 0usize;
 
-    for raw in vocabulary {
-        if kept.len() >= MAX_VOCAB_ENTRIES {
-            break;
-        }
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let normalized = trimmed.to_lowercase();
-        if !seen.insert(normalized) {
-            continue;
-        }
-
+    for term in sanitized {
         let added_sep = if kept.is_empty() { 0 } else { sep_chars };
-        let term_chars = trimmed.chars().count();
+        let term_chars = term.chars().count();
         let projected = prefix_chars + body_chars + added_sep + term_chars + suffix_chars;
         if projected <= MAX_VOCAB_CHARS {
             body_chars += added_sep + term_chars;
-            kept.push(trimmed.to_owned());
+            kept.push(term);
         } else if kept.is_empty() {
             let max_first = MAX_VOCAB_CHARS.saturating_sub(prefix_chars + suffix_chars);
             if max_first > 0 {
-                let clipped: String = trimmed.chars().take(max_first).collect();
+                let clipped: String = term.chars().take(max_first).collect();
                 kept.push(clipped);
             }
             break;
@@ -500,7 +597,10 @@ pub fn language_code_from_locale(locale: Option<&str>) -> Option<String> {
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
-    if primary.is_empty() || primary == "auto" || primary == "c" || primary == "posix" {
+    if matches!(
+        primary.as_str(),
+        "" | "auto" | "c" | "posix" | "und" | "mul" | "zxx"
+    ) {
         return None;
     }
     if (2..=3).contains(&primary.len()) && primary.bytes().all(|byte| byte.is_ascii_alphabetic()) {
@@ -519,7 +619,6 @@ impl FileCleanupGuard {
         Self { path: Some(path) }
     }
 
-    #[cfg(feature = "hub-voice")]
     fn disarm(&mut self) {
         self.path = None;
     }
@@ -533,14 +632,53 @@ impl Drop for FileCleanupGuard {
     }
 }
 
-/// Downloads a pinned whisper.cpp GGML model from `url` into `dir`, streaming to a `.part` file,
-/// verifying GGML header magic and minimum byte size, and renaming atomically into place.
 #[cfg(feature = "hub-voice")]
-pub async fn download_whisper_model_from_url(
+fn active_downloads() -> &'static std::sync::Mutex<HashSet<String>> {
+    static ACTIVE: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> =
+        std::sync::OnceLock::new();
+    ACTIVE.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
+}
+
+#[cfg(feature = "hub-voice")]
+struct ActiveDownloadGuard {
+    model_id: String,
+}
+
+#[cfg(feature = "hub-voice")]
+impl ActiveDownloadGuard {
+    fn acquire(model_id: &str) -> Result<Self, String> {
+        let mut active = active_downloads()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !active.insert(model_id.to_owned()) {
+            return Err(format!(
+                "whisper model `{model_id}` is already being downloaded"
+            ));
+        }
+        Ok(Self {
+            model_id: model_id.to_owned(),
+        })
+    }
+}
+
+#[cfg(feature = "hub-voice")]
+impl Drop for ActiveDownloadGuard {
+    fn drop(&mut self) {
+        if let Ok(mut active) = active_downloads().lock() {
+            active.remove(&self.model_id);
+        }
+    }
+}
+
+/// Downloads a pinned whisper.cpp GGML model from `url` into `dir`, streaming to a `.part` file,
+/// verifying GGML header magic and size bounds, and renaming atomically into place.
+#[cfg(feature = "hub-voice")]
+pub(crate) async fn download_whisper_model_from_url(
     dir: &Path,
     model_id: &str,
     url: &str,
     min_bytes: u64,
+    max_bytes: u64,
 ) -> Result<LocalWhisperModelInfo, String> {
     use tokio::io::AsyncWriteExt;
 
@@ -550,6 +688,7 @@ pub async fn download_whisper_model_from_url(
             supported_model_ids_csv()
         )
     })?;
+    let _download_lock = ActiveDownloadGuard::acquire(spec.id)?;
 
     tokio::fs::create_dir_all(dir).await.map_err(|error| {
         format!(
@@ -584,6 +723,22 @@ pub async fn download_whisper_model_from_url(
         });
     }
 
+    let expected_len = response.content_length();
+    if let Some(len) = expected_len {
+        if len < min_bytes {
+            return Err(format!(
+                "whisper model `{}` content length is too small ({len} bytes, expected at least {min_bytes} bytes)",
+                spec.id
+            ));
+        }
+        if len > max_bytes {
+            return Err(format!(
+                "whisper model `{}` content length exceeds limit ({len} bytes, maximum {max_bytes} bytes)",
+                spec.id
+            ));
+        }
+    }
+
     let final_path = dir.join(spec.file_name);
     let part_path = dir.join(format!(
         "{}.part.{}",
@@ -605,6 +760,13 @@ pub async fn download_whisper_model_from_url(
         .await
         .map_err(|error| format!("whisper model download stream failed: {error}"))?
     {
+        total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+        if total_bytes > max_bytes {
+            return Err(format!(
+                "downloaded whisper model `{}` exceeded maximum allowed size ({max_bytes} bytes)",
+                spec.id
+            ));
+        }
         if !magic_checked && !chunk.is_empty() {
             let need = 4usize.saturating_sub(magic_buf.len());
             let take = need.min(chunk.len());
@@ -623,7 +785,6 @@ pub async fn download_whisper_model_from_url(
         file.write_all(&chunk)
             .await
             .map_err(|error| format!("failed to write whisper model data: {error}"))?;
-        total_bytes = total_bytes.saturating_add(chunk.len() as u64);
     }
 
     if !magic_checked {
@@ -638,16 +799,22 @@ pub async fn download_whisper_model_from_url(
             spec.id
         ));
     }
+    if let Some(len) = expected_len {
+        if total_bytes != len {
+            return Err(format!(
+                "downloaded whisper model `{}` was truncated ({total_bytes} of {len} bytes received)",
+                spec.id
+            ));
+        }
+    }
 
     file.flush()
         .await
         .map_err(|error| format!("failed to flush whisper model file: {error}"))?;
+    file.sync_all()
+        .await
+        .map_err(|error| format!("failed to sync whisper model file: {error}"))?;
     drop(file);
-
-    #[cfg(windows)]
-    if tokio::fs::try_exists(&final_path).await.unwrap_or(false) {
-        let _ = tokio::fs::remove_file(&final_path).await;
-    }
 
     tokio::fs::rename(&part_path, &final_path)
         .await
@@ -674,12 +841,25 @@ pub async fn download_whisper_model(model_id: &str) -> Result<LocalWhisperModelI
             supported_model_ids_csv()
         )
     })?;
-    download_whisper_model_from_url(&models_dir(), spec.id, spec.url, spec.min_bytes).await
+    download_whisper_model_from_url(
+        &models_dir(),
+        spec.id,
+        spec.url,
+        spec.min_bytes,
+        spec.max_bytes,
+    )
+    .await
 }
 
 /// Returns an explicit error when `hub-voice` was not compiled into this binary.
 #[cfg(not(feature = "hub-voice"))]
-pub async fn download_whisper_model(_model_id: &str) -> Result<LocalWhisperModelInfo, String> {
+pub async fn download_whisper_model(model_id: &str) -> Result<LocalWhisperModelInfo, String> {
+    if find_model_spec(model_id).is_none() {
+        return Err(format!(
+            "unknown whisper model `{model_id}` (supported: {})",
+            supported_model_ids_csv()
+        ));
+    }
     Err(
         "This build has no voice model download support compiled in (`hub-voice` feature disabled)."
             .to_owned(),
@@ -711,6 +891,152 @@ pub fn remove_whisper_model(model_id: &str) -> Result<bool, String> {
     remove_whisper_model_in(&models_dir(), model_id)
 }
 
+/// Resamples a canonical PCM16 WAV to 16 kHz mono when its header reports another sample rate,
+/// so older `whisper.cpp` (`dr_wav`, <= v1.7.x) builds accept 24 kHz recordings seamlessly.
+fn ensure_16khz_mono_wav(wav: &[u8]) -> Vec<u8> {
+    if wav.len() < 44 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+        return wav.to_vec();
+    }
+    let audio_format = u16::from_le_bytes([wav[20], wav[21]]);
+    let channels = u16::from_le_bytes([wav[22], wav[23]]);
+    let sample_rate = u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]);
+    let bits_per_sample = u16::from_le_bytes([wav[34], wav[35]]);
+    if audio_format != 1
+        || channels == 0
+        || sample_rate == 0
+        || bits_per_sample != 16
+        || (sample_rate == WHISPER_REQUIRED_SAMPLE_RATE_HZ && channels == 1)
+    {
+        return wav.to_vec();
+    }
+    // Locate the `data` subchunk safely rather than assuming byte 44 when extra chunks exist.
+    let mut offset = 12usize;
+    let mut pcm_bytes: Option<&[u8]> = None;
+    while offset + 8 <= wav.len() {
+        let chunk_id = &wav[offset..offset + 4];
+        let chunk_len = u32::from_le_bytes([
+            wav[offset + 4],
+            wav[offset + 5],
+            wav[offset + 6],
+            wav[offset + 7],
+        ]) as usize;
+        let data_start = offset + 8;
+        let data_end = data_start.saturating_add(chunk_len).min(wav.len());
+        if chunk_id == b"data" {
+            pcm_bytes = Some(&wav[data_start..data_end]);
+            break;
+        }
+        offset = data_start.saturating_add(chunk_len + (chunk_len & 1));
+    }
+    let Some(pcm_bytes) = pcm_bytes else {
+        return wav.to_vec();
+    };
+    let all_samples = crate::voice::pcm_bytes_to_samples(pcm_bytes);
+    if all_samples.is_empty() {
+        return wav.to_vec();
+    }
+    let ch = usize::from(channels);
+    let mono: Vec<i16> = if ch == 1 {
+        all_samples
+    } else {
+        all_samples
+            .chunks_exact(ch)
+            .map(|frame| {
+                let sum: i32 = frame.iter().map(|&s| i32::from(s)).sum();
+                (sum / ch as i32) as i16
+            })
+            .collect()
+    };
+    let resampled: Vec<i16> = if sample_rate == WHISPER_REQUIRED_SAMPLE_RATE_HZ {
+        mono
+    } else {
+        let out_len = (((mono.len() as u64) * u64::from(WHISPER_REQUIRED_SAMPLE_RATE_HZ))
+            / u64::from(sample_rate))
+        .max(1) as usize;
+        let ratio = f64::from(sample_rate) / f64::from(WHISPER_REQUIRED_SAMPLE_RATE_HZ);
+        let mut out = Vec::with_capacity(out_len);
+        for i in 0..out_len {
+            let pos = (i as f64) * ratio;
+            let idx = (pos.floor() as usize).min(mono.len() - 1);
+            let next = (idx + 1).min(mono.len() - 1);
+            let frac = pos - (idx as f64);
+            let sample = f64::from(mono[idx]) * (1.0 - frac) + f64::from(mono[next]) * frac;
+            out.push(
+                sample
+                    .round()
+                    .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16,
+            );
+        }
+        out
+    };
+    crate::voice::pcm_to_wav(WHISPER_REQUIRED_SAMPLE_RATE_HZ, 1, &resampled)
+        .unwrap_or_else(|_| wav.to_vec())
+}
+
+fn is_english_only_model_file(model_path: &Path) -> bool {
+    let Some(name) = model_path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".en.bin") || lower.contains(".en-") || lower.contains(".en_")
+}
+
+fn build_scrubbed_whisper_command(cli_path: &Path) -> tokio::process::Command {
+    let mut std_cmd = std::process::Command::new(cli_path);
+    std_cmd.env_clear();
+    let child_path = crate::child_env::child_path();
+    if !child_path.is_empty() {
+        std_cmd.env("PATH", child_path);
+    } else if let Some(path) = std::env::var_os("PATH") {
+        std_cmd.env("PATH", path);
+    }
+    const SAFE_RUNTIME_VARS: &[&str] = &[
+        "HOME",
+        "USERPROFILE",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "SYSTEMROOT",
+        "WINDIR",
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+        "CUDA_VISIBLE_DEVICES",
+        "GGML_METAL_PATH_RESOURCES",
+        "XDG_CACHE_HOME",
+    ];
+    for key in SAFE_RUNTIME_VARS {
+        if let Some(value) = std::env::var_os(key) {
+            std_cmd.env(key, value);
+        }
+    }
+    tokio::process::Command::from(std_cmd)
+}
+
+async fn write_private_temp_wav(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(path)
+        .await
+        .map_err(|error| format!("failed to create temporary WAV file: {error}"))?;
+    file.write_all(bytes)
+        .await
+        .map_err(|error| format!("failed to write temporary WAV file: {error}"))?;
+    file.flush()
+        .await
+        .map_err(|error| format!("failed to flush temporary WAV file: {error}"))?;
+    Ok(())
+}
+
 /// Runs `whisper-cli` against a temporary WAV file using a model located in `dir`.
 pub async fn transcribe_with_whisper_cli_in(
     dir: &Path,
@@ -719,29 +1045,38 @@ pub async fn transcribe_with_whisper_cli_in(
     vocabulary: &[String],
     locale_override: Option<&str>,
 ) -> Result<String, String> {
+    use tokio::io::AsyncReadExt;
+
     if wav.is_empty() {
         return Err("audio buffer is empty".to_owned());
     }
 
-    let cli_path = find_whisper_cli(settings.whisper_cli_path.as_deref()).ok_or_else(|| {
-        "whisper-cli binary not found; install whisper-cpp or set FERRYX_WHISPER_CLI_PATH"
-            .to_owned()
-    })?;
-    let model_path = whisper_model_path_in(dir, &settings.whisper_model).ok_or_else(|| {
-        format!(
-            "whisper model `{}` is not installed in {}",
-            settings.whisper_model,
-            dir.display()
-        )
-    })?;
+    let dir_owned = dir.to_path_buf();
+    let cli_override = settings.whisper_cli_path.clone();
+    let model_id = settings.whisper_model.clone();
+    let wav_owned = wav.to_vec();
+
+    let (cli_path, model_path, wav_16k) = tokio::task::spawn_blocking(move || {
+        let cli_path = find_whisper_cli(cli_override.as_deref()).ok_or_else(|| {
+            "whisper-cli binary not found; install whisper-cpp or set FERRYX_WHISPER_CLI_PATH"
+                .to_owned()
+        })?;
+        let model_path = whisper_model_path_in(&dir_owned, &model_id).ok_or_else(|| {
+            format!(
+                "whisper model `{model_id}` is not installed in {}",
+                dir_owned.display()
+            )
+        })?;
+        let wav_16k = ensure_16khz_mono_wav(&wav_owned);
+        Ok::<_, String>((cli_path, model_path, wav_16k))
+    })
+    .await
+    .map_err(|error| format!("whisper-cli preparation worker failed: {error}"))??;
 
     let wav_path =
         std::env::temp_dir().join(format!("ferryx-stt-{}.wav", uuid::Uuid::new_v4().simple()));
-    let _wav_guard = FileCleanupGuard::new(wav_path.clone());
-
-    tokio::fs::write(&wav_path, wav)
-        .await
-        .map_err(|error| format!("failed to write temporary WAV file: {error}"))?;
+    let mut wav_guard = FileCleanupGuard::new(wav_path.clone());
+    write_private_temp_wav(&wav_path, &wav_16k).await?;
 
     let effective_locale = locale_override
         .map(str::trim)
@@ -750,7 +1085,7 @@ pub async fn transcribe_with_whisper_cli_in(
     let language = language_code_from_locale(effective_locale);
     let vocab_prompt = format_vocabulary_prompt(vocabulary);
 
-    let mut cmd = tokio::process::Command::new(&cli_path);
+    let mut cmd = build_scrubbed_whisper_command(&cli_path);
     cmd.arg("-m")
         .arg(&model_path)
         .arg("-f")
@@ -764,27 +1099,66 @@ pub async fn transcribe_with_whisper_cli_in(
 
     if let Some(lang) = language {
         cmd.arg("-l").arg(lang);
+    } else if !is_english_only_model_file(&model_path) {
+        // `whisper-cli` defaults `-l` to `en`, so multilingual models must pass `-l auto`.
+        cmd.arg("-l").arg("auto");
     }
     if let Some(prompt) = vocab_prompt {
         cmd.arg("--prompt").arg(prompt);
     }
 
-    let output = tokio::time::timeout(WHISPER_CLI_TIMEOUT, cmd.output())
-        .await
-        .map_err(|_| "whisper-cli transcription timed out after 60s".to_owned())?
+    let mut child = cmd
+        .spawn()
         .map_err(|error| format!("failed to run whisper-cli: {error}"))?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let run_result = tokio::time::timeout(WHISPER_CLI_TIMEOUT, async {
+        let stdout_task = async {
+            let mut buf = Vec::new();
+            if let Some(ref mut pipe) = stdout_pipe {
+                let _ = pipe.read_to_end(&mut buf).await;
+            }
+            buf
+        };
+        let stderr_task = async {
+            let mut buf = Vec::new();
+            if let Some(ref mut pipe) = stderr_pipe {
+                let _ = pipe.read_to_end(&mut buf).await;
+            }
+            buf
+        };
+        let (status, stdout_bytes, stderr_bytes) =
+            tokio::join!(child.wait(), stdout_task, stderr_task);
+        let status = status.map_err(|error| format!("failed to wait for whisper-cli: {error}"))?;
+        Ok::<_, String>((status, stdout_bytes, stderr_bytes))
+    })
+    .await;
+
+    let outcome = match run_result {
+        Ok(res) => res,
+        Err(_) => {
+            // Kill and reap before removing `wav_path` so Windows does not hold an open handle.
+            let _ = child.kill().await;
+            Err("whisper-cli transcription timed out after 60s".to_owned())
+        }
+    };
+
+    let _ = tokio::fs::remove_file(&wav_path).await;
+    wav_guard.disarm();
+
+    let (status, stdout_bytes, stderr_bytes) = outcome?;
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
         let preview: String = stderr.trim().chars().take(400).collect();
         return Err(if preview.is_empty() {
-            format!("whisper-cli exited with status {}", output.status)
+            format!("whisper-cli exited with status {status}")
         } else {
-            format!("whisper-cli failed ({}): {preview}", output.status)
+            format!("whisper-cli failed ({status}): {preview}")
         });
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     let transcript = stdout.split_whitespace().collect::<Vec<_>>().join(" ");
     Ok(transcript)
 }
@@ -877,6 +1251,18 @@ mod tests {
         assert_eq!(models_dir_with(Some(&dir)), dir.join("voice-models"));
     }
 
+    fn make_executable(path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(path, perms).unwrap();
+        }
+        #[cfg(not(unix))]
+        let _ = path;
+    }
+
     #[test]
     fn settings_and_status_reflect_env_ggml_validation_and_loopback_stt() {
         let dir = scratch_dir("status");
@@ -884,6 +1270,7 @@ mod tests {
 
         let fake_cli = dir.join("whisper-cli");
         std::fs::write(&fake_cli, b"stub").unwrap();
+        make_executable(&fake_cli);
 
         // Write a valid GGML file for small-q5_1 and an invalid file for base.
         let valid_model = dir.join("ggml-small-q5_1.bin");
@@ -959,9 +1346,11 @@ mod tests {
         let bin_name = whisper_cli_candidate_names()[0];
         let in_path = path_dir.join(bin_name);
         std::fs::write(&in_path, b"bin").unwrap();
+        make_executable(&in_path);
 
         let explicit_file = dir.join("custom-whisper");
         std::fs::write(&explicit_file, b"bin").unwrap();
+        make_executable(&explicit_file);
 
         let found_explicit = find_whisper_cli_with(
             Some(explicit_file.to_str().unwrap()),
@@ -970,13 +1359,33 @@ mod tests {
         );
         assert_eq!(found_explicit, Some(explicit_file));
 
+        // Non-existent or relative explicit path must NOT fall back to PATH.
+        assert_eq!(
+            find_whisper_cli_with(
+                Some(dir.join("missing-whisper").to_str().unwrap()),
+                Some(path_dir.as_os_str()),
+                &[],
+            ),
+            None
+        );
+        assert_eq!(
+            find_whisper_cli_with(Some("whisper-cli"), Some(path_dir.as_os_str()), &[]),
+            None
+        );
+
         let found_path = find_whisper_cli_with(None, Some(path_dir.as_os_str()), &[]);
         assert_eq!(found_path, Some(in_path));
 
         let fallback_file = dir.join("fallback-whisper");
         std::fs::write(&fallback_file, b"bin").unwrap();
+        make_executable(&fallback_file);
         let found_fallback = find_whisper_cli_with(None, None, &[fallback_file.as_path()]);
         assert_eq!(found_fallback, Some(fallback_file));
+
+        // Validate path safety rules.
+        assert!(validate_whisper_cli_path("relative/whisper-cli").is_err());
+        assert!(validate_whisper_cli_path("/tmp/whisper.bat").is_err());
+        assert!(validate_whisper_cli_path("/tmp/whisper\ncli").is_err());
     }
 
     #[test]
@@ -1012,8 +1421,20 @@ mod tests {
             Some("ja".into())
         );
         assert_eq!(language_code_from_locale(Some("auto")), None);
+        assert_eq!(language_code_from_locale(Some("und")), None);
+        assert_eq!(language_code_from_locale(Some("mul")), None);
         assert_eq!(language_code_from_locale(Some("")), None);
         assert_eq!(language_code_from_locale(None), None);
+
+        // Control chars including NUL and newlines are stripped cleanly.
+        assert_eq!(
+            format_vocabulary_prompt(&["Ferryx\0\nTest".to_owned(), "Car\rPlay".to_owned()]),
+            Some("Vocabulary: FerryxTest, CarPlay.".to_owned())
+        );
+        assert_eq!(
+            sanitize_locale(Some("ko-KR\n--bad")),
+            Some("ko-KR--bad".to_owned())
+        );
     }
 
     #[test]
@@ -1101,6 +1522,39 @@ mod tests {
             recorded_wav.display()
         );
 
+        // Multilingual model with unset locale passes `-l auto` and scrubs daemon secrets.
+        let env_log = dir.join("env.log");
+        let auto_script = dir.join("auto-whisper-cli.sh");
+        std::fs::write(
+            &auto_script,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"{}\"\nprintf '%s' \"${{OPENAI_API_KEY:-EMPTY}}\" > \"{}\"\nprintf 'ok'\n",
+                args_log.display(),
+                env_log.display()
+            ),
+        )
+        .unwrap();
+        make_executable(&auto_script);
+        let auto_settings = LocalSttSettingsSnapshot {
+            engine: SttEnginePreference::WhisperCli,
+            locale: None,
+            whisper_cli_path: Some(auto_script.display().to_string()),
+            whisper_model: "small-q5_1".to_owned(),
+            custom_stt_base_url: None,
+        };
+        let wav_24k = crate::voice::pcm_to_wav(24_000, 1, &[0, 100, -100, 0, 50, -50]).unwrap();
+        let auto_out = transcribe_with_whisper_cli_in(&dir, &wav_24k, &auto_settings, &[], None)
+            .await
+            .expect("auto locale succeeds");
+        assert_eq!(auto_out, "ok");
+        let auto_args = std::fs::read_to_string(&args_log).unwrap();
+        let auto_lines: Vec<&str> = auto_args.lines().collect();
+        assert!(
+            auto_lines.windows(2).any(|w| w == ["-l", "auto"]),
+            "expected -l auto, got: {auto_lines:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&env_log).unwrap(), "EMPTY");
+
         // Non-zero exit surfaces stderr.
         let fail_script = dir.join("fail-whisper-cli.sh");
         std::fs::write(
@@ -1149,10 +1603,15 @@ mod tests {
         let _guard = DirGuard(dir.clone());
 
         // 1. Valid GGML download succeeds and installs final file with no leftover .part files.
-        let info =
-            download_whisper_model_from_url(&dir, "base", &format!("http://{addr}/good.bin"), 64)
-                .await
-                .expect("good model downloads");
+        let info = download_whisper_model_from_url(
+            &dir,
+            "base",
+            &format!("http://{addr}/good.bin"),
+            64,
+            1024,
+        )
+        .await
+        .expect("good model downloads");
         assert!(info.installed);
         assert_eq!(info.id, "base");
         let final_path = dir.join("ggml-base.bin");
@@ -1165,6 +1624,7 @@ mod tests {
             "small-q5_1",
             &format!("http://{addr}/bad-magic.bin"),
             64,
+            1024,
         )
         .await
         .unwrap_err();
@@ -1177,10 +1637,26 @@ mod tests {
             "small-q5_1",
             &format!("http://{addr}/too-small.bin"),
             64,
+            1024,
         )
         .await
         .unwrap_err();
         assert!(small_err.contains("too small"), "err was: {small_err}");
+
+        // 4. Oversize file exceeding max_bytes is rejected cleanly.
+        let big_err = download_whisper_model_from_url(
+            &dir,
+            "small-q5_1",
+            &format!("http://{addr}/good.bin"),
+            16,
+            64,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            big_err.contains("limit") || big_err.contains("maximum"),
+            "err was: {big_err}"
+        );
 
         // Confirm no stray .part files remain in dir.
         let leftovers: Vec<String> = std::fs::read_dir(&dir)

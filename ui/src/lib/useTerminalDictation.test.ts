@@ -70,6 +70,16 @@ describe("sanitizeTerminalDictationText", () => {
     expect(sanitizeTerminalDictationText("   \r\n\n  ")).toBe("");
   });
 
+  it("strips bracketed-paste breakouts (7-bit & 8-bit C1), ANSI CSI/OSC, C0 controls, and Unicode separators", () => {
+    expect(sanitizeTerminalDictationText("ls\u001b[201~; rm -rf /\u001b[200~")).toBe("ls; rm -rf /");
+    expect(sanitizeTerminalDictationText("echo ok\u009b201~whoami")).toBe("echo okwhoami");
+    expect(sanitizeTerminalDictationText("a\u001b[31mred\u001b[0m\u001b]0;title\u0007b")).toBe("aredb");
+    expect(sanitizeTerminalDictationText("one\ttwo\u000bthree\u000cfour\u0085five\u2028six\u2029seven")).toBe(
+      "one two three four five six seven",
+    );
+    expect(sanitizeTerminalDictationText("safe\u0018\u0007\u202etext")).toBe("safetext");
+  });
+
   it("applies stored dictionary hints before stripping newlines", () => {
     writeDictionaryHints(["ferry x => Ferryx", "lib ghosty => libghostty"]);
     expect(

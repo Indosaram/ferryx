@@ -74,6 +74,18 @@ fn truncate_chars(input: &str, max_chars: usize) -> String {
     out
 }
 
+fn sanitize_prompt_field(input: &str, max_chars: usize) -> String {
+    let cleaned: String = input
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_chars(&collapsed, max_chars)
+}
+
+const MAX_ACTIVE_SESSION_FIELD_CHARS: usize = 160;
+const MAX_LOCALE_HINT_CHARS: usize = 64;
+
 /// Builds the system instruction injected into OpenAI Realtime, Gemini Live, and Codex Realtime.
 ///
 /// Always includes driving-safety rules, bilingual Korean/English behavior, full command text for
@@ -109,26 +121,32 @@ Voice & Driving Safety Rules:\n\
 9. Use `list_sessions` and `send_message_to_session` to inspect or message specific coding/terminal sessions directly. When the user says \"this tab\" or \"현재 탭\", target the currently focused session's `session_ref` if provided below; when the user names a specific coding session or you need its `session_ref`, call `list_sessions` first and then call `send_message_to_session`.\n",
     );
 
-    if let Some(locale) = locale.map(str::trim).filter(|value| !value.is_empty()) {
+    if let Some(locale) = locale
+        .map(|value| sanitize_prompt_field(value, MAX_LOCALE_HINT_CHARS))
+        .filter(|value| !value.is_empty())
+    {
         out.push_str(&format!(
             "\nPreferred starting locale hint: {locale} (switch immediately if the user speaks another language).\n"
         ));
     }
 
-    if let Some(active) = active_session.filter(|ctx| !ctx.session_ref.trim().is_empty()) {
-        out.push_str("\nCurrently Focused Terminal/Chat Tab:\n");
-        let session_ref = active.session_ref.trim();
-        match active
-            .title
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-        {
-            Some(title) => {
-                out.push_str(&format!("- session_ref={session_ref} | title={title}\n"));
-            }
-            None => {
-                out.push_str(&format!("- session_ref={session_ref}\n"));
+    if let Some(active) = active_session {
+        let session_ref =
+            sanitize_prompt_field(&active.session_ref, MAX_ACTIVE_SESSION_FIELD_CHARS);
+        if !session_ref.is_empty() {
+            out.push_str("\nCurrently Focused Terminal/Chat Tab:\n");
+            let title = active
+                .title
+                .as_deref()
+                .map(|value| sanitize_prompt_field(value, MAX_ACTIVE_SESSION_FIELD_CHARS))
+                .filter(|value| !value.is_empty());
+            match title {
+                Some(title) => {
+                    out.push_str(&format!("- session_ref={session_ref} | title={title}\n"));
+                }
+                None => {
+                    out.push_str(&format!("- session_ref={session_ref}\n"));
+                }
             }
         }
     }

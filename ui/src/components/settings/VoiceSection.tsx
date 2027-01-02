@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { CheckCircle2, Download, Mic, Radio, Trash2 } from "lucide-react";
 
 import { invoke } from "@tauri-apps/api/core";
 
 import {
+  DEFAULT_CODEX_LIVE_MODEL,
+  DEFAULT_GEMINI_LIVE_MODEL,
   DEFAULT_OPENAI_LIVE_MODEL,
   liveVoiceSettingsProviderLabel,
   type LiveVoiceCapabilities,
@@ -13,11 +15,12 @@ import {
   type SpeechKeyState,
 } from "../../lib/liveVoiceClient";
 import { plainError, type PlainError } from "../../lib/userFacingError";
-import type {
-  LocalSttSettingsSnapshot,
-  LocalSttStatus,
-  SttEnginePreference,
-  VoiceCallStatus,
+import {
+  VOICE_SETTINGS_CHANGED_EVENT,
+  type LocalSttSettingsSnapshot,
+  type LocalSttStatus,
+  type SttEnginePreference,
+  type VoiceCallStatus,
 } from "../../lib/voiceCall";
 import { Button } from "../ui/button";
 import { ErrorNote } from "../ui/ErrorNote";
@@ -63,10 +66,47 @@ function appleSpeechStatusLabel(status: LocalSttStatus): string {
   if (status.appleSpeechAuthStatus === "not_determined") {
     return "Permission required";
   }
-  return "Denied";
+  if (status.appleSpeechAuthStatus === "restricted") {
+    return "Restricted";
+  }
+  if (status.appleSpeechAuthStatus === "denied") {
+    return "Denied";
+  }
+  return "Unavailable";
+}
+
+function defaultLiveModelForProvider(provider: LiveVoiceProvider | null): string {
+  switch (provider) {
+    case "gemini":
+      return DEFAULT_GEMINI_LIVE_MODEL;
+    case "codex":
+      return DEFAULT_CODEX_LIVE_MODEL;
+    case "openai":
+    default:
+      return DEFAULT_OPENAI_LIVE_MODEL;
+  }
+}
+
+function isLiveModelCompatibleWithProvider(model: string, provider: LiveVoiceProvider): boolean {
+  const lower = model.trim().toLowerCase();
+  const looksGemini = lower.startsWith("gemini") || lower.startsWith("models/gemini");
+  return provider === "gemini" ? looksGemini : !looksGemini;
+}
+
+function notifyVoiceSettingsChanged(): void {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event(VOICE_SETTINGS_CHANGED_EVENT));
+  }
 }
 
 export function VoiceSection() {
+  const mountedRef = useRef(true);
+  const localSttInFlightRef = useRef(false);
+  const liveInFlightRef = useRef(false);
+  const whisperPathDirtyRef = useRef(false);
+  const customSttUrlDirtyRef = useRef(false);
+  const liveModelDirtyRef = useRef(false);
+
   const [keyState, setKeyState] = useState<SpeechKeyState | null>(null);
   const [voice, setVoice] = useState<VoiceStatus | null>(null);
   const [draft, setDraft] = useState("");
@@ -88,56 +128,100 @@ export function VoiceSection() {
   const [liveBusy, setLiveBusy] = useState(false);
   const [liveError, setLiveError] = useState<PlainError | null>(null);
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const applyLocalSttSnapshot = useCallback(
+    (
+      next: LocalSttStatus,
+      options?: { readonly syncWhisperPath?: boolean; readonly syncCustomUrl?: boolean },
+    ) => {
+      if (!mountedRef.current) return;
+      setLocalStt(next);
+      if (options?.syncWhisperPath || !whisperPathDirtyRef.current) {
+        setWhisperPathDraft(next.settings.whisperCliPath ?? "");
+        whisperPathDirtyRef.current = false;
+      }
+      if (options?.syncCustomUrl || !customSttUrlDirtyRef.current) {
+        setCustomSttUrlDraft(next.settings.customSttBaseUrl ?? "");
+        customSttUrlDirtyRef.current = false;
+      }
+    },
+    [],
+  );
+
+  const applyLiveCapsSnapshot = useCallback(
+    (next: LiveVoiceCapabilities, options?: { readonly syncModel?: boolean }) => {
+      if (!mountedRef.current) return;
+      setLiveCaps(next);
+      if (options?.syncModel || !liveModelDirtyRef.current) {
+        setLiveModelDraft(next.settings.model ?? "");
+        liveModelDirtyRef.current = false;
+      }
+    },
+    [],
+  );
+
   const readKeyState = useCallback(async () => {
     try {
-      setKeyState(await invoke<SpeechKeyState>("cmd_voice_call_key_state"));
+      const next = await invoke<SpeechKeyState>("cmd_voice_call_key_state");
+      if (mountedRef.current) setKeyState(next);
     } catch {
-      setKeyState(null);
+      if (mountedRef.current) setKeyState((prev) => prev);
     }
   }, []);
 
   const readStatus = useCallback(async () => {
     try {
-      setVoice(await invoke<VoiceStatus>("cmd_voice_call_status"));
+      const next = await invoke<VoiceStatus>("cmd_voice_call_status");
+      if (mountedRef.current) setVoice(next);
     } catch {
-      setVoice(null);
+      if (mountedRef.current) setVoice((prev) => prev);
     }
   }, []);
 
-  const readLocalSttStatus = useCallback(async () => {
-    try {
-      const next = await invoke<LocalSttStatus>("cmd_voice_stt_local_status");
-      setLocalStt(next);
-      setWhisperPathDraft(next.settings.whisperCliPath ?? "");
-      setCustomSttUrlDraft(next.settings.customSttBaseUrl ?? "");
-    } catch {
-      setLocalStt(null);
-    }
-  }, []);
+  const readLocalSttStatus = useCallback(
+    async (options?: { readonly syncWhisperPath?: boolean; readonly syncCustomUrl?: boolean }) => {
+      try {
+        const next = await invoke<LocalSttStatus>("cmd_voice_stt_local_status");
+        applyLocalSttSnapshot(next, options);
+      } catch {
+        // Keep the last known snapshot on transient refresh failures instead of unmounting the section.
+      }
+    },
+    [applyLocalSttSnapshot],
+  );
 
-  const readLiveCapabilities = useCallback(async () => {
-    try {
-      const next = await invoke<LiveVoiceCapabilities>("cmd_voice_live_capabilities");
-      setLiveCaps(next);
-      setLiveModelDraft(next.settings.model ?? "");
-    } catch {
-      setLiveCaps(null);
-    }
-  }, []);
+  const readLiveCapabilities = useCallback(
+    async (options?: { readonly syncModel?: boolean }) => {
+      try {
+        const next = await invoke<LiveVoiceCapabilities>("cmd_voice_live_capabilities");
+        applyLiveCapsSnapshot(next, options);
+      } catch {
+        // Preserve prior capabilities snapshot on transient refresh errors.
+      }
+    },
+    [applyLiveCapsSnapshot],
+  );
 
   const readLiveKeyStates = useCallback(async () => {
     try {
-      setLiveKeys(await invoke<LiveVoiceKeyStates>("cmd_voice_live_key_states"));
+      const next = await invoke<LiveVoiceKeyStates>("cmd_voice_live_key_states");
+      if (mountedRef.current) setLiveKeys(next);
     } catch {
-      setLiveKeys(null);
+      // Preserve prior key states on transient refresh errors.
     }
   }, []);
 
   useEffect(() => {
     void readKeyState();
     void readStatus();
-    void readLocalSttStatus();
-    void readLiveCapabilities();
+    void readLocalSttStatus({ syncWhisperPath: true, syncCustomUrl: true });
+    void readLiveCapabilities({ syncModel: true });
     void readLiveKeyStates();
   }, [readKeyState, readLiveCapabilities, readLiveKeyStates, readLocalSttStatus, readStatus]);
 
@@ -146,6 +230,7 @@ export function VoiceSection() {
       setSave({ kind: "saving" });
       try {
         const next = await invoke<SpeechKeyState>("cmd_voice_call_set_key", { apiKey: value });
+        if (!mountedRef.current) return;
         setKeyState(next);
         setDraft("");
         setSave(next.saved ? { kind: "saved", source: "your key" } : { kind: "idle" });
@@ -154,7 +239,9 @@ export function VoiceSection() {
         await readStatus();
         void readLiveCapabilities();
         void readLiveKeyStates();
+        notifyVoiceSettingsChanged();
       } catch (error) {
+        if (!mountedRef.current) return;
         const lead =
           value.trim() === ""
             ? "Couldn't remove the speech API key."
@@ -167,55 +254,91 @@ export function VoiceSection() {
 
   const saveLocalSttSettings = useCallback(
     async (patch: Partial<LocalSttSettingsSnapshot>) => {
-      if (!localStt) return;
+      if (!localStt || localSttInFlightRef.current) return;
       const next: LocalSttSettingsSnapshot = {
         ...localStt.settings,
         ...patch,
       };
+      localSttInFlightRef.current = true;
       setLocalSttBusy(true);
       setLocalSttError(null);
       try {
-        await invoke("cmd_voice_stt_set_settings", {
+        const updated = await invoke<LocalSttStatus | undefined>("cmd_voice_stt_set_settings", {
           engine: next.engine,
           locale: next.locale,
           whisperCliPath: next.whisperCliPath,
           whisperModel: next.whisperModel,
           customSttBaseUrl: next.customSttBaseUrl,
         });
-        await Promise.all([readLocalSttStatus(), readStatus()]);
+        if (!mountedRef.current) return;
+        const syncOpts = {
+          syncWhisperPath: "whisperCliPath" in patch,
+          syncCustomUrl: "customSttBaseUrl" in patch,
+        };
+        if (updated && typeof updated === "object" && "settings" in updated) {
+          applyLocalSttSnapshot(updated, syncOpts);
+        } else {
+          await readLocalSttStatus(syncOpts);
+        }
+        await readStatus();
+        notifyVoiceSettingsChanged();
       } catch (error) {
-        setLocalSttError(plainError(error, "Couldn't update local dictation settings."));
+        if (mountedRef.current) {
+          setLocalSttError(plainError(error, "Couldn't update local dictation settings."));
+        }
       } finally {
-        setLocalSttBusy(false);
+        localSttInFlightRef.current = false;
+        if (mountedRef.current) setLocalSttBusy(false);
       }
     },
-    [localStt, readLocalSttStatus, readStatus],
+    [applyLocalSttSnapshot, localStt, readLocalSttStatus, readStatus],
   );
 
   const requestAppleSpeechPermission = useCallback(async () => {
+    if (localSttInFlightRef.current) return;
+    localSttInFlightRef.current = true;
     setLocalSttBusy(true);
     setLocalSttError(null);
     try {
-      await invoke("cmd_voice_stt_request_apple_permission");
-      await Promise.all([readLocalSttStatus(), readStatus()]);
+      const updated = await invoke<LocalSttStatus | undefined>(
+        "cmd_voice_stt_request_apple_permission",
+      );
+      if (!mountedRef.current) return;
+      if (updated && typeof updated === "object" && "settings" in updated) {
+        applyLocalSttSnapshot(updated);
+      } else {
+        await readLocalSttStatus();
+      }
+      await readStatus();
+      notifyVoiceSettingsChanged();
     } catch (error) {
-      setLocalSttError(plainError(error, "Couldn't request Apple Speech permission."));
+      if (mountedRef.current) {
+        setLocalSttError(plainError(error, "Couldn't request Apple Speech permission."));
+      }
     } finally {
-      setLocalSttBusy(false);
+      localSttInFlightRef.current = false;
+      if (mountedRef.current) setLocalSttBusy(false);
     }
-  }, [readLocalSttStatus, readStatus]);
+  }, [applyLocalSttSnapshot, readLocalSttStatus, readStatus]);
 
   const downloadWhisperModel = useCallback(
     async (modelId: string) => {
+      if (localSttInFlightRef.current) return;
+      localSttInFlightRef.current = true;
       setDownloadingModelId(modelId);
       setLocalSttError(null);
       try {
         await invoke("cmd_voice_stt_download_whisper_model", { modelId });
+        if (!mountedRef.current) return;
         await Promise.all([readLocalSttStatus(), readStatus()]);
+        notifyVoiceSettingsChanged();
       } catch (error) {
-        setLocalSttError(plainError(error, "Couldn't download the Whisper model."));
+        if (mountedRef.current) {
+          setLocalSttError(plainError(error, "Couldn't download the Whisper model."));
+        }
       } finally {
-        setDownloadingModelId(null);
+        localSttInFlightRef.current = false;
+        if (mountedRef.current) setDownloadingModelId(null);
       }
     },
     [readLocalSttStatus, readStatus],
@@ -223,33 +346,53 @@ export function VoiceSection() {
 
   const removeWhisperModel = useCallback(
     async (modelId: string) => {
+      if (localSttInFlightRef.current) return;
+      localSttInFlightRef.current = true;
       setRemovingModelId(modelId);
       setLocalSttError(null);
       try {
-        await invoke("cmd_voice_stt_remove_whisper_model", { modelId });
-        await Promise.all([readLocalSttStatus(), readStatus()]);
+        const updated = await invoke<LocalSttStatus | undefined>(
+          "cmd_voice_stt_remove_whisper_model",
+          { modelId },
+        );
+        if (!mountedRef.current) return;
+        if (updated && typeof updated === "object" && "settings" in updated) {
+          applyLocalSttSnapshot(updated);
+        } else {
+          await readLocalSttStatus();
+        }
+        await readStatus();
+        notifyVoiceSettingsChanged();
       } catch (error) {
-        setLocalSttError(plainError(error, "Couldn't remove the Whisper model."));
+        if (mountedRef.current) {
+          setLocalSttError(plainError(error, "Couldn't remove the Whisper model."));
+        }
       } finally {
-        setRemovingModelId(null);
+        localSttInFlightRef.current = false;
+        if (mountedRef.current) setRemovingModelId(null);
       }
     },
-    [readLocalSttStatus, readStatus],
+    [applyLocalSttSnapshot, readLocalSttStatus, readStatus],
   );
 
   const saveProviderKey = useCallback(
     async (provider: "openai" | "gemini", apiKey: string) => {
+      if (liveInFlightRef.current) return;
+      liveInFlightRef.current = true;
       setLiveBusy(true);
       setLiveError(null);
       try {
         await invoke("cmd_voice_live_set_provider_key", { provider, apiKey });
+        if (!mountedRef.current) return;
         if (provider === "openai") setOpenaiDraft("");
         else setGeminiDraft("");
         await Promise.all([readLiveKeyStates(), readLiveCapabilities()]);
         if (provider === "openai") {
           await Promise.all([readKeyState(), readStatus()]);
         }
+        notifyVoiceSettingsChanged();
       } catch (error) {
+        if (!mountedRef.current) return;
         const lead =
           apiKey.trim() === ""
             ? provider === "openai"
@@ -260,32 +403,38 @@ export function VoiceSection() {
               : "Couldn't save the Gemini API key.";
         setLiveError(plainError(error, lead));
       } finally {
-        setLiveBusy(false);
+        liveInFlightRef.current = false;
+        if (mountedRef.current) setLiveBusy(false);
       }
     },
     [readKeyState, readLiveCapabilities, readLiveKeyStates, readStatus],
   );
 
   const saveLiveSettings = useCallback(
-    async (next: {
-      readonly provider: LiveVoiceProviderPreference;
-      readonly voice: string | null;
-      readonly model: string | null;
-    }) => {
+    async (
+      next: {
+        readonly provider: LiveVoiceProviderPreference;
+        readonly voice: string | null;
+        readonly model: string | null;
+      },
+      options?: { readonly syncModel?: boolean },
+    ) => {
+      if (liveInFlightRef.current) return;
+      liveInFlightRef.current = true;
       setLiveBusy(true);
       setLiveError(null);
       try {
         await invoke("cmd_voice_live_set_settings", next);
-        await readLiveCapabilities();
+        if (!mountedRef.current) return;
+        await readLiveCapabilities({ syncModel: options?.syncModel });
+        notifyVoiceSettingsChanged();
       } catch (error) {
-        setLiveError(
-          plainError(
-            error,
-            "Couldn't update live voice settings.",
-          ),
-        );
+        if (mountedRef.current) {
+          setLiveError(plainError(error, "Couldn't update live voice settings."));
+        }
       } finally {
-        setLiveBusy(false);
+        liveInFlightRef.current = false;
+        if (mountedRef.current) setLiveBusy(false);
       }
     },
     [readLiveCapabilities],
@@ -316,7 +465,11 @@ export function VoiceSection() {
     liveCaps?.settings.voice && availableVoices.includes(liveCaps.settings.voice) ? liveCaps.settings.voice : "";
   const savedLiveModel = liveCaps?.settings.model ?? "";
   const liveModelDirty = liveModelDraft.trim() !== savedLiveModel;
-  const defaultLiveModelPlaceholder = voiceProviderCapability?.model ?? DEFAULT_OPENAI_LIVE_MODEL;
+  liveModelDirtyRef.current = liveModelDirty;
+  const defaultLiveModelPlaceholder =
+    voiceProviderCapability?.model && voiceProviderCapability.model !== liveCaps?.settings.model
+      ? voiceProviderCapability.model
+      : defaultLiveModelForProvider(voiceProviderCapability?.provider ?? activeLiveProvider);
 
   const liveBadgeText = activeLiveProvider ? liveVoiceSettingsProviderLabel(activeLiveProvider) : "Turn-by-turn fallback";
   const showLiveSection = liveCaps !== null || liveKeys !== null;
@@ -328,11 +481,20 @@ export function VoiceSection() {
         : liveCaps?.providers.find((entry) => entry.provider === nextProvider) ?? null;
     const keepVoice =
       liveCaps?.settings.voice && nextCap?.voices.includes(liveCaps.settings.voice) ? liveCaps.settings.voice : null;
-    void saveLiveSettings({
-      provider: nextProvider,
-      voice: keepVoice,
-      model: liveCaps?.settings.model ?? null,
-    });
+    const currentModel = liveCaps?.settings.model ?? null;
+    const keepModel =
+      currentModel &&
+      (nextProvider === "auto" || isLiveModelCompatibleWithProvider(currentModel, nextProvider))
+        ? currentModel
+        : null;
+    void saveLiveSettings(
+      {
+        provider: nextProvider,
+        voice: keepVoice,
+        model: keepModel,
+      },
+      { syncModel: keepModel !== currentModel },
+    );
   };
 
   const handleVoiceChange = (value: string) => {
@@ -345,11 +507,14 @@ export function VoiceSection() {
 
   const handleLiveModelSave = () => {
     const trimmed = liveModelDraft.trim();
-    void saveLiveSettings({
-      provider: selectedProvider,
-      voice: liveCaps?.settings.voice ?? null,
-      model: trimmed === "" ? null : trimmed,
-    });
+    void saveLiveSettings(
+      {
+        provider: selectedProvider,
+        voice: liveCaps?.settings.voice ?? null,
+        model: trimmed === "" ? null : trimmed,
+      },
+      { syncModel: true },
+    );
   };
 
   const openaiLiveKey = liveKeys?.openai ?? null;
@@ -535,6 +700,7 @@ export function VoiceSection() {
               className="flex items-center gap-2"
               onSubmit={(event) => {
                 event.preventDefault();
+                if (localSttActionsLocked || !whisperPathDirty) return;
                 void saveLocalSttSettings({
                   whisperCliPath: whisperPathDraft.trim() === "" ? null : whisperPathDraft.trim(),
                 });
@@ -547,8 +713,13 @@ export function VoiceSection() {
                 placeholder="/opt/homebrew/bin/whisper-cli"
                 aria-label="Whisper CLI path"
                 data-testid="whisper-cli-path-input"
+                disabled={localSttActionsLocked}
                 value={whisperPathDraft}
-                onChange={(event) => setWhisperPathDraft(event.target.value)}
+                onChange={(event) => {
+                  whisperPathDirtyRef.current =
+                    event.target.value.trim() !== (localStt.settings.whisperCliPath ?? "");
+                  setWhisperPathDraft(event.target.value);
+                }}
                 className="h-8 w-[240px] font-mono text-[13px]"
               />
               <Button
@@ -579,7 +750,7 @@ export function VoiceSection() {
                   {localStt.whisperCliFound ? "whisper-cli ready" : "whisper-cli missing"}
                 </span>
               </div>
-              <div className="flex flex-col gap-2">
+              <div role="radiogroup" aria-label="Whisper models" className="flex flex-col gap-2">
                 {localStt.models.map((model) => {
                   const selected = localStt.settings.whisperModel === model.id;
                   const isDownloading = downloadingModelId === model.id;
@@ -624,11 +795,12 @@ export function VoiceSection() {
                             type="button"
                             variant="ghost"
                             size="sm"
+                            aria-label={`Remove ${model.label}`}
                             data-testid={`whisper-model-remove-${model.id}`}
                             disabled={localSttActionsLocked}
                             onClick={() => void removeWhisperModel(model.id)}
                           >
-                            <Trash2 className="size-3.5" />
+                            <Trash2 className="size-3.5" aria-hidden />
                             {isRemoving ? "Removing…" : "Remove"}
                           </Button>
                         ) : (
@@ -636,11 +808,12 @@ export function VoiceSection() {
                             type="button"
                             variant="secondary"
                             size="sm"
+                            aria-label={`Download ${model.label}`}
                             data-testid={`whisper-model-download-${model.id}`}
                             disabled={localSttActionsLocked}
                             onClick={() => void downloadWhisperModel(model.id)}
                           >
-                            <Download className="size-3.5" />
+                            <Download className="size-3.5" aria-hidden />
                             {isDownloading ? "Downloading…" : "Download"}
                           </Button>
                         )}
@@ -660,6 +833,7 @@ export function VoiceSection() {
               className="flex items-center gap-2"
               onSubmit={(event) => {
                 event.preventDefault();
+                if (localSttActionsLocked || !customSttUrlDirty) return;
                 void saveLocalSttSettings({
                   customSttBaseUrl: customSttUrlDraft.trim() === "" ? null : customSttUrlDraft.trim(),
                 });
@@ -672,8 +846,13 @@ export function VoiceSection() {
                 placeholder="http://127.0.0.1:8080/v1"
                 aria-label="Local or custom STT base URL"
                 data-testid="local-stt-custom-url-input"
+                disabled={localSttActionsLocked}
                 value={customSttUrlDraft}
-                onChange={(event) => setCustomSttUrlDraft(event.target.value)}
+                onChange={(event) => {
+                  customSttUrlDirtyRef.current =
+                    event.target.value.trim() !== (localStt.settings.customSttBaseUrl ?? "");
+                  setCustomSttUrlDraft(event.target.value);
+                }}
                 className="h-8 w-[240px] font-mono text-[13px]"
               />
               <Button

@@ -73,8 +73,9 @@ function dictationErrorMessage(thrown: unknown): string {
 }
 
 /**
- * Applies the user's custom dictionary hints and strips every line break so dictated
- * text pasted into a terminal can never execute a shell command automatically.
+ * Applies the user's custom dictionary hints and strips every line break, ANSI/C1
+ * escape sequence, bracketed-paste terminator, and control/bidi character so dictated
+ * text pasted into a terminal can never execute or corrupt a shell command automatically.
  */
 export function sanitizeTerminalDictationText(
   text: string,
@@ -82,7 +83,17 @@ export function sanitizeTerminalDictationText(
 ): string {
   if (!text) return "";
   const corrected = applyDictionaryHints(text, hints);
-  return corrected.replace(/\r\n|\r|\n/g, " ").trim();
+  return corrected
+    // Remove 7-bit (`ESC[200~`/`ESC[201~`) and 8-bit C1 (`\u009b200~`/`\u009b201~`) paste markers.
+    .replace(/(?:\u001b\[|\u009b)20[01]~/g, "")
+    // Remove ANSI CSI / OSC escape sequences (7-bit and 8-bit C1).
+    .replace(/\u001b\[[0-?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u009b[0-?]*[ -/]*[@-~]/g, "")
+    // Replace all line/paragraph breaks and tabs with a single space.
+    .replace(/\r\n|[\r\n\u000b\u000c\u0085\u2028\u2029\t]+/g, " ")
+    // Strip all remaining C0, DEL, C1 control chars, and Unicode bidi overrides.
+    .replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, "")
+    .replace(/ {2,}/g, " ")
+    .trim();
 }
 
 export function useTerminalDictation(
@@ -209,7 +220,7 @@ export function useTerminalDictation(
   );
 
   useEffect(() => {
-    if (phase !== "recording") return;
+    if (phase !== "recording" && phase !== "transcribing") return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       event.preventDefault();

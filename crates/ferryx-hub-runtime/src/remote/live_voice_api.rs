@@ -315,22 +315,30 @@ pub(crate) fn extract_pending_decisions(panel: &PanelSnapshot) -> Vec<LiveVoiceP
     sort_pending_decisions(&decisions)
 }
 
-/// Builds an optional active-tab context from a [`LiveVoiceSessionStartRequest`].
+/// Builds an optional active-tab context from a [`LiveVoiceSessionStartRequest`], stripping
+/// control characters and capping field lengths to prevent system-prompt injection.
 pub(crate) fn active_session_from_request(
     request: &LiveVoiceSessionStartRequest,
 ) -> Option<LiveVoiceActiveSessionContext> {
+    fn clean(raw: &str, max_chars: usize) -> Option<String> {
+        let normalized: String = raw
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .collect();
+        let collapsed = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            return None;
+        }
+        Some(collapsed.chars().take(max_chars).collect())
+    }
     let session_ref = request
         .active_session_ref
         .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())?
-        .to_owned();
+        .and_then(|value| clean(value, 160))?;
     let title = request
         .active_session_title
         .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_owned);
+        .and_then(|value| clean(value, 160));
     Some(LiveVoiceActiveSessionContext { session_ref, title })
 }
 
@@ -703,7 +711,12 @@ pub(crate) async fn http_capabilities(
     if let Err(response) = agent_control_service::http_device_async(&state, &headers, false).await {
         return response;
     }
-    no_store_value(ferryx_hub::live_voice::capabilities())
+    match ferryx_foundation::blocking::run_blocking(|| Ok(ferryx_hub::live_voice::capabilities()))
+        .await
+    {
+        Ok(caps) => no_store_value(caps),
+        Err(_) => machine_error(StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR"),
+    }
 }
 
 /// `POST /api/v1/voice/live/sessions`

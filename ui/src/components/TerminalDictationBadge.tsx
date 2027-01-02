@@ -25,10 +25,9 @@ export function TerminalDictationBadge({
     <div
       data-testid="terminal-dictation-badge"
       data-phase={phase}
-      data-native-terminal-yield="off"
       role="status"
       aria-live="polite"
-      className="pointer-events-auto absolute bottom-4 left-1/2 z-50 flex max-w-[min(92vw,34rem)] -translate-x-1/2 items-center gap-2 rounded-full border border-border bg-card/95 px-3.5 py-1.5 text-xs text-foreground shadow-lg backdrop-blur-sm"
+      className="flex shrink-0 items-center justify-center gap-2 border-b border-border bg-card/95 px-3 py-1.5 text-xs text-foreground"
     >
       {phase === "recording" ? (
         <>
@@ -63,6 +62,14 @@ export function TerminalDictationBadge({
             className="size-3.5 shrink-0 animate-spin text-primary motion-reduce:animate-none"
           />
           <span className="font-medium whitespace-nowrap">Transcribing…</span>
+          <button
+            type="button"
+            data-testid="terminal-dictation-cancel"
+            onClick={onCancel}
+            className="inline-flex items-center gap-1 rounded-full border border-border px-2 py-0.5 text-[11px] font-medium text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          >
+            <span>Cancel (Esc)</span>
+          </button>
         </>
       ) : (
         <>

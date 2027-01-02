@@ -258,7 +258,7 @@ export function VoiceConversationButton({
           setPhase("idle");
         },
       });
-      if (!mounted.current) {
+      if (!mounted.current || liveSessionIdRef.current !== session.sessionId) {
         void channel.close("client_stop").catch(() => undefined);
         void resolvedLivePort.stopSession(session.sessionId).catch(() => undefined);
         return;

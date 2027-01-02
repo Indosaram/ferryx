@@ -18,6 +18,9 @@ import {
 } from "./unifiedSupervisor";
 import { userFacingError } from "./userFacingError";
 
+/** Dispatched on `window` whenever Voice/Local STT settings or API keys change in Settings. */
+export const VOICE_SETTINGS_CHANGED_EVENT = "ferryx:voice-settings-changed";
+
 /** The subset of goal actions a spoken control word may produce. */
 export type VoiceControl = "pause" | "resume" | "cancel" | "approve";
 

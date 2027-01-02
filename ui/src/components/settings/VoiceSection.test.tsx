@@ -609,25 +609,45 @@ describe("VoiceSection", () => {
       model: "gpt-realtime-mini",
     });
 
-    // Clear override back to null.
-    await act(async () => {
-      fireEvent.change(modelInput, { target: { value: "" } });
-      fireEvent.submit(modelInput.closest("form") as HTMLFormElement);
-    });
-    expect(invoke).toHaveBeenCalledWith("cmd_voice_live_set_settings", {
-      provider: "openai",
-      voice: "marin",
-      model: null,
-    });
-
-    // Switching to Gemini updates placeholder to Gemini's default model.
+    // Switching from OpenAI (with OpenAI model override) to Gemini resets incompatible model to null.
     await act(async () => {
       fireEvent.change(screen.getByTestId("live-voice-provider-select"), { target: { value: "gemini" } });
+    });
+    expect(invoke).toHaveBeenCalledWith("cmd_voice_live_set_settings", {
+      provider: "gemini",
+      voice: null,
+      model: null,
     });
     await waitFor(() =>
       expect((screen.getByTestId("live-voice-model-input") as HTMLInputElement).placeholder).toBe(
         "gemini-2.5-flash-native-audio-preview-12-2025",
       ),
     );
+    expect((screen.getByTestId("live-voice-model-input") as HTMLInputElement).value).toBe("");
+
+    // Clear override explicitly back to null after setting a Gemini model override.
+    await act(async () => {
+      fireEvent.change(modelInput, { target: { value: "gemini-live-custom" } });
+      fireEvent.submit(modelInput.closest("form") as HTMLFormElement);
+    });
+    expect(invoke).toHaveBeenCalledWith("cmd_voice_live_set_settings", {
+      provider: "gemini",
+      voice: null,
+      model: "gemini-live-custom",
+    });
+    await act(async () => {
+      fireEvent.change(modelInput, { target: { value: "" } });
+      fireEvent.submit(modelInput.closest("form") as HTMLFormElement);
+    });
+    expect(
+      invoke.mock.calls.filter(([cmd]) => cmd === "cmd_voice_live_set_settings").at(-1),
+    ).toEqual([
+      "cmd_voice_live_set_settings",
+      {
+        provider: "gemini",
+        voice: null,
+        model: null,
+      },
+    ]);
   });
 });
