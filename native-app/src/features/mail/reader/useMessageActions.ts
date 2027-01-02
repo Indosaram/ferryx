@@ -1,5 +1,5 @@
 import { Alert } from "react-native";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { askOffline, printPage } from "../../../../modules/ferryx-mail-webview";
 import { mailError, useMailStore, type Wire } from "../data";
@@ -56,11 +56,15 @@ export function useMessageActions(email: Wire.Email, { pinned: pinnedBefore, onL
 
   const attempt = (work: Promise<unknown>, failed: string) => void work.catch(() => notices.fail(failed));
 
+  const archiving = useRef(false);
   async function archive() {
+    if (archiving.current) return;
+    archiving.current = true;
     const folder = await source
       .call("ListFolders", accountId)
       .then((folders) => folders.find(({ folder_type: type }) => type === "Archive"))
       .catch(() => null);
+    archiving.current = false;
     if (!folder) return notices.fail(folder === null ? say.errors.archive : say.errors.noArchive);
     notices.undoable({
       text: say.done.archived,

@@ -42,10 +42,10 @@ const MOST = 6;
 export const placesFor = (width: number) => Math.min(MOST, Math.floor((width - 2 * space.s) / TOUCH) - 1);
 
 type Place = "primary" | "overflow" | null;
-function moved(config: ToolbarConfig, id: ActionId, to: Place): ToolbarConfig {
+function moved(config: ToolbarConfig, id: ActionId, to: Place, at = Number.POSITIVE_INFINITY): ToolbarConfig {
   const without = (ids: readonly ActionId[]) => ids.filter((other) => other !== id);
   const next = { ...config, primary: without(config.primary), overflow: without(config.overflow) };
-  return to === null ? next : { ...next, [to]: [...next[to], id] };
+  return to === null ? next : { ...next, [to]: [...next[to].slice(0, at), id, ...next[to].slice(at)] };
 }
 
 /** The buttons of the open message, where the thumb is. A long press moves or hides one. */
@@ -79,12 +79,13 @@ export function Toolbar({ handlers, more: others }: { handlers: Handlers; /** On
       {visible.map((id) => {
         const { run, on = false, busy = false } = handlers[id] as Handler;
         const options: MenuAction[] = [
-          { label: say.toMore, onSelect: () => setConfig(moved(config, id, "overflow")) },
+          { label: say.toMore, onSelect: () => setConfig((now) => moved(now, id, "overflow")) },
           {
             label: say.hide,
             onSelect() {
-              setConfig(moved(config, id, null));
-              notices.say(say.hidden(say[id]), { label: readerWords.done.undo, onPress: () => setConfig(config) });
+              const at = config.primary.indexOf(id);
+              setConfig((now) => moved(now, id, null));
+              notices.say(say.hidden(say[id]), { label: readerWords.done.undo, onPress: () => setConfig((now) => moved(now, id, "primary", at)) });
             },
           },
           customize,
@@ -140,7 +141,7 @@ export function ToolbarSheet({ navigation }: { navigation: ReaderNavigation }) {
                   <MenuButton
                     testID={`mail-place-${id}`}
                     label={readerWords.header.optionsFor(say[id])}
-                    actions={groups.map((other) => ({ label: other.title, selected: other.place === place, onSelect: () => setConfig(moved(config, id, other.place)) }))}
+                    actions={groups.map((other) => ({ label: other.title, selected: other.place === place, onSelect: () => setConfig((now) => moved(now, id, other.place)) }))}
                   />
                 </View>
               ))}
@@ -152,7 +153,7 @@ export function ToolbarSheet({ navigation }: { navigation: ReaderNavigation }) {
             </View>
           ),
         )}
-        <Button kind="plain" label={words.reset} onPress={() => setConfig({ ...DEFAULT_TOOLBAR_CONFIG, shortcuts: config.shortcuts })} />
+        <Button kind="plain" label={words.reset} onPress={() => setConfig(({ shortcuts }) => ({ ...DEFAULT_TOOLBAR_CONFIG, shortcuts }))} />
       </Screen>
     </Sheet>
   );

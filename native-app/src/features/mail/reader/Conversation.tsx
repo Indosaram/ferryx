@@ -36,7 +36,7 @@ export function Conversation({ detail, refreshing, onRefresh }: { detail: Wire.E
   const translation = useTranslation(email);
   const assistant = useAssistant(email);
   const pinned = others?.find(({ id }) => id === email.id)?.is_pinned ?? false;
-  const actions = useMessageActions(email, { pinned, onLeave: () => navigation.goBack() });
+  const actions = useMessageActions(email, { pinned, onLeave: () => navigation.isFocused() && navigation.goBack() });
   const open = useOpenMessages(messages, email.id);
   const visit = useVisits();
   const scroll = useRef<KeyboardAwareScrollViewRef>(null);

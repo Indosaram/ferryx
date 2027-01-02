@@ -58,9 +58,7 @@ export function stripRemoteImages(html: string): { html: string; blockedCount: n
  */
 function extractRawHostname(raw: string): string {
   let s = raw.trim();
-  if (s.startsWith("http://")) s = s.slice("http://".length);
-  else if (s.startsWith("https://")) s = s.slice("https://".length);
-  s = s.replace(/^www\./i, "");
+  s = s.replace(/^https?:\/\//i, "").replace(/^www\./i, "");
   const slash = s.indexOf("/");
   if (slash !== -1) s = s.slice(0, slash);
   const query = s.indexOf("?");
@@ -83,12 +81,12 @@ function extractRawHostname(raw: string): string {
  *    even when canonical hostnames happen to match.
  */
 function isSuspiciousLinkPair(href: string, visibleText: string): boolean {
-  const urlPattern = /^(?:https?:\/\/|www\.|[\p{Letter}\p{Number}][\p{Letter}\p{Number}-]*\.[\p{Letter}]{2,})/u;
+  const urlPattern = /^(?:https?:\/\/|www\.|[\p{Letter}\p{Number}][\p{Letter}\p{Number}-]*\.[\p{Letter}]{2,})/iu;
   if (!urlPattern.test(visibleText)) return false;
 
   let hrefDomain = "";
   try {
-    const hrefUrl = href.startsWith("http") ? href : `https://${href}`;
+    const hrefUrl = /^https?:/i.test(href) ? href : `https://${href}`;
     hrefDomain = new URL(hrefUrl).hostname.replace(/^www\./, "").toLowerCase();
   } catch {
     return false;
@@ -96,7 +94,7 @@ function isSuspiciousLinkPair(href: string, visibleText: string): boolean {
 
   let textDomain = "";
   try {
-    const textUrl = visibleText.startsWith("http") ? visibleText : `https://${visibleText}`;
+    const textUrl = /^https?:/i.test(visibleText) ? visibleText : `https://${visibleText}`;
     textDomain = new URL(textUrl).hostname.replace(/^www\./, "").toLowerCase();
   } catch {
     return false;
@@ -468,10 +466,17 @@ export function prepareSanitizedIframeDocument(
   stylePlaceholder.setAttribute("data-maho-theme-style", "1");
   head.appendChild(stylePlaceholder);
 
-  doc.documentElement.classList.remove("dark");
+  // The class comes first, so that `applyIframeThemeAndFont` finds it without reading what else the message wrote there.
+  const root = doc.documentElement;
+  root.classList.remove("dark");
+  const attributes = Array.from(root.attributes);
+  const classes = root.className;
+  for (const { name } of attributes) root.removeAttribute(name);
+  root.setAttribute("class", classes);
+  for (const { name, value } of attributes) if (name !== "class") root.setAttribute(name, value);
 
   return {
-    html: "<!DOCTYPE html>\n" + doc.documentElement.outerHTML,
+    html: "<!DOCTYPE html>\n" + root.outerHTML,
     blockedCount: trackerResult.imagesBlocked,
     trackersBlocked: trackerResult.trackersBlocked,
     trackerDomains: trackerResult.trackerDomains,
@@ -497,15 +502,7 @@ export function applyIframeThemeAndFont(
     () => `<style data-maho-theme-style="1">${css}</style>`,
   );
   if (options.isDark) {
-    out = out.replace(/<html\b([^>]*)>/i, (_full, attrs: string) => {
-      if (/\bclass\s*=\s*"([^"]*)"/i.test(attrs)) {
-        return `<html${attrs.replace(/\bclass\s*=\s*"([^"]*)"/i, (_m, cls: string) => `class="${cls ? `${cls} dark` : "dark"}"`)}>`;
-      }
-      if (/\bclass\s*=\s*'([^']*)'/i.test(attrs)) {
-        return `<html${attrs.replace(/\bclass\s*=\s*'([^']*)'/i, (_m, cls: string) => `class='${cls ? `${cls} dark` : "dark"}'`)}>`;
-      }
-      return `<html${attrs} class="dark">`;
-    });
+    out = out.replace(/^(<!DOCTYPE html>\n<html class=")([^"]*)"/, (_start, before: string, classes: string) => `${before}${classes ? `${classes} dark` : "dark"}"`);
   }
   return out;
 }

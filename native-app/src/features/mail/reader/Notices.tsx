@@ -61,7 +61,10 @@ export function MailNoticeProvider({ children }: { children: ReactNode }) {
       for (const decide of [...open]) decide(false);
     };
     const app = AppState.addEventListener("change", (state) => {
-      if (state === "background") commitAll();
+      if (state !== "background") return;
+      commitAll();
+      // Its undo would come too late.
+      setNotice((shown) => (shown?.action ? null : shown));
     });
     return () => {
       app.remove();

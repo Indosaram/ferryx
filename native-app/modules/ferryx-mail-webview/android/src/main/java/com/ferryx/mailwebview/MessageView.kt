@@ -33,6 +33,8 @@ internal class MessageView(context: Context, appContext: AppContext) : ExpoView(
   private val fit = Runnable { fitToContent() }
 
   fun show(next: MessagePage) {
+    // React may give the same page again, and loading it again would ask for its pictures again.
+    if (page?.let { it.id == next.id && it.html == next.html && it.pictures == next.pictures } == true) return
     page = next
     revived = false
     load()

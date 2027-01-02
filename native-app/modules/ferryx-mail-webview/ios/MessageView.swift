@@ -47,6 +47,8 @@ final class MessageView: ExpoView {
   }
 
   func show(_ next: MessagePage) {
+    // React may give the same page again, and loading it again would ask for its pictures again.
+    if let page, page.id == next.id, page.html == next.html, page.pictures == next.pictures { return }
     page = next
     revived = false
     load()
@@ -74,6 +76,11 @@ final class MessageView: ExpoView {
     super.layoutSubviews()
     guard bounds.width > 0, locked.web.frame.width != bounds.width else { return }
     startLow()
+    // A page that is as tall at this width as before changes nothing that would be observed.
+    let laidOut = WKSnapshotConfiguration()
+    laidOut.rect = CGRect(x: 0, y: 0, width: 1, height: 1)
+    laidOut.afterScreenUpdates = true
+    locked.web.takeSnapshot(with: laidOut) { [weak self] _, _ in self?.fitToContent() }
   }
 
   /// A page is never measured lower than its web view, so each measuring starts from the bottom.

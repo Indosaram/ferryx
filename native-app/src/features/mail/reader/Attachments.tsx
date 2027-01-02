@@ -84,7 +84,11 @@ function AttachmentCard({ email, attachment }: { email: Wire.Email; attachment: 
     );
 
   async function openFile() {
-    if (isDangerousAttachment({ filename: attachment.filename ?? "", mimeType: attachment.mime_type }) && !(await agree(say.dangerTitle, say.danger(name), say.openAnyway, "destructive"))) return;
+    if (isDangerousAttachment({ filename: attachment.filename ?? "", mimeType: attachment.mime_type })) {
+      // No second question while this one waits.
+      setBusy("open");
+      if (!(await agree(say.dangerTitle, say.danger(name), say.openAnyway, "destructive"))) return setBusy(null);
+    }
     let refused: string | null = null;
     await work(
       "open",
@@ -99,7 +103,7 @@ function AttachmentCard({ email, attachment }: { email: Wire.Email; attachment: 
       },
       say.openFailed,
     );
-    if (refused !== null && (await agree(say.blockedTitle, say.blocked(name), say.save))) await save(refused);
+    if (refused !== null && open.current && (await agree(say.blockedTitle, say.blocked(name), say.save))) await save(refused);
   }
 
   async function show() {

@@ -29,13 +29,15 @@ internal class PrintedPage(private val activity: Activity, private val title: St
   override fun onPageFinished(view: WebView, url: String) {
     val promise = promise ?: return
     this.promise = null
-    val printer = activity.getSystemService(PrintManager::class.java)
-    if (printer == null) {
+    try {
+      val printer = activity.getSystemService(PrintManager::class.java) ?: throw IllegalStateException("this phone cannot print")
+      printer.print(title, Finishing(view, view.createPrintDocumentAdapter(title)), PrintAttributes.Builder().build())
+      promise.resolve(null)
+    } catch (error: RuntimeException) {
+      // The screen closed while the page was laid out, or the phone has no print service.
       view.destroy()
-      return promise.reject(FAILED, "this phone cannot print", null)
+      promise.reject(FAILED, error.message, error)
     }
-    printer.print(title, Finishing(view, view.createPrintDocumentAdapter(title)), PrintAttributes.Builder().build())
-    promise.resolve(null)
   }
 
   override fun onGone() {

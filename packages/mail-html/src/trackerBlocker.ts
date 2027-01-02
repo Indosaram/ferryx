@@ -65,57 +65,65 @@ const TRANSPARENT_PIXEL_SVG = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.or
 const TRACKING_PATH_RE = /\/(?:track|open[?.]|pixel|beacon|wf\/open|t\.gif|o\.gif)/i;
 
 /**
+ * The http(s) address a browser makes of `url`, or null when it makes none. Browsers drop tabs, line
+ * ends and leading control characters, and read a backslash as a slash, a missing one as there.
+ */
+function webAddress(url: string): { scheme: string; rest: string } | null {
+  const cleaned = url.replace(/[\t\n\r]/g, "").replace(/^[\u0000-\u0020]+/, "");
+  const start = /^(?:(https?):[\\/]*|[\\/]{2,})/i.exec(cleaned);
+  return start ? { scheme: (start[1] ?? "https").toLowerCase(), rest: cleaned.slice(start[0].length).trimEnd() } : null;
+}
+
+/**
  * Fast HTTP(S) URL host + path/query extraction that avoids allocating `new URL()`
  * twice per resource on standard URLs, falling back to `new URL()` for edge cases
- * (userinfo `@`, IPv6 `[...]`, etc.).
+ * (userinfo `@`, IPv6 `[...]`, escapes, other scripts).
  */
-function parseHttpUrlParts(trimmed: string): { domain: string | null; pathAndQuery: string } | null {
-  let schemeLen = 0;
-  if (trimmed.length >= 8) {
-    const prefix = trimmed.slice(0, 8).toLowerCase();
-    if (prefix === 'https://') {
-      schemeLen = 8;
-    } else if (prefix.startsWith('http://')) {
-      schemeLen = 7;
-    }
-  } else if (trimmed.length >= 7 && trimmed.slice(0, 7).toLowerCase() === 'http://') {
-    schemeLen = 7;
-  }
-  if (schemeLen === 0) return null;
+function parseHttpUrlParts(url: string): { domain: string | null; pathAndQuery: string } | null {
+  const address = webAddress(url);
+  if (!address) return null;
+  const { scheme, rest } = address;
 
-  const rest = trimmed.slice(schemeLen);
-  let authorityEnd = rest.length;
-  for (let i = 0; i < rest.length; i++) {
-    const ch = rest.charCodeAt(i);
-    if (ch === 47 /* / */ || ch === 63 /* ? */ || ch === 35 /* # */) {
-      authorityEnd = i;
-      break;
-    }
-  }
-  const authority = rest.slice(0, authorityEnd);
-  if (!authority || authority.includes('@') || authority.includes('[') || authority.includes(' ')) {
+  const end = rest.search(/[\\/?#]/);
+  const authority = end === -1 ? rest : rest.slice(0, end);
+  let domain: string;
+  if (!/^[\w.:-]+$/.test(authority)) {
     try {
-      const urlObj = new URL(trimmed);
-      return {
-        domain: urlObj.hostname.toLowerCase(),
-        pathAndQuery: urlObj.pathname + urlObj.search,
-      };
+      domain = new URL(`${scheme}://${rest}`).hostname;
     } catch {
       return { domain: null, pathAndQuery: '' };
     }
+  } else {
+    domain = authority.split(':', 1)[0]!;
   }
-
-  const colonIdx = authority.indexOf(':');
-  const host = (colonIdx >= 0 ? authority.slice(0, colonIdx) : authority).toLowerCase();
-  if (!host) return { domain: null, pathAndQuery: '' };
-
-  let pathAndQuery = '';
-  if (authorityEnd < rest.length) {
-    const hashIdx = rest.indexOf('#', authorityEnd);
-    pathAndQuery = hashIdx >= 0 ? rest.slice(authorityEnd, hashIdx) : rest.slice(authorityEnd);
-  }
-  return { domain: host, pathAndQuery };
+  domain = domain.toLowerCase();
+  if (domain.endsWith('.')) domain = domain.slice(0, -1);
+  if (!domain) return { domain: null, pathAndQuery: '' };
+  return { domain, pathAndQuery: end === -1 ? '' : rest.slice(end).split('#', 1)[0]!.replaceAll('\\', '/') };
 }
+
+/** A CSS name in any spelling: each letter plain or as an escape. */
+const cssName = (name: string): string =>
+  Array.from(name, (letter) => {
+    const codes = [letter, letter.toUpperCase()].map((one) => one.charCodeAt(0).toString(16)).join('|');
+    return `(?:${letter}|\\\\0{0,4}(?:${codes})\\s?${/[a-f]/.test(letter) ? '' : `|\\\\${letter}`})`;
+  }).join('');
+const CSS_DOUBLE = '"((?:[^"\\\\]|\\\\[\\s\\S])*)(?:"|$)';
+const CSS_SINGLE = "'((?:[^'\\\\]|\\\\[\\s\\S])*)(?:'|$)";
+const CSS_URL = `${cssName('url')}\\(\\s*(?:${CSS_DOUBLE}|${CSS_SINGLE}|((?:[^)\\\\"'\\s]|\\\\[\\s\\S])*))\\s*(?:\\)|$)`;
+const CSS_URL_RE = new RegExp(CSS_URL, 'gi');
+const CSS_IMPORT_RE = new RegExp(`@${cssName('import')}\\s*(?:${CSS_DOUBLE}|${CSS_SINGLE}|${CSS_URL})[^;]*;?`, 'gi');
+const CSS_IMAGE_SET_RE = new RegExp(`${cssName('image-set')}\\(`, 'i');
+const CSS_STRING_RE = new RegExp(`${CSS_DOUBLE}|${CSS_SINGLE}`, 'g');
+/** Strings and addresses are matched first, because what looks like a comment in them is none. */
+const CSS_COMMENT_RE = new RegExp(`${CSS_DOUBLE}|${CSS_SINGLE}|${cssName('url')}\\([^"')]*|/\\*[\\s\\S]*?(?:\\*/|$)`, 'gi');
+
+const unescapeCss = (raw: string): string =>
+  raw.replace(/\\(?:([0-9a-f]{1,6})\s?|(\r\n|[\s\S]))/gi, (_match, hex: string | undefined, other: string) => {
+    if (hex === undefined) return /^[\r\n\f]/.test(other) ? '' : other;
+    const code = parseInt(hex, 16);
+    return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : '\ufffd';
+  });
 
 /**
  * Check if a domain matches any known tracker domain in O(dot-labels) via Set suffix lookup.
@@ -214,8 +222,7 @@ export function blockExternalResourcesInDocument(
     isImage: boolean = false,
   ): { block: boolean; isTracker: boolean; domain: string | null } {
     if (!url) return { block: false, isTracker: false, domain: null };
-    const trimmed = url.trim();
-    const parsed = parseHttpUrlParts(trimmed);
+    const parsed = parseHttpUrlParts(url);
     if (!parsed) {
       return { block: false, isTracker: false, domain: null };
     }
@@ -245,39 +252,26 @@ export function blockExternalResourcesInDocument(
     let blocked = false;
     let isTracker = false;
     const domains: string[] = [];
-    let newStyle = style;
+    const without = (match: string, raw: string, isImage: boolean, replacement: string): string => {
+      const check = shouldBlockUrl(unescapeCss(raw), isImage);
+      if (!check.block) return match;
+      blocked = true;
+      if (check.isTracker) {
+        isTracker = true;
+        if (check.domain) domains.push(check.domain);
+      }
+      return replacement;
+    };
 
-    if (hasParen) {
-      newStyle = newStyle.replace(/url\(\s*(['"]?)([^)]*)\1\s*\)/gi, (match, _quote, url) => {
-        const check = shouldBlockUrl(url, true);
-        if (check.block) {
-          blocked = true;
-          if (check.isTracker) {
-            isTracker = true;
-            if (check.domain) domains.push(check.domain);
-          }
-          return "none";
-        }
-        return match;
-      });
-    }
-
+    let newStyle = style.includes("/*") ? style.replace(CSS_COMMENT_RE, (match) => (match.startsWith("/*") ? " " : match)) : style;
     if (hasAt) {
-      newStyle = newStyle.replace(
-        /@import\s+(['"])([^'"]+)\1(\s*[^;]*)?;?/gi,
-        (match, _quote, url) => {
-          const check = shouldBlockUrl(url, false);
-          if (check.block) {
-            blocked = true;
-            if (check.isTracker) {
-              isTracker = true;
-              if (check.domain) domains.push(check.domain);
-            }
-            return "";
-          }
-          return match;
-        },
-      );
+      newStyle = newStyle.replace(CSS_IMPORT_RE, (match, ...raw: (string | undefined)[]) => without(match, raw.slice(0, 5).find(Boolean) ?? "", false, ""));
+    }
+    if (hasParen) {
+      newStyle = newStyle.replace(CSS_URL_RE, (match, ...raw: (string | undefined)[]) => without(match, raw.slice(0, 3).find(Boolean) ?? "", true, "none"));
+      if (CSS_IMAGE_SET_RE.test(newStyle)) {
+        newStyle = newStyle.replace(CSS_STRING_RE, (match, double?: string, single?: string) => without(match, double ?? single ?? "", true, '""'));
+      }
     }
 
     return { newStyle, blocked, isTracker, domains };
@@ -340,6 +334,8 @@ export function blockExternalResourcesInDocument(
         }
       }
     }
+
+    blockUrlAttribute(el, ["background"], true);
 
     if (tagName === "img") {
       const w = el.getAttribute("width") || undefined;
@@ -442,7 +438,7 @@ export function blockExternalResourcesInDocument(
       }
       blockUrlAttribute(el, ["src"], false);
     } else if (tagName === "input") {
-      if (el.getAttribute("type") === "image") {
+      if (el.getAttribute("type")?.toLowerCase() === "image") {
         const src = el.getAttribute("src");
         if (src) {
           const check = shouldBlockUrl(src, true);

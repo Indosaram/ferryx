@@ -42,7 +42,7 @@ export function useTranslation({ id, body_html: html, body_text: text, snippet }
   const [original, setOriginal] = useState(false);
   const tries = useRef(0);
   const to = choice.defaultTargetLang && choice.defaultTargetLang in LANGUAGES ? choice.defaultTargetLang : phoneLanguage();
-  const plain = text ?? snippet;
+  const plain = text?.trim() ? text : snippet;
 
   const clear = () => {
     tries.current += 1;
@@ -53,7 +53,7 @@ export function useTranslation({ id, body_html: html, body_text: text, snippet }
 
   async function start(target = to): Promise<void> {
     if (choice.provider === "skip") return fail(say.disabled);
-    if (target !== to) setChoice({ ...choice, defaultTargetLang: target });
+    if (target !== to) setChoice((now) => ({ ...now, defaultTargetLang: target }));
     clear();
     const mine = tries.current;
     setWorking(true);
@@ -61,7 +61,8 @@ export function useTranslation({ id, body_html: html, body_text: text, snippet }
       const segments = html ? (await askOffline({ kind: "segments", html })).segments : plain.trim() ? [plain] : [];
       if (mine !== tries.current) return;
       if (segments.length === 0) return fail(say.nothing);
-      const answer = await translate(segments, detectLanguage(plain, Object.keys(LANGUAGES)) ?? "en", target);
+      const languages = Object.keys(LANGUAGES);
+      const answer = await translate(segments, detectLanguage(segments.join(" "), languages) ?? detectLanguage(plain, languages) ?? "en", target);
       if (mine !== tries.current) return;
       if (answer.from === target) return fail(say.same);
       setShown({ from: answer.from, to: target, segments: answer.segments });

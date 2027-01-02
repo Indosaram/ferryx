@@ -3,7 +3,7 @@ import { createNavigationContainerRef, NavigationContainer } from "@react-naviga
 import { createNativeStackNavigator } from "@react-navigation/native-stack";
 import { act, fireEvent, render, screen, within } from "@testing-library/react-native";
 import * as Clipboard from "expo-clipboard";
-import { Alert, Linking, Text } from "react-native";
+import { Alert, AppState, type AppStateStatus, Linking, Text } from "react-native";
 import { initialWindowMetrics, SafeAreaProvider } from "react-native-safe-area-context";
 
 import { fakeNetwork, manualClock, settle } from "../../../connection/testing/fakes";
@@ -62,6 +62,8 @@ async function open(mails: Wire.Email[], { answers = {}, attachments = [], ports
     ListLabels: () => [],
     SearchContacts: () => [],
     IsThreadMuted: () => false,
+    GetAppSetting: () => null,
+    SetAppSetting: () => null,
     ...answers,
   });
   const store = createMailStore(fake.source, { clock: manualClock(), network: fakeNetwork().port });
@@ -95,6 +97,14 @@ async function open(mails: Wire.Email[], { answers = {}, attachments = [], ports
     await settle();
   });
   return { ...fake, navigation, view };
+}
+/** An answer that waits until the test gives it. */
+function later<T>() {
+  let give = (_value: T) => {};
+  const promise = new Promise<T>((resolve) => {
+    give = resolve;
+  });
+  return { promise, give: (value: T) => act(async () => (give(value), settle())) };
 }
 const press = async (target: Parameters<typeof fireEvent.press>[0]) => {
   await fireEvent.press(target);
@@ -253,6 +263,37 @@ describe("the buttons", () => {
     expect(called("MoveEmail")).toEqual([["m1", "a-archive"]]);
   });
 
+  test("a second tap archives nothing twice, and a message closed meanwhile stays closed", async () => {
+    const folders = later<Wire.Folder[]>();
+    const { called, navigation } = await open([full(1)], { answers: { ListFolders: () => folders.promise } });
+    jest.useFakeTimers({ doNotFake: ["nextTick", "setImmediate", "queueMicrotask"] });
+    await press(screen.getByTestId("mail-action-archive"));
+    await press(screen.getByTestId("mail-action-archive"));
+    await act(async () => navigation.navigate("MailAddress", { accountId: "a", address: "ada@example.com" }));
+    await folders.give([folder("a-archive", "a", "Archive")]);
+    expect(navigation.getCurrentRoute()?.name).toBe("MailAddress");
+    await act(async () => void jest.advanceTimersByTime(UNDO_MS));
+    await act(settle);
+    expect(called("MoveEmail")).toEqual([["m1", "a-archive"]]);
+  });
+
+  test("leaving the app ends the time to undo, and the undo is gone", async () => {
+    const listeners: ((state: AppStateStatus) => void)[] = [];
+    jest.spyOn(AppState, "addEventListener").mockImplementation((_type, listener) => {
+      listeners.push(listener);
+      return { remove() {} } as ReturnType<typeof AppState.addEventListener>;
+    });
+    const { called } = await open([full(1)]);
+    await press(screen.getByTestId("mail-action-delete"));
+    expect(screen.getByText("Undo")).toBeTruthy();
+    await act(async () => {
+      for (const listener of listeners) listener("background");
+      await settle();
+    });
+    expect(called("DeleteEmail")).toEqual([["m1"]]);
+    expect(screen.queryByText("Undo")).toBeNull();
+  });
+
   test("an undone delete deletes nothing", async () => {
     const { called } = await open([full(1)]);
     jest.useFakeTimers({ doNotFake: ["nextTick", "setImmediate", "queueMicrotask"] });
@@ -360,6 +401,39 @@ describe("menus", () => {
     expect(screen.getByTestId("mail-toolbar-sheet")).toBeTruthy();
   });
 
+  test("the undo of one button leaves the others where they were put since", async () => {
+    await open([full(1)]);
+    await choose("mail-action-star", "Hide this button");
+    await choose("mail-action-archive", "Move to the menu");
+    await press(screen.getByText("Undo"));
+    expect(screen.getByTestId("mail-action-star")).toBeTruthy();
+    expect(screen.queryByTestId("mail-action-archive")).toBeNull();
+  });
+
+  test("the buttons are never saved over an order that was not read, and a failed save is taken back", async () => {
+    let answer: () => Promise<null> = () => Promise.reject(new Error("offline"));
+    const { called } = await open([full(1)], { answers: { GetAppSetting: () => answer(), SetAppSetting: () => Promise.reject(new Error("offline")) } });
+    await choose("mail-action-star", "Hide this button");
+    expect(called("SetAppSetting")).toEqual([]);
+    expect(screen.getByText("The setting could not be saved.")).toBeTruthy();
+    answer = () => Promise.resolve(null);
+    await choose("mail-action-star", "Hide this button");
+    expect(called("SetAppSetting")).toHaveLength(1);
+    expect(screen.getByTestId("mail-action-star")).toBeTruthy();
+  });
+
+  test("changes of the buttons are saved one after the other", async () => {
+    const first = later<null>();
+    const answers = [first.promise, Promise.resolve(null)];
+    const { called } = await open([full(1)], { answers: { SetAppSetting: () => answers.shift() ?? null } });
+    await choose("mail-action-star", "Hide this button");
+    await choose("mail-action-archive", "Move to the menu");
+    expect(screen.queryByTestId("mail-action-archive")).toBeNull();
+    expect(called("SetAppSetting")).toHaveLength(1);
+    await first.give(null);
+    expect(called("SetAppSetting")).toHaveLength(2);
+  });
+
   test("the view menu changes the colors and the pictures", async () => {
     await open([full(1, { body_html: "<p>raw</p>" })]);
     const before = mockOffline.mock.calls.at(-1)?.[0].isDark;
@@ -446,6 +520,15 @@ describe("the head of a message", () => {
 
 describe("translation", () => {
   const AUTOMATIC: Answers = { GetAppSetting: (key) => (key === "translation_config" ? JSON.stringify({ provider: "byok", defaultTargetLang: "en" }) : null) };
+  test("knows the language of a message that is only HTML", async () => {
+    mockPlatform.translates = true;
+    mockOffline.mockImplementation(async ({ kind }) => (kind === "segments" ? { segments: ["안녕하세요 반갑습니다", "여러분"] } : { html: "x", blockedCount: 0, trackersBlocked: 0, trackerDomains: [] }));
+    mockTranslate.mockResolvedValue({ segments: ["Hello", "you"], from: "ko" });
+    await open([full(1, { body_text: "", body_html: "<p>안녕</p>", snippet: "" })]);
+    await choose("mail-assistant", "Translate");
+    expect(mockTranslate).toHaveBeenLastCalledWith(["안녕하세요 반갑습니다", "여러분"], "ko", "en");
+  });
+
   test("is not offered where the phone cannot translate", async () => {
     await open([full(1)]);
     await choose("mail-assistant", "Translate");
@@ -513,6 +596,25 @@ describe("attachments", () => {
     expect(called("DownloadAttachment")).toEqual([]);
     await press(screen.getByText("Open"));
     expect(called("DownloadAttachment")).toHaveLength(1);
+  });
+
+  test("a file is not asked about twice, nor after its message was closed", async () => {
+    const questions = jest.spyOn(Alert, "alert").mockImplementation(() => undefined);
+    await open([full(1)], { attachments: [pdf({ filename: "report.exe.pdf" })] });
+    await press(screen.getByText("Open"));
+    await press(screen.getByText("Open"));
+    expect(questions).toHaveBeenCalledTimes(1);
+  });
+
+  test("a refused type of a closed message asks nothing", async () => {
+    const questions = jest.spyOn(Alert, "alert").mockImplementation(() => undefined);
+    const download = later<string>();
+    const { source, navigation } = await open([full(1)], { attachments: [pdf()], answers: { DownloadAttachment: () => download.promise } });
+    jest.spyOn(source, "handOff").mockRejectedValue(new MailError("MAIL_ATTACHMENT_BLOCKED", "x", { saveInstead: true }));
+    await press(screen.getByText("Open"));
+    await act(async () => navigation.goBack());
+    await download.give("t");
+    expect(questions).not.toHaveBeenCalled();
   });
 
   test("a refused type can be saved instead, without a second download", async () => {
@@ -620,6 +722,20 @@ describe("around the message", () => {
     expect(called("SetEmailNote")).toEqual([["m1", "call Tuesday"]]);
   });
 
+  test("a note that is being saved while the message closes is saved once, and later words come last", async () => {
+    const first = later<null>();
+    const answers = [first.promise, Promise.resolve(null)];
+    const { called, navigation } = await open([full(1)], { answers: { GetEmailNote: () => ({ body: "a", updated_at: "" }), SetEmailNote: () => answers.shift() ?? null } });
+    await fireEvent.changeText(screen.getByTestId("mail-note"), "ab");
+    await fireEvent(screen.getByTestId("mail-note"), "blur");
+    await fireEvent.changeText(screen.getByTestId("mail-note"), "abc");
+    await fireEvent(screen.getByTestId("mail-note"), "blur");
+    await act(async () => navigation.goBack());
+    expect(called("SetEmailNote")).toEqual([["m1", "ab"]]);
+    await first.give(null);
+    expect(called("SetEmailNote")).toEqual([["m1", "ab"], ["m1", "abc"]]);
+  });
+
   test("AI answers only when asked, and its settings are one tap away", async () => {
     const assistantSettings = jest.fn();
     const { called } = await open([full(1)], { ports: { assistantSettings, compose: jest.fn() }, answers: { GetReplyDraft: () => Promise.reject(new MailError("MAIL_AI_NOT_CONFIGURED", "raw")) } });
@@ -709,6 +825,30 @@ describe("the sheets", () => {
     await press(screen.getByText("Family"));
     expect(called("AddLabelToEmail")).toEqual([["m1", "Family"]]);
     expect(navigation.getCurrentRoute()?.name).toBe("MailMessage");
+  });
+
+  test("two taps on a label add it once and close only the sheet", async () => {
+    const added = later<null>();
+    const labels = [{ id: "Work", account_id: "a", name: "Work", color: "#f00", created_at: "" }];
+    const { called, navigation } = await open([full(1)], { answers: { ListLabels: () => labels, AddLabelToEmail: () => added.promise } });
+    await go(navigation, () => navigation.navigate("MailLabels", { emailId: "m1", accountId: "a" }));
+    await press(screen.getByText("Work"));
+    await press(screen.getByText("Work"));
+    await go(navigation, () => navigation.goBack());
+    await added.give(null);
+    expect(called("AddLabelToEmail")).toHaveLength(1);
+    expect(navigation.getCurrentRoute()?.name).toBe("MailMessage");
+  });
+
+  test("labels that cannot be loaded say so and can be tried again", async () => {
+    let fails = true;
+    const labels = [{ id: "Work", account_id: "a", name: "Work", color: "#f00", created_at: "" }];
+    const { navigation } = await open([full(1)], { answers: { ListLabels: () => (fails ? Promise.reject(new Error("offline")) : labels) } });
+    await go(navigation, () => navigation.navigate("MailLabels", { emailId: "m1", accountId: "a" }));
+    expect(screen.getByText("The labels could not be loaded.")).toBeTruthy();
+    fails = false;
+    await press(screen.getByText("Try again"));
+    expect(screen.getByText("Work")).toBeTruthy();
   });
 
   test("a message is delegated to one address, and a failure keeps what was typed", async () => {

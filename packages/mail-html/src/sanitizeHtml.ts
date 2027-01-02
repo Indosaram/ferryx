@@ -78,7 +78,8 @@ const ALLOWED_ATTR: string[] = [
  * else at the sink boundary, so a future path that writes unsanitized email
  * HTML into a DOM sink is still defended.
  */
-export const MAHO_SINK_MARKER = "<!--maho-tt-pipeline-->";
+// Another one in every run, so that no message can carry it.
+export const MAHO_SINK_MARKER = `<!--maho-tt-${Array.from(crypto.getRandomValues(new Uint32Array(4)), (part) => part.toString(36)).join("-")}-->`;
 
 declare global {
   // Set on import below; consulted by the bundle's Trusted Types default

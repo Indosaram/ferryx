@@ -25,7 +25,7 @@ final class OfflinePage: NSObject, WKNavigationDelegate {
       let mine = round
       Task {
         do {
-          let web = try await self.ready()
+          let web = try await self.ready(mine)
           let answer = try await web.callAsyncJavaScript("return ferryxMail.run(input)", arguments: ["input": input], contentWorld: .page)
           guard let text = answer as? String else { throw PageFailed("the message could not be prepared") }
           if mine == self.round { self.finish(.success(text)) }
@@ -52,20 +52,22 @@ final class OfflinePage: NSObject, WKNavigationDelegate {
     work = nil
   }
 
-  private func ready() async throws -> WKWebView {
+  private func ready(_ mine: Int) async throws -> WKWebView {
     if let web { return web }
     let rules = try await NetworkRules.load()
+    // Given up meanwhile: the work after it opens a page of its own.
+    guard mine == round, work != nil else { throw PageFailed("the offline page was closed") }
     guard
       let bundle = Bundle(for: OfflinePage.self).url(forResource: "FerryxMailWebview", withExtension: "bundle").flatMap(Bundle.init(url:)),
       let page = bundle.url(forResource: "offline", withExtension: "html")
     else { throw PageFailed("the app has no offline page") }
+    let html = try String(contentsOf: page, encoding: .utf8)
     let configuration = WKWebViewConfiguration()
     configuration.websiteDataStore = .nonPersistent()
     configuration.userContentController.add(rules.none)
     let web = WKWebView(frame: .zero, configuration: configuration)
     web.navigationDelegate = self
     self.web = web
-    let html = try String(contentsOf: page, encoding: .utf8)
     try await withCheckedThrowingContinuation { continuation in
       opened = continuation
       web.loadHTMLString(html, baseURL: nil)

@@ -1,6 +1,6 @@
 import type { Wire } from "../data";
 import { message } from "../data/testing";
-import { assistantProblem, fileSize, linkTarget, messageTime, oldestFirst, openAtFirst, protectionOf, relativeDate, replyRecipients, replySubject, replyThreading } from "./message";
+import { addressOf, assistantProblem, fileSize, linkTarget, messageTime, oldestFirst, openAtFirst, protectionOf, relativeDate, replyRecipients, replySubject, replyThreading } from "./message";
 import { readingOf, translationChoiceOf } from "./settings";
 
 const NOW = new Date(2027, 0, 20, 12);
@@ -50,6 +50,12 @@ test("the marks of PGP and S/MIME are found", () => {
 });
 
 const email = { ...message(1), to_addresses: JSON.stringify(['"Lovelace, Ada" <ada@example.com>', "me@example.com", "sender@example.com"]), cc_addresses: "bob@example.com, ADA@example.com" } as unknown as Wire.Email;
+
+test("the address is the last one in brackets, whatever the name says", () => {
+  expect(addressOf('"Support <support@bank.example>" <Attacker@evil.example>')).toBe("attacker@evil.example");
+  expect(addressOf("<ada@example.com>")).toBe("ada@example.com");
+  expect(addressOf("Ada@example.com ")).toBe("ada@example.com");
+});
 
 test("a reply goes to the sender, and to everybody else once when asked", () => {
   expect(replyRecipients(email, "me@example.com", false)).toEqual({ to: ["sender@example.com"] });

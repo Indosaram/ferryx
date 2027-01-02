@@ -21,18 +21,19 @@ enum Translator {
   static func translate(_ segments: [String], from: String, to: String, over controller: UIViewController?) async throws -> Translated {
     guard #available(iOS 18.0, *), let controller else { throw TranslationFailed("UNAVAILABLE") }
     let source = language(of: segments.joined(separator: " ")) ?? from
-    // Nothing to do, which the caller sees from the language.
-    if source.prefix(2) == to.prefix(2) { return Translated(segments: segments, from: to) }
     let pair = (Locale.Language(identifier: source), Locale.Language(identifier: to))
+    // Nothing to do, which the caller sees from the language. Chinese has two scripts, which are translated.
+    if written(pair.0) == written(pair.1) { return Translated(segments: segments, from: to) }
     guard await LanguageAvailability().status(from: pair.0, to: pair.1) != .unsupported else { throw TranslationFailed("UNAVAILABLE") }
     let answer = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<[String], Error>) in
-      let work = TranslationWork(configuration: .init(source: pair.0, target: pair.1), segments: segments, continuation: continuation)
+      let end = TranslationEnd(continuation)
+      let work = TranslationWork(configuration: .init(source: pair.0, target: pair.1), segments: segments, end: end)
       let host = UIHostingController(rootView: work)
       host.view.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
       host.view.backgroundColor = .clear
       host.view.isUserInteractionEnabled = false
       host.view.accessibilityElementsHidden = true
-      work.finished.action = {
+      end.cleanUp = {
         host.willMove(toParent: nil)
         host.view.removeFromSuperview()
         host.removeFromParent()
@@ -44,6 +45,11 @@ enum Translator {
     return Translated(segments: answer, from: source)
   }
 
+  private static func written(_ language: Locale.Language) -> String {
+    let full = Locale.Language(identifier: language.maximalIdentifier)
+    return "\(full.languageCode?.identifier ?? "")-\(full.script?.identifier ?? "")"
+  }
+
   private static func language(of text: String) -> String? {
     let recognizer = NLLanguageRecognizer()
     recognizer.processString(String(text.prefix(2000)))
@@ -52,17 +58,28 @@ enum Translator {
   }
 }
 
+/// Answers once, however often SwiftUI starts the work again.
+@MainActor
+private final class TranslationEnd {
+  var cleanUp: () -> Void = {}
+  private var continuation: CheckedContinuation<[String], Error>?
+
+  init(_ continuation: CheckedContinuation<[String], Error>) { self.continuation = continuation }
+
+  func callAsFunction(_ result: Result<[String], Error>) {
+    guard let continuation else { return }
+    self.continuation = nil
+    continuation.resume(with: result)
+    cleanUp()
+  }
+}
+
 /// The system gives a translation session only to a SwiftUI view on screen.
 @available(iOS 18.0, *)
 private struct TranslationWork: View {
-  final class Finished {
-    var action: () -> Void = {}
-  }
-
   let configuration: TranslationSession.Configuration
   let segments: [String]
-  let continuation: CheckedContinuation<[String], Error>
-  let finished = Finished()
+  let end: TranslationEnd
 
   var body: some View {
     Color.clear.translationTask(configuration) { session in
@@ -79,12 +96,8 @@ private struct TranslationWork: View {
         end(.failure(TranslationFailed("FAILED")))
       }
     }
-  }
-
-  @MainActor
-  private func end(_ result: Result<[String], Error>) {
-    continuation.resume(with: result)
-    finished.action()
+    // The screen went away before the system gave its session.
+    .onDisappear { end(.failure(TranslationFailed("CANCELLED"))) }
   }
 }
 

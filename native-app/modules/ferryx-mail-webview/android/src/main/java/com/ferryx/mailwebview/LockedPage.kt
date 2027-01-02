@@ -34,6 +34,10 @@ internal fun WebView.show(html: String, client: LockedPage, pictures: Boolean) {
   loadDataWithBaseURL("about:blank", html, "text/html", "utf-8", null)
 }
 
+/** What the web view asks for with a picture, and with nothing else: a style sheet, a font, a film or a frame name other types. */
+private fun WebResourceRequest.asksForPicture() =
+  requestHeaders.entries.any { (name, value) -> name.equals("Accept", ignoreCase = true) && value.trimStart().startsWith("image/") }
+
 /** The second guard, behind the policy in the page: what is not allowed is answered here instead of by a server. */
 internal abstract class LockedPage : WebViewClient() {
   /** Read on a thread of the web view. */
@@ -53,7 +57,7 @@ internal abstract class LockedPage : WebViewClient() {
   final override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
     val allowed = when (request.url.scheme?.lowercase()) {
       "data", "about", "blob" -> true
-      "https" -> pictures && !request.isForMainFrame && request.method == "GET"
+      "https" -> pictures && !request.isForMainFrame && request.method == "GET" && request.asksForPicture()
       else -> false
     }
     return if (allowed) null else WebResourceResponse("text/plain", "utf-8", 403, "Blocked", emptyMap(), ByteArrayInputStream(ByteArray(0)))

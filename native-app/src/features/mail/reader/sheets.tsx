@@ -1,6 +1,6 @@
 import type { NativeStackScreenProps } from "@react-navigation/native-stack";
 import * as Clipboard from "expo-clipboard";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Alert, StyleSheet, View } from "react-native";
 
 import { useAccounts, useMailStore, type Wire } from "../data";
@@ -31,7 +31,7 @@ export function AddressSheet({ navigation, route: { params } }: Props<"MailAddre
   const known = contact === "unknown" ? null : contact;
 
   const leave = (then: () => void) => {
-    navigation.goBack();
+    if (navigation.isFocused()) navigation.goBack();
     then();
   };
 
@@ -111,20 +111,27 @@ export function LabelSheet({ navigation, route: { params } }: Props<"MailLabels"
   const { source } = useMailStore();
   const [filter, setFilter] = useState("");
   const [failed, setFailed] = useState(false);
-  const [labels] = useOptional(async () => {
+  const [tries, setTries] = useState(0);
+  const adding = useRef(false);
+  const [labels, , unread] = useOptional(async () => {
     const [all, attached] = await Promise.all([source.call("ListLabels", accountId), source.call("ListEmailLabels", emailId)]);
     return all.filter(({ id }) => !attached.some((label) => label.id === id));
-  }, [source, accountId, emailId]);
+  }, [source, accountId, emailId, tries]);
   const wanted = filter.trim().toLowerCase();
   const found = labels?.filter(({ name }) => name.toLowerCase().includes(wanted));
 
   async function add(label: Wire.Label) {
+    if (adding.current) return;
+    adding.current = true;
     setFailed(false);
     try {
       await source.call("AddLabelToEmail", emailId, label.id);
-      navigation.goBack();
+      // The sheet may be closed by now, and the message under it stays open.
+      if (navigation.isFocused()) navigation.goBack();
     } catch {
       setFailed(true);
+    } finally {
+      adding.current = false;
     }
   }
 
@@ -133,7 +140,7 @@ export function LabelSheet({ navigation, route: { params } }: Props<"MailLabels"
       <Screen>
         <TextField testID="mail-label-filter" label={say.filter} value={filter} onChangeText={setFilter} autoCapitalize="none" autoCorrect={false} />
         {failed ? <ErrorNote message={say.failed} /> : null}
-        {!found ? <Loading inline label={say.title} /> : null}
+        {unread ? <ErrorNote message={say.unread} action={{ label: readerWords.retry, onPress: () => setTries(tries + 1) }} /> : !found ? <Loading inline label={say.title} /> : null}
         {found?.length === 0 ? (
           <Text color="textSecondary" style={styles.inset}>
             {wanted ? say.noMatch : say.none}
@@ -163,7 +170,7 @@ export function DelegateSheet({ navigation, route: { params } }: Props<"MailDele
     setBusy(true);
     try {
       await source.backend("DelegateEmail", { ...params, delegateTo, note: note.trim() });
-      navigation.goBack();
+      if (navigation.isFocused()) navigation.goBack();
       notices.say(say.sent(delegateTo));
     } catch {
       setProblem("failed");

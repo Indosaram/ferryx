@@ -80,6 +80,7 @@ export const readerWords = {
     quickReply: "The reply could not be sent. Your text is still here.",
     quickReplyUncertain: "The mail server did not confirm the reply. Look in Sent before you send it again.",
     link: "This link could not be opened.",
+    setting: "The setting could not be saved.",
   },
   forGood: {
     title: "Delete for good?",
@@ -157,6 +158,7 @@ export const readerWords = {
     none: "There are no more labels to add.",
     noMatch: "No label has this name.",
     failed: "The label could not be changed.",
+    unread: "The labels could not be loaded.",
   },
   delegate: {
     title: "Delegate",

@@ -1,6 +1,11 @@
 const MIN_DETECTION_LENGTH = 10;
 const MAX_SAMPLE_LENGTH = 2000;
 const NON_LATIN_THRESHOLD = 0.2;
+/** A name or a place in an English message does not make it Korean or Japanese; a Korean message full of English words stays Korean. */
+const NAMED_THRESHOLD = 0.1;
+/** A few letters of these say the language already. */
+const MIN_OWN_SCRIPT_LENGTH = 4;
+const OWN_SCRIPT_RE = /[\p{Script=Hangul}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}\p{Script=Cyrillic}\p{Script=Arabic}\p{Script=Devanagari}]/u;
 
 type SupportedDetectionCode = "en" | "ko" | "ja" | "zh" | "ru" | "ar" | "hi";
 
@@ -51,7 +56,7 @@ function filterSupported(code: SupportedDetectionCode, supportedCodes: readonly 
  * fallback for unambiguous Latin script.
  */
 export function detectLanguage(text: string, supportedCodes: readonly string[]): string | null {
-  if (text.trim().length < MIN_DETECTION_LENGTH) {
+  if (text.trim().length < (OWN_SCRIPT_RE.test(text) ? MIN_OWN_SCRIPT_LENGTH : MIN_DETECTION_LENGTH)) {
     return null;
   }
 
@@ -128,11 +133,11 @@ export function detectLanguage(text: string, supportedCodes: readonly string[]):
 
   const kanaCount = counts.hiragana + counts.katakana;
 
-  if (counts.hangul > 0) {
+  if (counts.hangul / totalLetterCodepoints >= NAMED_THRESHOLD) {
     return filterSupported("ko", supportedCodes);
   }
 
-  if (kanaCount > 0 && counts.cjk > 0) {
+  if (kanaCount > 0 && (kanaCount + counts.cjk) / totalLetterCodepoints >= NAMED_THRESHOLD) {
     return filterSupported("ja", supportedCodes);
   }
 

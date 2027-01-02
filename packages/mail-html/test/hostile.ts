@@ -29,6 +29,7 @@ export function hostileMail(canary: string): HostileMail[] {
     mail("responsive pictures", `<img srcset="${at("1x.png")} 1x, ${at("2x.png")} 2x"><picture><source srcset="${at("source.webp")}"><img src="${at("fallback.png")}"></picture>`),
     mail("old picture attributes", `<body background="${at("body.png")}"><table background="${at("table.png")}"><tr><td background="${at("cell.png")}">Cell</td></tr></table><img lowsrc="${at("lowsrc")}" dynsrc="${at("dynsrc")}" longdesc="${at("longdesc")}"><input type="image" src="${at("input.png")}"></body>`),
     mail("address without a scheme", `<img src="${at("relative").slice(scheme.length + 1)}"><img src="/relative.png">`),
+    mail("addresses in odd spellings", `<img src="${at("tab").replace(":", ":&#9;")}"><img src="${at("slash").replace("//", "\\\\")}"><img src="&#1;${at("control")}"><img src="${at("single").replace("//", "/")}"><p style='background:url("${at("a)b.png")}")'>Hello</p>`),
     mail("pictures in SVG", `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"><image href="${at("image")}" width="9" height="9"/><image xlink:href="${at("xlink")}" width="9" height="9"/><use href="${at("use.svg#a")}"/><filter id="f"><feImage href="${at("fe")}"/></filter><rect width="9" height="9" filter="url(${at("filter.svg#f")})" fill="url(${at("fill.svg#f")})"/></svg>`),
     mail("sound and film", `<video autoplay poster="${at("poster")}" src="${at("video")}"><source src="${at("videosource")}"><track default src="${at("track.vtt")}"></video><audio autoplay src="${at("audio")}"></audio><bgsound src="${at("bgsound")}">`),
 
@@ -47,6 +48,8 @@ export function hostileMail(canary: string): HostileMail[] {
     mail("links that report", `<a href="https://example.com" ping="${at("ping")}">A link</a><map name="m"><area shape="default" href="${at("area")}" ping="${at("areaping")}"></map>`),
     mail("its own policy", `<meta http-equiv="Content-Security-Policy" content="default-src *"><img src="${at("policy")}">`),
     mail("its own dark class and style slot", `<html class="dark"><head><style data-maho-theme-style="1"></style></head><body><img src="${at("slot")}"></body></html>`),
+
+    mail("markup in the root tag", `<html title=">" data-a="class=" data-b="><style>@import url(${at("root1")})</style>" class="x"><head><style>p{background:url(${at("root2")})}</style></head><body><p>Hello</p></body></html>`),
 
     // Shape
     mail("as tall as the screen", `<body style="min-height:100vh;height:100%"><div style="min-height:100vh;padding:40px"><p style="height:calc(100dvh - 10px)">Tall</p></div></body>`),

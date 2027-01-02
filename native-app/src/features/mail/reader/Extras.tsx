@@ -108,7 +108,8 @@ export function PrivateNote({ emailId }: { emailId: string }) {
     let current = true;
     source.call("GetEmailNote", emailId).then(
       (note) => {
-        if (!current) return;
+        // What was written here and is not saved yet stays, also when the connection is another one.
+        if (!current || written.current !== stored.current) return;
         stored.current = written.current = note?.body ?? "";
         setText(note?.body ?? "");
         setState(note?.body ? "open" : "closed");
@@ -121,17 +122,22 @@ export function PrivateNote({ emailId }: { emailId: string }) {
   }, [source, emailId]);
 
   const save = useRef(async () => {});
-  save.current = async () => {
-    const body = written.current;
-    if (body.trim() === stored.current.trim()) return setUnsaved(false);
-    try {
-      await source.call("SetEmailNote", emailId, body);
-      stored.current = body;
-      setUnsaved(false);
-      if (body.trim() === "") setState("closed");
-    } catch {
-      setUnsaved(true);
-    }
+  const saving = useRef(Promise.resolve());
+  save.current = () => {
+    // One after the other, each with what is written by then.
+    saving.current = saving.current.then(async () => {
+      const body = written.current;
+      if (body.trim() === stored.current.trim()) return setUnsaved(false);
+      try {
+        await source.call("SetEmailNote", emailId, body);
+        stored.current = body;
+        setUnsaved(false);
+        if (body.trim() === "") setState("closed");
+      } catch {
+        setUnsaved(true);
+      }
+    });
+    return saving.current;
   };
   useEffect(() => () => void save.current(), []);
 

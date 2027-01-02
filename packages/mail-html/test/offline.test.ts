@@ -16,8 +16,10 @@ const page = (html: string) => new DOMParser().parseFromString(html, "text/html"
 const LOADING_ATTRIBUTES = ["src", "srcset", "poster", "data", "action", "formaction", "ping", "srcdoc"];
 
 describe("a hostile message", () => {
-  test.each(hostileMail(CANARY).map(({ name, html }) => [name, html]))("%s: nothing runs and nothing is asked for", (_name, html) => {
-    const doc = page(body(html).html);
+  const cases = hostileMail(CANARY).flatMap(({ name, html }) => [false, true].map((isDark) => [name, isDark ? "dark" : "light", html, isDark] as const));
+  test.each(cases)("%s, %s: nothing runs and nothing is asked for", (_name, _theme, html, isDark) => {
+    const doc = page(body(html, { isDark }).html);
+    expect(doc.documentElement.classList.contains("dark")).toBe(isDark);
     const first = doc.head.firstElementChild;
     expect(first?.getAttribute("http-equiv")).toBe("Content-Security-Policy");
     expect(first?.getAttribute("content")).toBe(

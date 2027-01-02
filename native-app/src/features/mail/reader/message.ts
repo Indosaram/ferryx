@@ -8,8 +8,8 @@ export { isPotentialIdnHomograph, parseAddressList };
 
 export const senderName = (message: Pick<Wire.Email, "from_name" | "from_address">): string => message.from_name || message.from_address;
 
-/** The bare address of `Ada <ada@example.com>`, in small letters. */
-export const addressOf = (recipient: string): string => (/<([^>]+)>/.exec(recipient)?.[1] ?? recipient).trim().toLowerCase();
+/** The bare address of `Ada <ada@example.com>`, in small letters. The last one counts: a name can look like an address too. */
+export const addressOf = (recipient: string): string => (/<([^<>]+)>\s*$/.exec(recipient)?.[1] ?? recipient).trim().toLowerCase();
 
 const DAY = 86_400_000;
 
@@ -47,8 +47,13 @@ export type LinkTarget = { kind: "compose"; address: string } | { kind: "open"; 
 
 /** What a tapped link of a message may do; null for everything that is not for the web or for mail. */
 export function linkTarget(href: string): LinkTarget | null {
-  if (!URL.canParse(href)) return null;
-  const { protocol, pathname } = new URL(href);
+  let url: URL;
+  try {
+    url = new URL(href);
+  } catch {
+    return null;
+  }
+  const { protocol, pathname } = url;
   if (protocol === "https:") return { kind: "open", url: href };
   if (protocol === "http:") return { kind: "insecure", url: href };
   if (protocol !== "mailto:") return null;
