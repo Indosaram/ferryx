@@ -39,7 +39,7 @@ function refusal({ status, body }: ResponseLike): MailError {
   } catch {
     // A proxy answers with a page of its own.
   }
-  const code = typeof answer?.code === "string" ? answer.code : status === 403 ? "MAIL_OWNER_ONLY" : "MAIL_UNAVAILABLE";
+  const code = typeof answer?.code === "string" ? answer.code : status === 403 ? "MAIL_OWNER_ONLY" : status === 404 ? "MAIL_UNSUPPORTED" : "MAIL_UNAVAILABLE";
   return new MailError(code, typeof answer?.message === "string" ? answer.message : `HTTP ${status}`, { ...(answer?.details as object | undefined), status });
 }
 

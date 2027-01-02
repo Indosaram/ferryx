@@ -59,7 +59,7 @@ test("an engine that did not start is started again by the next call", async () 
   await settle();
   broken.mail.dispose();
   const later = jest.fn().mockRejectedValueOnce(new Error("locked")).mockRejectedValueOnce(new Error("locked"));
-  const second = createPhoneMail({ launch: later, refusal: () => null, links: () => () => {} } as unknown as PhoneMailNative, fakeApp().port);
+  const second = createPhoneMail({ launch: later, refusal: () => null, handOff: {}, links: () => () => {} } as unknown as PhoneMailNative, fakeApp().port);
   await settle();
   await expect(second.status()).rejects.toThrow("locked");
   expect(later).toHaveBeenCalledTimes(2);
@@ -147,12 +147,13 @@ test("a computer is asked over its connection, and its refusals keep their code"
     if (path === "/api/v1/mail/status") return json({ configured: true });
     const { method } = JSON.parse(String(options?.body)) as { method: string };
     if (method === "ListAccounts") return json({ ok: true, value: [{ id: "a" }] });
-    return method === "GetAccount" ? json({ code: "MAIL_AUTH_REQUIRED", message: "sign in", details: { kind: "auth" } }, 502) : json({}, 403);
+    return method === "GetAccount" ? json({ code: "MAIL_AUTH_REQUIRED", message: "sign in", details: { kind: "auth" } }, 502) : json({}, method === "SyncFolders" ? 403 : 404);
   });
   expect(await mail.call("ListAccounts")).toEqual([{ id: "a" }]);
   expect(asked[0]).toMatchObject({ path: "/api/v1/mail/call", options: { method: "POST", body: '{"method":"ListAccounts","args":[]}' } });
   await expect(mail.call("GetAccount", "a")).rejects.toMatchObject({ code: "MAIL_AUTH_REQUIRED", details: { kind: "auth", status: 502 } });
   await expect(mail.call("SyncFolders", "a")).rejects.toMatchObject({ code: "MAIL_OWNER_ONLY" });
+  await expect(mail.call("ListFolders", "a")).rejects.toMatchObject({ code: "MAIL_UNSUPPORTED" });
   expect(await mail.status()).toEqual({ configured: true, opened: false });
 });
 

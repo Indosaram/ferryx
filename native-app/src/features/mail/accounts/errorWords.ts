@@ -1,6 +1,6 @@
 import { type MailError, mailError, needsSignIn } from "../data";
 
-export type ErrorWords = { signIn: string; busy: string; ownerOnly: string; unreachable: string; unavailable: string };
+export type ErrorWords = { signIn: string; busy: string; ownerOnly: string; unreachable: string; unavailable: string; unsupported: string };
 
 /**
  * What a failure means to the person. The engine's own message is a diagnosis and is only shown
@@ -20,5 +20,6 @@ function reasonOf(error: MailError, words: ErrorWords): string | null {
   if (error.code === "MAIL_RATE_LIMITED" || (error.details.kind ?? error.details.error_type) === "rate_limit") return words.busy;
   if (error.code === "MAIL_OWNER_ONLY") return words.ownerOnly;
   if (error.code === "MAIL_UNREACHABLE") return words.unreachable;
+  if (error.code === "MAIL_UNSUPPORTED") return words.unsupported;
   return error.code === "MAIL_UNAVAILABLE" ? words.unavailable : null;
 }

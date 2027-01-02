@@ -19,6 +19,7 @@ const errors: ErrorWords = {
   busy: "The mail server asks for a pause. Try again in a few minutes.",
   ownerOnly: "Only the owner of this computer can read its mail.",
   unreachable: "The computer can't be reached right now.",
+  unsupported: "The Ferryx on this computer is too old for mail. Update it there.",
   unavailable: "Mail is not running on this computer. Turn it on in Ferryx there.",
 };
 
