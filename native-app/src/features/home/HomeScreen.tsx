@@ -8,6 +8,7 @@ import { useAccount, usePhoneData, useSignedIn } from "../account/AccountProvide
 import { PlanLimitNotice } from "../account/PlanLimitNotice";
 import { useRoster, useRosterState } from "../machines/MachinesProvider";
 import { resumeOf } from "../worktrees/lastSession";
+import { usePhoneOnline } from "../worktrees/usePhoneOnline";
 import { useFleetState, useWorktrees } from "../worktrees/WorktreesProvider";
 import type { SessionContents } from "../worktrees/sessionContent";
 import { SessionPane } from "../worktrees/SessionPane";
@@ -42,6 +43,7 @@ export function HomeScreen({ navigation, route, notices, contents, layout }: Pro
   const searchField = useSearchField();
   const { colors } = useTheme();
   const say = strings.home;
+  const online = usePhoneOnline();
   const filtered = isFiltered(view);
 
   useLayoutEffect(() => {
@@ -100,7 +102,7 @@ export function HomeScreen({ navigation, route, notices, contents, layout }: Pro
         <View style={styles.notes}>
           {notices.map((notice) => <ErrorNote key={notice} message={notice} />)}
           <KeyNotice />
-          {failed ? <ErrorNote message={strings.machines.failed} action={{ label: say.retry, onPress: () => void store.refresh() }} /> : null}
+          {failed && online ? <ErrorNote message={strings.machines.failed} action={{ label: say.retry, onPress: () => void store.refresh() }} /> : null}
           {query === "" && !filtered ? <ResumeRow /> : null}
         </View>
       }
@@ -132,9 +134,12 @@ function ResumeRow() {
   const { last } = useWorktrees();
   const fleet = useFleetState();
   const resume = resumeOf(useSyncExternalStore(last.subscribe, last.target), fleet);
+  const online = usePhoneOnline();
   if (!resume) return null;
   const { target, obstacle, title } = resume;
   if (!target) {
+    // Without a network of its own the phone says only that, not what the computer could be.
+    if (!online) return null;
     return (
       <View testID="resume" style={styles.obstacle}>
         <Text variant="secondary">{title}</Text>
