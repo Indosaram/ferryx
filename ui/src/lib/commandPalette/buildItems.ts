@@ -22,6 +22,7 @@ const DEFAULT_BROWSE_SECTION_ORDER: readonly string[] = [
   "Sessions / Tabs",
   "Browser",
   "Remote Machines",
+  "Workspace Actions",
   "Commands",
   "Settings",
 ];

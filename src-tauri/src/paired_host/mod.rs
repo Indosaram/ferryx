@@ -1,7 +1,7 @@
 //! Local daemon credential authority. Run filesystem methods on a blocking worker.
 pub use ferryx_paired_host::{
-    direct, direct_connect, direct_metrics, direct_route, direct_wire, local_route, path_select,
-    relay_mux, resume_link, route_view,
+    desktop_localhost_forward, direct, direct_connect, direct_metrics, direct_route, direct_wire,
+    local_route, path_select, relay_mux, resume_link, route_view,
 };
 pub use ferryx_paired_host_runtime::{
     account_reconcile, attach, client, direct_autotrust, direct_client, direct_trust, file_read,

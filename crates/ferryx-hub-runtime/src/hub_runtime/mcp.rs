@@ -625,6 +625,7 @@ pub fn run_mcp(args: &[String]) -> i32 {
             owner_route: Some(Arc::new(DaemonOwnerRoute)),
             cron_deliver: Some(Arc::new(DaemonCronDeliverRoute::new(tracker_addr))),
             account_quota: Some(Arc::new(DaemonAccountQuotaRoute)),
+            tracker_registry: None,
             // This process runs no hub generation: its writes wake nothing here, and the
             // daemon's dispatcher and scheduler pick them up on their rescans.
             runtime: ferryx_hub::supervisor::SupervisorRuntime::new(),

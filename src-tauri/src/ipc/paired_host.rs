@@ -417,9 +417,14 @@ pub async fn paired_host_forget<R: tauri::Runtime>(
     daemon: State<'_, Arc<DaemonClient>>,
     request: MigrationReceipt,
 ) -> Result<()> {
+    let reap_id = request.host_id.clone();
     daemon
         .paired_host_forget(request.host_id.clone(), request.generation)
         .await?;
+    crate::ipc::remote_localhost_forward::reap_host_best_effort(
+        crate::ipc::remote_localhost_forward::RemoteForwardHostKind::Paired,
+        reap_id,
+    );
     let _ = emit_paired_host_inventory_changed(
         &app,
         &InventoryChangeEvent {

@@ -75,9 +75,7 @@ pub fn run_hub_cli(args: &[String]) -> i32 {
     let source = match source {
         Some(path) => path,
         None => {
-            let home = std::env::var_os("HOME")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_default();
+            let home = ferryx_hub::hub_env::home_dir().unwrap_or_default();
             match ferryx_hub::import::discover_omo_database(&home) {
                 Some(path) => path,
                 None => {
@@ -293,7 +291,7 @@ fn cron_model_over_control_socket(
 ) -> i32 {
     // Never the holder by default: nothing here knows the lease.
     ferryx_hub::holder::set_enrolled(true);
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let path = ferryx_hub::control::control_socket(&home_dir());
         let op = ferryx_hub::control::ControlOp::CronModel {
@@ -328,7 +326,7 @@ fn cron_model_over_control_socket(
             }
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (runtime, job, model);
         eprintln!("cron model: this platform has no hub control socket; edit the job's model in the hub dashboard on the lease holder");
@@ -944,7 +942,7 @@ pub fn telegram_owner_entries(
 /// Exit code for a control reply. A `"status":"failed"` reply is a failure, so the cutover
 /// script never boots omo out after a start that was not persisted, and rollback never loads
 /// omo after a stop that did not take. `--check` also needs `"healthy":true`.
-#[cfg(any(unix, test, feature = "test-support"))]
+#[cfg(any(unix, windows, test, feature = "test-support"))]
 pub fn control_exit_code(reply: &str, check: bool) -> i32 {
     let ok = if check {
         ferryx_hub::control::reply_healthy(reply)
@@ -959,11 +957,8 @@ pub fn control_exit_code(reply: &str, check: bool) -> i32 {
 }
 
 pub fn hub_control(op: ferryx_hub::control::ControlOp, check: bool) -> i32 {
-    let home = std::env::var_os("HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
-    let path = ferryx_hub::control::control_socket(&home);
-    #[cfg(unix)]
+    let path = ferryx_hub::control::control_socket(&home_dir());
+    #[cfg(any(unix, windows))]
     {
         let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -999,10 +994,10 @@ pub fn hub_control(op: ferryx_hub::control::ControlOp, check: bool) -> i32 {
             }
         })
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (op, path, check);
-        eprintln!("hub control uses a unix socket");
+        eprintln!("hub control is not supported on this platform");
         1
     }
 }
@@ -1016,8 +1011,8 @@ pub enum HubControlStartError {
     /// The hub answered and refused (handed over, or the stop flag was not cleared).
     #[error("{0}")]
     Refused(String),
-    /// This platform has no unix control socket.
-    #[error("hub control uses a unix socket, which this platform does not have")]
+    /// This platform has no hub control transport.
+    #[error("hub control is not supported on this platform")]
     Unsupported,
 }
 
@@ -1038,7 +1033,7 @@ impl HubControlStartError {
 /// Blocking (it runs its own runtime); call it through `ferryx_foundation::blocking::run_blocking`.
 pub fn start_hub_over_control_socket() -> Result<bool, HubControlStartError> {
     let path = ferryx_hub::control::control_socket(&home_dir());
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         use ferryx_hub::control::{reply_ok, send_control, ControlOp};
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1077,7 +1072,7 @@ pub fn start_hub_over_control_socket() -> Result<bool, HubControlStartError> {
             Ok(!was_running)
         })
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
         Err(HubControlStartError::Unsupported)
@@ -1086,7 +1081,7 @@ pub fn start_hub_over_control_socket() -> Result<bool, HubControlStartError> {
 
 /// The plain-text `status_hint` line `hub status` prints on standby, naming the holder and this
 /// machine's pairing to it (`supervisor_lease.holderPairing`, e.g. "not paired to holder").
-#[cfg(any(unix, test, feature = "test-support"))]
+#[cfg(any(unix, windows, test, feature = "test-support"))]
 pub fn status_hint_line(op: ferryx_hub::control::ControlOp, reply: &str) -> Option<String> {
     if op != ferryx_hub::control::ControlOp::Status {
         return None;

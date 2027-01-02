@@ -11,6 +11,7 @@ pub(crate) use ferryx_hub_core::{
 pub mod codex_speech;
 pub mod discord_surface;
 pub mod live_voice;
+pub mod local_stt;
 #[cfg(feature = "hub-voice")]
 pub mod realtime_speech;
 pub mod voice;

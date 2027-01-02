@@ -56,7 +56,19 @@ import {
   type CopyModeGridSize,
   type TerminalCopyModeEventDetail,
 } from "./TerminalCopyMode";
+import {
+  TERMINAL_DICTATION_PASTE_EVENT,
+  type TerminalDictationPasteDetail,
+} from "../lib/useTerminalDictation";
 import { openTerminalToken, routeHttpLink } from "../lib/linkRouting";
+import { parseRemoteLoopbackUrl } from "../lib/remoteLoopbackUrl";
+import {
+  forwardAndOpenRemoteLocalhostUrl,
+  getAutoForwardLocalhost,
+  OPEN_VIA_LOCAL_PORT_FORWARD_LABEL,
+  resolveRemoteSessionTarget,
+  setAutoForwardLocalhost,
+} from "../lib/remoteLocalhostForward";
 import { loadFileLinkEditor } from "../lib/fileLinkSettings";
 import { revealPath } from "../lib/tauri";
 import { acknowledgeOutcomeOnce, agentOutcomeKey, localOutcomeAckKey } from "../lib/agentOutcomeAck";
@@ -1498,6 +1510,20 @@ export function NativeTerminalPane({
             container?.closest("[data-leaf-id]")?.getAttribute("data-leaf-id") ??
             session?.id ??
             targetSessionId;
+          const tabId = container?.closest("[data-tab-id]")?.getAttribute("data-tab-id") ?? null;
+          const remoteTarget = resolveRemoteSessionTarget(session);
+          const remoteLoopbackForwardAction =
+            token.type === "url" && remoteTarget && parseRemoteLoopbackUrl(token.target)
+              ? async () => {
+                  const targetUrl = token.target;
+                  await forwardAndOpenRemoteLocalhostUrl({
+                    url: targetUrl,
+                    target: remoteTarget,
+                    tabId,
+                    leafId,
+                  });
+                }
+              : undefined;
 
           const openAction = async (actionShiftKey: boolean, overrides?: TerminalLinkOpenOverrides) => {
             const tokenOptions = {
@@ -1512,6 +1538,7 @@ export function NativeTerminalPane({
               cwd: session?.cwd || session?.worktreePath,
               sessionId: targetSessionId,
               editor: overrides?.editor ?? loadFileLinkEditor(),
+              ...(remoteLoopbackForwardAction ? { forwardLocalhost: remoteLoopbackForwardAction } : {}),
             };
 
             const isRemoteHost = Boolean(
@@ -1535,6 +1562,17 @@ export function NativeTerminalPane({
                   { specific: remoteFileFetchErrorMessage(error) },
                 );
               }
+              return;
+            }
+
+            if (
+              token.type === "url" &&
+              remoteLoopbackForwardAction &&
+              remoteTarget &&
+              !actionShiftKey &&
+              getAutoForwardLocalhost(remoteTarget.hostSettingKey)
+            ) {
+              await remoteLoopbackForwardAction();
               return;
             }
 
@@ -1586,6 +1624,7 @@ export function NativeTerminalPane({
                     token: actionToken,
                     open: openAction,
                     ...(remoteDownloadAction ? { download: remoteDownloadAction } : {}),
+                    ...(remoteLoopbackForwardAction ? { forwardLocalhost: remoteLoopbackForwardAction } : {}),
                     ...(token.type === "file" && isRemote ? { remote: true } : {}),
                   },
                 }),
@@ -2606,6 +2645,18 @@ export function NativeTerminalPane({
     if (order?.isPending) order.defer(() => sendNowRef.current?.paste(text));
     else sendPasteNow(text);
   }, [sendPasteNow]);
+
+  useEffect(() => {
+    if (!visible || active === false || !targetSessionId) return;
+    const onDictationPaste = (event: Event) => {
+      const detail = (event as CustomEvent<TerminalDictationPasteDetail>).detail;
+      if (!detail || !detail.text) return;
+      if (detail.sessionId !== targetSessionId && (!paneIdentity || detail.sessionId !== paneIdentity)) return;
+      sendPaste(detail.text);
+    };
+    window.addEventListener(TERMINAL_DICTATION_PASTE_EVENT, onDictationPaste);
+    return () => window.removeEventListener(TERMINAL_DICTATION_PASTE_EVENT, onDictationPaste);
+  }, [active, paneIdentity, sendPaste, targetSessionId, visible]);
   /**
    * Takes the paste's place in the input order now, before its content is known. A pane that was
    * left meanwhile still sends it to the session it was asked for.
@@ -4806,6 +4857,43 @@ export function NativeTerminalPane({
 
         if (token.type === "url") {
           const urlTarget = token.target;
+          const tabId = container?.closest("[data-tab-id]")?.getAttribute("data-tab-id") ?? null;
+          const remoteTarget = isRemoteHost ? resolveRemoteSessionTarget(session) : null;
+          const parsedLoopback = remoteTarget ? parseRemoteLoopbackUrl(urlTarget) : null;
+          if (remoteTarget && parsedLoopback) {
+            const autoForwardEnabled = getAutoForwardLocalhost(remoteTarget.hostSettingKey);
+            items.push(
+              {
+                kind: "item",
+                id: "link-open-local-forward",
+                label: OPEN_VIA_LOCAL_PORT_FORWARD_LABEL,
+                icon: "external",
+              },
+              {
+                kind: "item",
+                id: "link-toggle-auto-forward",
+                label: "Auto-forward localhost links for this host",
+                checked: autoForwardEnabled,
+              },
+            );
+            actions["link-open-local-forward"] = () => {
+              void forwardAndOpenRemoteLocalhostUrl({
+                url: urlTarget,
+                target: remoteTarget,
+                tabId,
+                leafId,
+              }).catch((error) => toastError(error, "Could not open local port forward"));
+            };
+            actions["link-toggle-auto-forward"] = () => {
+              const next = !getAutoForwardLocalhost(remoteTarget.hostSettingKey);
+              setAutoForwardLocalhost(remoteTarget.hostSettingKey, next);
+              toast.success(
+                next
+                  ? "Enabled automatic localhost port forwarding for this host"
+                  : "Disabled automatic localhost port forwarding for this host",
+              );
+            };
+          }
           items.push(
             { kind: "item", id: "link-open", label: "Open Link", icon: "external" },
             { kind: "item", id: "link-open-builtin", label: "Open in Built-in Browser" },

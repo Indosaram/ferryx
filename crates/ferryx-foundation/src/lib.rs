@@ -29,4 +29,5 @@ pub mod task;
 pub mod util;
 pub mod watchdog_collector;
 pub mod window_layout;
+pub mod workspace_actions;
 pub mod worktree_naming;

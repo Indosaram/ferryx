@@ -1191,6 +1191,13 @@ pub enum DaemonRequest {
     SetAgentIntegration {
         enabled: bool,
     },
+    /// Reads whether the daemon persists redacted scrollback tails across restarts and reboots.
+    GetScrollbackPersistence,
+    /// Enables or disables persisting redacted scrollback tails across restarts and reboots.
+    #[serde(rename_all = "camelCase")]
+    SetScrollbackPersistence {
+        enabled: bool,
+    },
     /// Reads the command guard settings.
     GetAgentGuard,
     /// Changes the command guard settings; panes that are already open follow them too.
@@ -2689,6 +2696,10 @@ pub enum DaemonResponse {
     },
     #[serde(rename_all = "camelCase")]
     AgentIntegrationOk {
+        enabled: bool,
+    },
+    #[serde(rename_all = "camelCase")]
+    ScrollbackPersistenceOk {
         enabled: bool,
     },
     #[serde(rename_all = "camelCase")]

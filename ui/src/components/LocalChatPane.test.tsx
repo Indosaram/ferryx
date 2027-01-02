@@ -100,6 +100,7 @@ it("forwards workspace/branch/PR metadata and falls back to ferryx:open-file-pre
         active
         visible
         agentType="claude"
+        title="Claude Chat"
         workspaceLabel="ferryx"
         branchName="main"
         prBadge={{ number: 7, state: "open" }}
@@ -110,6 +111,7 @@ it("forwards workspace/branch/PR metadata and falls back to ferryx:open-file-pre
     await screen.findByText("claude");
     expect(api.pane).toHaveBeenLastCalledWith(
       expect.objectContaining({
+        title: "Claude Chat",
         workspaceLabel: "ferryx",
         branchName: "main",
         prBadge: { number: 7, state: "open" },

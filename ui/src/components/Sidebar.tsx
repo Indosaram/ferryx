@@ -78,9 +78,12 @@ import {
   SIDEBAR_WIDTH_STORAGE_KEY,
   SIDEBAR_WORKTREE_ORDER_STORAGE_KEY,
 } from "../lib/storageKeys";
-import { resetAgentState, type RegisteredProject } from "../lib/tauri";
+import { resetAgentState, type RegisteredProject, type WorkspaceAction } from "../lib/tauri";
 import { getWorkspaceSnapshot, setWorkspaceSnapshot } from "../state/workspaceSnapshotCache";
 import type { ActiveAgent, DirtyState, Worktree } from "../lib/types";
+import { worktreeIdentity, type WorktreeIdentity } from "../lib/types";
+import { WorktreeCheckpointsPopover } from "./WorktreeCheckpointsPopover";
+import { worktreeLabel } from "./sidebar/sidebarLabels";
 import type { LaneLifecycleAction } from "../state/workspaceStore";
 import { SidebarDragRow } from "./sidebar-dnd/SidebarDragRow";
 import { sidebarCollisionDetection } from "./sidebar-dnd/sidebarCollision";
@@ -195,6 +198,8 @@ type SidebarProps = {
   onResetAgentState?: (worktree: Worktree) => void;
   onManageDisk?: (project: RegisteredProject) => void;
   onOpenHistory?: (project: RegisteredProject) => void;
+  workspaceActionsByProject?: Readonly<Record<string, readonly WorkspaceAction[]>>;
+  onRunWorkspaceAction?: (project: RegisteredProject, action: WorkspaceAction) => void;
   onOpenCommandPalette?: () => void;
   /** A remote context deep-links Settings > Remote to one machine (paired status slot). */
   onOpenSettings?: (section?: SectionId, remoteContext?: RemoteContext) => void;
@@ -302,6 +307,8 @@ export function Sidebar({
   onResetAgentState,
   onManageDisk,
   onOpenHistory,
+  workspaceActionsByProject,
+  onRunWorkspaceAction,
   onOpenSettings,
   onOpenResources,
   onToggle,
@@ -334,6 +341,11 @@ export function Sidebar({
   const [chosenView, setChosenView] = useState<SidebarViewId>(panelMode ? "supervisor" : "worktrees");
   const sidebarView: SidebarViewId = panelMode ? view ?? chosenView : "worktrees";
   const [inboxOpen, setInboxOpen] = useState(false);
+  const [checkpointsTarget, setCheckpointsTarget] = useState<{
+    readonly workspaceId: string;
+    readonly worktree: WorktreeIdentity;
+    readonly label: string;
+  } | null>(null);
   const dragRef = useRef<{ startX: number; startWidth: number } | null>(null);
   const [resizing, setResizing] = useState(false);
   const loadWidth = useCallback(
@@ -771,6 +783,11 @@ export function Sidebar({
         onManageDisk: onManageDisk ? () => onManageDisk(project) : undefined,
         onOpenHistory: onOpenHistory && isLocal ? () => onOpenHistory(project) : undefined,
         onRemoveProject: onRemoveProject ? () => onRemoveProject(project) : undefined,
+        workspaceActions: isLocal ? workspaceActionsByProject?.[project.workspaceId] : undefined,
+        onRunWorkspaceAction:
+          isLocal && onRunWorkspaceAction
+            ? (action) => onRunWorkspaceAction(project, action)
+            : undefined,
       }, controller.signal);
     };
     return {
@@ -890,6 +907,12 @@ export function Sidebar({
           ...(onResetAgentState
             ? { onResetAgentState: (target: Worktree) => void handleRowResetAgentState(target, node.groupId) }
             : {}),
+          onOpenCheckpoints: (target: Worktree) => {
+            const identity = worktreeIdentity(target);
+            const wsId = target.workspaceId ?? project.workspaceId;
+            if (!identity || !wsId || isRemoteWorkspaceId(wsId) || isPairedWorkspaceId(wsId)) return;
+            setCheckpointsTarget({ workspaceId: wsId, worktree: identity, label: worktreeLabel(target) });
+          },
           sortableWorkspaceId: node.groupId,
           agentsByPath,
           laneState: row.lifecycle,
@@ -1303,6 +1326,15 @@ export function Sidebar({
           <InboxPopover onClose={() => setInboxOpen(false)} onFocusSession={onFocusSupervisorSession ?? noop}
             items={inboxItems} onFocusItem={onFocusInboxItem}
             onAcknowledgeItem={onAcknowledgeInboxItem} onAcknowledgeAll={onAcknowledgeAllInbox} />
+        ) : null}
+
+        {checkpointsTarget ? (
+          <WorktreeCheckpointsPopover
+            workspaceId={checkpointsTarget.workspaceId}
+            worktree={checkpointsTarget.worktree}
+            worktreeLabel={checkpointsTarget.label}
+            onClose={() => setCheckpointsTarget(null)}
+          />
         ) : null}
 
         <div

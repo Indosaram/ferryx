@@ -1,5 +1,5 @@
 import { exit as exitApp } from "@tauri-apps/plugin-process";
-import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps } from "react";
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type CSSProperties } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 
 import { STARTUP_TIMEOUT_MS } from "./lib/startupTimeout";
@@ -33,8 +33,19 @@ import { MailPane } from "./components/MailPane";
 import { DesktopCommandPalette } from "./components/DesktopCommandPalette";
 import { RemoteBrowserPickerDialog } from "./components/RemoteBrowserPickerDialog";
 import { RestartPaneDialog } from "./components/RestartPaneDialog";
+import { WorkspaceActionConfirmDialog } from "./components/WorkspaceActionConfirmDialog";
 import { agentDisplayNameForType } from "./lib/agentTitle";
 import { TERMINAL_COPY_MODE_EVENT, type TerminalCopyModeEventDetail } from "./components/TerminalCopyMode";
+import { TerminalDictationBadge } from "./components/TerminalDictationBadge";
+import {
+  TERMINAL_DICTATION_PASTE_EVENT,
+  TOGGLE_CHAT_DICTATION_EVENT,
+  useTerminalDictation,
+  type TerminalDictationPasteDetail,
+  type ToggleChatDictationDetail,
+} from "./lib/useTerminalDictation";
+import { VOICE_SETTINGS_CHANGED_EVENT } from "./lib/voiceCall";
+import { desktopVoicePort } from "./lib/voiceCallPort";
 import { RemoteBrowserSharingIndicator } from "./components/RemoteBrowserSharingIndicator";
 import { remoteHostStore, selectActiveHost, selectHostList } from "./state/remoteHostStore";
 import { pairedHostInventory } from "./lib/pairedHostInventory";
@@ -45,6 +56,7 @@ import { effectiveCollapsedGroupIds, seedCollapsedProjects } from "./components/
 import { liveAccountCollapse, useAccountCollapse } from "./components/sidebar/useAccountCollapse";
 import { getAccountSidebarView } from "./lib/accountSidebarView";
 import { WorkspaceContextChip } from "./components/sidebar/WorkspaceContextChip";
+import { WorktreeCheckpointsButton } from "./components/WorktreeCheckpointsPopover";
 import { agentHistoryProviderLabel, type AgentHistoryEntry } from "./lib/agentHistory";
 import { ConfirmCloseTabDialog } from "./components/ConfirmCloseTabDialog";
 import { StopSupervisorDialog } from "./components/StopSupervisorDialog";
@@ -65,6 +77,7 @@ import {
 import { deduplicateSidebarProjects } from "./components/sidebar/sidebarDedup";
 import { projectDisplayLabel } from "./components/sidebar/sidebarLabels";
 import { openExternal } from "./lib/externalLinks";
+import { registerSplitBrowserForwardOpener } from "./lib/remoteLocalhostForward";
 import { pairedDuplicateMatcher } from "./lib/projectPromotion";
 import { liveSshWorkspaceKey, useSshProjectPromotion } from "./state/sshProjectPromotion";
 import { Button } from "./components/ui/button";
@@ -282,13 +295,23 @@ import {
   bootTrace,
   browserRemoteReclaim,
   discoverDagWatchRoots,
+  listWorkspaceActions,
   type AgentDetection,
   type FocusedTerminalPayload,
   type RegisteredProject,
   type RemoteSelectionRequestedPayload,
   type SpawnTerminalRequest,
   type HotkeyRegistrationStatus,
+  type WorkspaceAction as ProjectWorkspaceAction,
+  type WorkspaceActionsManifest,
 } from "./lib/tauri";
+import {
+  isWorkspaceActionRepoTrusted,
+  requiresWorkspaceActionConfirmation,
+  resolveWorkspaceActionCwd,
+  trustWorkspaceActionRepo,
+  workspaceActionStartup,
+} from "./lib/workspaceActions";
 import * as tauriApi from "./lib/tauri";
 import { dagRemoteWatchTargets, useDagWatchLifecycle } from "./lib/useDagWatchLifecycle";
 import { getCachedSshHosts, useSshHosts } from "./lib/sshHosts";
@@ -2024,6 +2047,7 @@ function WorkspaceApp({
     setTabPinned,
     focusPane,
     setPaneView,
+    setSessionExecutionMode,
     togglePaneExpanded,
     setPaneRatio,
     setTabGroupRatio,
@@ -3319,6 +3343,11 @@ function WorkspaceApp({
   );
 
   const restartFocusedPane = useCallback((targetTabId?: string) => {
+    if (!targetTabId && restartPaneRequestRef.current) {
+      setRestartPaneRequest(null);
+      return;
+    }
+    if (!targetTabId && pendingCloseRef.current) return;
     if (!targetTabId && (activityModeRef.current === "mail" || activityModeRef.current === "remoteDesktop")) return;
     const current = stateRef.current;
     const tabId = targetTabId ?? current.layout.activeTabId;
@@ -4391,6 +4420,8 @@ function WorkspaceApp({
     canResume: boolean;
     resumeStartup: SpawnTerminalRequest["startup"] | null;
   } | null>(null);
+  const restartPaneRequestRef = useRef(restartPaneRequest);
+  restartPaneRequestRef.current = restartPaneRequest;
   const [isSidebarOpen, setIsSidebarOpen] = useState(loadSidebarOpen);
   // The Activity Bar's mode: the rail is always visible, so this (not the drawer width) decides what
   // the main area shows. Persisted per window under `ferryx.activity.mode`.
@@ -4494,6 +4525,17 @@ function WorkspaceApp({
   const deleteOwnerProject = projects.find((p) => p.workspaceId === deleteOwnerId);
   const [diskManageProject, setDiskManageProject] = useState<RegisteredProject | null>(null);
   const [historyProject, setHistoryProject] = useState<RegisteredProject | null>(null);
+  const [workspaceActionManifestsByProject, setWorkspaceActionManifestsByProject] = useState<
+    Record<string, WorkspaceActionsManifest>
+  >({});
+  const [activeWorktreeActionsManifest, setActiveWorktreeActionsManifest] =
+    useState<WorkspaceActionsManifest | null>(null);
+  const [pendingWorkspaceAction, setPendingWorkspaceAction] = useState<{
+    project: RegisteredProject;
+    worktree: Worktree;
+    manifest: WorkspaceActionsManifest;
+    action: ProjectWorkspaceAction;
+  } | null>(null);
   const attention = useAttentionStore();
 
   useOwnerPaneMarks({
@@ -4566,6 +4608,8 @@ function WorkspaceApp({
     liveSessionCount: number;
     runningAgentCount: number;
   } | null>(null);
+  const pendingCloseRef = useRef(pendingClose);
+  pendingCloseRef.current = pendingClose;
   const [worktreeStatuses, setWorktreeStatuses] = useState<Record<string, DirtyState | undefined>>({});
   // The agent chosen in the Add Worktree dialog for a worktree created in a non-active project
   // starts once the project switch lands the pending worktree.
@@ -5544,6 +5588,148 @@ function WorkspaceApp({
     [dropQueuedSelection, launchAgentInWorktree, refuseTerminalOpen],
   );
 
+  // Read-only discovery of `.ferryx/actions.json` manifests for local projects (never auto-runs).
+  useEffect(() => {
+    if (!isNativeRuntime) return;
+    let cancelled = false;
+    const localProjects = projects.filter(
+      (project) =>
+        !isRemoteProject(project) &&
+        !isAccountPlaceholderWorkspaceId(project.workspaceId) &&
+        project.workspaceId.length > 0,
+    );
+    void Promise.all(
+      localProjects.map(async (project) => {
+        try {
+          const manifest = await listWorkspaceActions(project.workspaceId);
+          return [project.workspaceId, manifest] as const;
+        } catch {
+          return null;
+        }
+      }),
+    ).then((entries) => {
+      if (cancelled) return;
+      const next: Record<string, WorkspaceActionsManifest> = {};
+      for (const entry of entries) {
+        if (entry) next[entry[0]] = entry[1];
+      }
+      setWorkspaceActionManifestsByProject(next);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isNativeRuntime, projects]);
+
+  useEffect(() => {
+    if (!isNativeRuntime || isRemoteProject(activeProject) || isAccountPlaceholderWorkspaceId(activeProject.workspaceId)) {
+      setActiveWorktreeActionsManifest(null);
+      return;
+    }
+    let cancelled = false;
+    const wtPath = activeWorktree?.path ?? null;
+    void listWorkspaceActions(activeProject.workspaceId, wtPath)
+      .then((manifest) => {
+        if (!cancelled) setActiveWorktreeActionsManifest(manifest);
+      })
+      .catch(() => {
+        if (!cancelled) setActiveWorktreeActionsManifest(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeProject, activeWorktree?.path, isNativeRuntime]);
+
+  const workspaceActionsByProject = useMemo(() => {
+    const map: Record<string, readonly ProjectWorkspaceAction[]> = {};
+    for (const [workspaceId, manifest] of Object.entries(workspaceActionManifestsByProject)) {
+      if (manifest.actions.length > 0) map[workspaceId] = manifest.actions;
+    }
+    if (activeWorktreeActionsManifest && activeWorktreeActionsManifest.actions.length > 0) {
+      map[activeProject.workspaceId] = activeWorktreeActionsManifest.actions;
+    }
+    return map;
+  }, [activeProject.workspaceId, activeWorktreeActionsManifest, workspaceActionManifestsByProject]);
+
+  const activeWorkspaceActionsManifest =
+    activeWorktreeActionsManifest ?? workspaceActionManifestsByProject[activeProject.workspaceId] ?? null;
+  const activeWorkspaceActions = activeWorkspaceActionsManifest?.actions ?? [];
+
+  const executeWorkspaceAction = useCallback(
+    async (
+      project: RegisteredProject,
+      worktree: Worktree,
+      manifest: WorkspaceActionsManifest,
+      action: ProjectWorkspaceAction,
+    ) => {
+      if (activeRemoteHostRef.current) {
+        refuseTerminalOpen("remote-host-active", "Terminal was not opened because a remote host is active.");
+        return;
+      }
+      if (isRemoteProject(project)) {
+        toast.warning("Workspace actions are only supported for local workspaces.");
+        return;
+      }
+      if (activeProjectRef.current.workspaceId !== project.workspaceId) {
+        toast.warning("Switched away from the target project before the action ran. Try again.");
+        return;
+      }
+      let resolvedCwd: string;
+      try {
+        resolvedCwd = resolveWorkspaceActionCwd(manifest.rootPath || worktree.path, action.cwdRelative);
+      } catch (error) {
+        toastError(error, "Refused workspace action: invalid working directory.");
+        return;
+      }
+      if (activityModeRef.current !== "worktrees") {
+        selectActivityMode("worktrees");
+      }
+      dropQueuedSelection();
+      try {
+        await openTab(worktree, action.label, undefined, undefined, "terminal", {
+          cwd: resolvedCwd,
+          startup: workspaceActionStartup(action),
+        });
+      } catch (error) {
+        reportRuntimeError(error);
+      }
+    },
+    [dropQueuedSelection, openTab, refuseTerminalOpen, reportRuntimeError, selectActivityMode],
+  );
+
+  const handleRequestWorkspaceAction = useCallback(
+    (project: RegisteredProject, action: ProjectWorkspaceAction) => {
+      if (isRemoteProject(project)) return;
+      const isActive = project.workspaceId === activeProjectRef.current.workspaceId;
+      const manifest =
+        (isActive ? activeWorktreeActionsManifest : null) ??
+        workspaceActionManifestsByProject[project.workspaceId] ??
+        { version: 1, actions: [action], rootPath: project.repoRoot, sourcePath: null, digest: null };
+      const targetWorktree = isActive
+        ? activeWorktreeRef.current ?? stateRef.current.worktrees[0] ?? projectRootWorktree(project)
+        : projectRootWorktree(project);
+
+      if (!isActive) {
+        handleSelectProject(project);
+        // Always confirm when switching projects so the target workspace mounts before launch.
+        setPendingWorkspaceAction({ project, worktree: targetWorktree, manifest, action });
+        return;
+      }
+      if (requiresWorkspaceActionConfirmation(action, manifest)) {
+        setPendingWorkspaceAction({ project, worktree: targetWorktree, manifest, action });
+        return;
+      }
+      void executeWorkspaceAction(project, targetWorktree, manifest, action);
+    },
+    [activeWorktreeActionsManifest, executeWorkspaceAction, handleSelectProject, workspaceActionManifestsByProject],
+  );
+
+  const handleRequestActiveWorkspaceAction = useCallback(
+    (action: ProjectWorkspaceAction) => {
+      handleRequestWorkspaceAction(activeProjectRef.current, action);
+    },
+    [handleRequestWorkspaceAction],
+  );
+
   // New chats may start in any project's view; whether a pane shows chat is decided per pane:
   // every local pane, and in an SSH or paired project only a pane this daemon proxies to its owner.
   // "View another machine" mode has its own chat, so neither applies there.
@@ -5871,6 +6057,7 @@ function WorkspaceApp({
   );
 
   const handleCloseActiveSurface = useCallback(() => {
+    if (pendingCloseRef.current || restartPaneRequestRef.current) return;
     if (activeRemoteHostRef.current || activityModeRef.current === "mail" || activityModeRef.current === "remoteDesktop") return;
     const currentState = stateRef.current;
     const activeTabId = currentState.layout.activeTabId;
@@ -6073,6 +6260,71 @@ function WorkspaceApp({
     const sessionId = (leafId && activeLayout?.sessionIdsByLeafId?.[leafId]) || activeTab.sessionId;
     if (!sessionId) return;
     window.dispatchEvent(new CustomEvent<TerminalCopyModeEventDetail>(TERMINAL_COPY_MODE_EVENT, { detail: { sessionId } }));
+  }, []);
+
+  const [voiceDictationEnabled, setVoiceDictationEnabled] = useState(false);
+  const [voiceDictationUsed, setVoiceDictationUsed] = useState(false);
+  const terminalDictation = useTerminalDictation({
+    onInsert: (sessionId, text) => {
+      window.dispatchEvent(
+        new CustomEvent<TerminalDictationPasteDetail>(TERMINAL_DICTATION_PASTE_EVENT, {
+          detail: { sessionId, text },
+        }),
+      );
+    },
+  });
+  const terminalDictationRef = useRef(terminalDictation);
+  terminalDictationRef.current = terminalDictation;
+
+  const handleToggleVoiceDictation = useCallback(() => {
+    if (terminalDictationRef.current.phase === "recording" && terminalDictationRef.current.targetSessionId) {
+      terminalDictationRef.current.toggle({ sessionId: terminalDictationRef.current.targetSessionId });
+      return;
+    }
+    if (
+      activeRemoteHostRef.current ||
+      activityModeRef.current !== "worktrees" ||
+      isBrowserModeBlockedByModal()
+    ) {
+      return;
+    }
+    const live = stateRef.current;
+    const focusedGroup = live.layout.focusedGroupId
+      ? live.layout.tabGroups?.[live.layout.focusedGroupId]
+      : undefined;
+    const tabId = focusedGroup?.activeTabId ?? live.layout.activeTabId ?? live.layout.tabs[0]?.id;
+    const activeTab = tabId ? live.layout.tabs.find((tab) => tab.id === tabId) : undefined;
+    if (!activeTab || !isTerminalTab(activeTab)) return;
+    const tabLayout = live.layout.layoutsByTabId?.[activeTab.id];
+    const leafId = tabLayout?.activeLeafId ?? (tabLayout?.root ? collectLeafIds(tabLayout.root)[0] : null);
+    const leafContent = leafId ? tabLayout?.contentsByLeafId?.[leafId] : undefined;
+    if (leafContent && leafContent.kind !== "terminal") return;
+    const sessionId = (leafId && tabLayout?.sessionIdsByLeafId?.[leafId]) || activeTab.sessionId;
+    const session = sessionId ? live.sessions[sessionId] : undefined;
+    if (!session) return;
+    const view = leafId && tabLayout ? (findLeaf(tabLayout.root, leafId)?.view ?? "terminal") : "terminal";
+    setVoiceDictationUsed(true);
+    if (view === "chat") {
+      window.dispatchEvent(
+        new CustomEvent<ToggleChatDictationDetail>(TOGGLE_CHAT_DICTATION_EVENT, {
+          detail: { sessionId: session.id },
+        }),
+      );
+      return;
+    }
+    if (!session.backendSessionId) return;
+    const currentProject = activeProjectRef.current;
+    const currentWorktree = activeWorktreeRef.current;
+    const vocabulary = [
+      projectDisplayLabel(currentProject, projectHostLabel(currentProject) ?? null, true),
+      currentWorktree?.identity?.slug ?? session.worktree?.slug,
+      currentWorktree?.branch?.replace(/^refs\/heads\//, ""),
+      activeTab.label,
+    ].filter((value): value is string => Boolean(value && value.trim()));
+    terminalDictationRef.current.toggle({
+      sessionId: session.backendSessionId,
+      vocabulary,
+    });
   }, []);
 
   const resolveShortcutTargets = useCallback((): ShortcutTarget[] => {
@@ -7944,6 +8196,18 @@ function WorkspaceApp({
   }, [createBrowserTab, dropQueuedSelection, reportRuntimeError]);
 
   useEffect(() => {
+    return registerSplitBrowserForwardOpener(({ url, tabId, leafId }) => {
+      if (activeRemoteHostRef.current) return;
+      dropQueuedSelection();
+      if (tabId && leafId) {
+        void openBrowserPane(tabId, leafId, "horizontal", { url }).catch(reportRuntimeError);
+        return;
+      }
+      void createBrowserTab(url).catch(reportRuntimeError);
+    });
+  }, [createBrowserTab, dropQueuedSelection, openBrowserPane, reportRuntimeError]);
+
+  useEffect(() => {
     return registerWorktreePathOpener((path) => {
       if (activeRemoteHostRef.current) return false;
       const norm = (p: string) => {
@@ -8441,6 +8705,10 @@ function WorkspaceApp({
         "terminal.copyMode": browserShortcutsActive ? undefined : handleToggleTerminalCopyMode,
         "terminal.restart": browserShortcutsActive ? undefined : restartFocusedPane,
         "pane.toggleChatView": browserShortcutsActive ? undefined : handleToggleActivePaneChatView,
+        "voice.dictate":
+          browserShortcutsActive || activityMode !== "worktrees" || Boolean(activeRemoteHost)
+            ? undefined
+            : handleToggleVoiceDictation,
         "sidebar.left.toggle": toggleSidebar,
         "project.add": handleOpenAddProject,
         "commandPalette.open": handleOpenCommandPalette,
@@ -8482,6 +8750,7 @@ function WorkspaceApp({
       handleRestartPane,
       restartFocusedPane,
       handleToggleActivePaneChatView,
+      handleToggleVoiceDictation,
       handleSelectTerminalTabByIndex,
       handleSelectWorktreeByIndex,
       handleSplitActive,
@@ -8951,7 +9220,21 @@ function WorkspaceApp({
   // PTY attachments and native surfaces, which is exactly the reload this Activity Bar exists to
   // avoid. Browser and Remote Desktop only hide it and draw their own canvas beside it.
   const worktreeDrawerMode = activityMode === "worktrees" ? activityMode : null;
-  const workspaceContextChip = activeWorktree ? <WorkspaceContextChip project={activeProject} worktree={activeWorktree} /> : null;
+  const activeManagedWorktreeIdentity = activeWorktree && !isRemoteProject(activeProject)
+    ? worktreeIdentity(activeWorktree)
+    : null;
+  const workspaceContextChip = activeWorktree ? (
+    <div className="flex min-w-0 max-w-full items-center gap-1">
+      <WorkspaceContextChip project={activeProject} worktree={activeWorktree} />
+      {activeManagedWorktreeIdentity ? (
+        <WorktreeCheckpointsButton
+          workspaceId={activeProject.workspaceId}
+          worktree={activeManagedWorktreeIdentity}
+          worktreeLabel={activeWorktree.branch?.replace(/^refs\/heads\//, "") ?? activeManagedWorktreeIdentity.slug}
+        />
+      ) : null}
+    </div>
+  ) : null;
   const chatWorkspaceLabel = useMemo(
     () => projectDisplayLabel(activeProject, activeProjectHostLabel ?? null, true),
     [activeProject, activeProjectHostLabel],
@@ -9006,17 +9289,86 @@ function WorkspaceApp({
     },
   });
   const isMacPlatform = isMacShortcutPlatform();
+  useEffect(() => {
+    if (!isNativeRuntime || !isPrimary) return;
+    let alive = true;
+    const port = desktopVoicePort();
+    const probe = () => {
+      void port
+        .status()
+        .then((status) => {
+          if (alive) setVoiceDictationEnabled(status.available);
+        })
+        .catch(() => undefined);
+    };
+    probe();
+    window.addEventListener(VOICE_SETTINGS_CHANGED_EVENT, probe);
+    return () => {
+      alive = false;
+      window.removeEventListener(VOICE_SETTINGS_CHANGED_EVENT, probe);
+    };
+  }, [isNativeRuntime, isPrimary]);
+
+  const focusedLiveVoiceSession = useMemo<{ readonly sessionRef: string; readonly title?: string | null } | null>(() => {
+    if (activeRemoteHost) return null;
+    const focusedGroup = state.layout.focusedGroupId
+      ? state.layout.tabGroups?.[state.layout.focusedGroupId]
+      : undefined;
+    const tabId = focusedGroup?.activeTabId ?? state.layout.activeTabId ?? state.layout.tabs[0]?.id;
+    const tab = tabId ? state.layout.tabs.find((candidate) => candidate.id === tabId) : undefined;
+    if (!tab || !isTerminalTab(tab)) return null;
+    const tabLayout = state.layout.layoutsByTabId?.[tab.id];
+    const leafId = tabLayout?.activeLeafId ?? (tabLayout?.root ? collectLeafIds(tabLayout.root)[0] : null);
+    const leafContent = leafId ? tabLayout?.contentsByLeafId?.[leafId] : undefined;
+    if (leafContent && leafContent.kind !== "terminal") return null;
+    const sessionId = (leafId && tabLayout?.sessionIdsByLeafId?.[leafId]) || tab.sessionId;
+    const session = sessionId ? state.sessions[sessionId] : undefined;
+    if (!session?.backendSessionId || session.lifecycle === "exited") return null;
+    const hostId = hostIdForProject(activeProject);
+    const backendId = owningBackendSessionId(session.id, session.backendSessionId);
+    return {
+      sessionRef: `${hostId}:${backendId}`,
+      title: tab.label || null,
+    };
+  }, [activeProject, activeRemoteHost, pairedOwnersVersion, state.layout, state.sessions]);
+
+  const terminalDictationFence = useMemo(() => {
+    if (activityMode !== "worktrees" || activeRemoteHost) return null;
+    const focusedGroup = state.layout.focusedGroupId
+      ? state.layout.tabGroups?.[state.layout.focusedGroupId]
+      : undefined;
+    const tabId = focusedGroup?.activeTabId ?? state.layout.activeTabId ?? state.layout.tabs[0]?.id;
+    const tab = tabId ? state.layout.tabs.find((candidate) => candidate.id === tabId) : undefined;
+    if (!tab || !isTerminalTab(tab)) return null;
+    const tabLayout = state.layout.layoutsByTabId?.[tab.id];
+    const leafId = tabLayout?.activeLeafId ?? (tabLayout?.root ? collectLeafIds(tabLayout.root)[0] : null);
+    const sessionId = (leafId && tabLayout?.sessionIdsByLeafId?.[leafId]) || tab.sessionId;
+    const backendId = sessionId ? state.sessions[sessionId]?.backendSessionId : null;
+    return `${activeProject.workspaceId}:${tab.id}:${leafId ?? ""}:${backendId ?? ""}`;
+  }, [activeProject.workspaceId, activeRemoteHost, activityMode, state.layout, state.sessions]);
+
+  const prevDictationFenceRef = useRef<string | null>(terminalDictationFence);
+  useEffect(() => {
+    if (prevDictationFenceRef.current !== terminalDictationFence) {
+      prevDictationFenceRef.current = terminalDictationFence;
+      if (terminalDictationRef.current.phase !== "idle") {
+        terminalDictationRef.current.cancel();
+      }
+    }
+  }, [terminalDictationFence]);
+
   // ---- Feature tips & star prompt (Orca parity) -------------------------------------------
-  // Ferryx has no per-feature "already used this" flags yet, so only the CLI launcher is known.
+  // Ferryx has no per-feature "already used this" flags yet, so only the CLI launcher and voice are known.
   const completedFeatureTipState = useMemo<CompletedFeatureTipState>(
     () => ({
       cliInstalled: cliInstalled === true,
-      voiceDictationEnabled: false,
+      voiceDictationEnabled,
       sessionSearchTipCompleted: false,
       chatUiLaunchTipCompleted: false,
       supervisorTipCompleted: false,
+      featureInteractions: voiceDictationUsed ? ["voice-dictation"] : undefined,
     }),
-    [cliInstalled],
+    [cliInstalled, voiceDictationEnabled, voiceDictationUsed],
   );
   const activeModalIsNone = !isAddProjectOpen && !isCommandPaletteOpen && !isSettingsOpen
     && !isResourcesOpen && !isCreateOpen && !historyProject && !deleteTarget && !diskManageProject
@@ -9070,11 +9422,15 @@ function WorkspaceApp({
       toast.info("Open the Supervisor panel from the sidebar to add a teammate agent.");
       return;
     }
-    toast.info("Voice dictation is available in the remote chat composer.");
+    if (action === "enable-voice") {
+      handleOpenSettings("voice");
+      return;
+    }
   }, [
     activeProject,
     activeProjectHostLabel,
     activeRemoteHost,
+    handleOpenSettings,
     handleSetPaneView,
     paneChatAvailable,
     state.layout,
@@ -9200,6 +9556,7 @@ function WorkspaceApp({
           onFocusSession={handleFocusSupervisorSession}
           workspaceId={activeProject.workspaceId}
           registeredWorkspaceId={registeredProjectId}
+          activeSession={focusedLiveVoiceSession}
           trafficLightClearancePx={isMacPlatform ? MAC_TRAFFIC_LIGHT_OVERHANG : 0}
         />
       ) : null}
@@ -9245,6 +9602,8 @@ function WorkspaceApp({
           onResetAgentState={handleResetWorktreeAgentState}
           onManageDisk={setDiskManageProject}
           onOpenHistory={setHistoryProject}
+          workspaceActionsByProject={workspaceActionsByProject}
+          onRunWorkspaceAction={handleRequestWorkspaceAction}
           onOpenSettings={handleOpenSettings}
           contextChip={workspaceContextChip}
           onFocusSupervisorSession={handleFocusSupervisorSession}
@@ -9279,6 +9638,7 @@ function WorkspaceApp({
           activeHostId={remoteDesktopHostId}
           onSelectHost={setRemoteDesktopHostId}
           onOpenBesideTerminal={handleOpenRemoteDesktopBeside}
+          trafficLightClearancePx={isMacPlatform ? MAC_TRAFFIC_LIGHT_OVERHANG : 0}
         />
       ) : null}
 
@@ -9286,12 +9646,17 @@ function WorkspaceApp({
         data-testid="workspace-surface"
         data-slot="sidebar-inset"
         hidden={!workspaceSurfaceVisible}
+        style={
+          isMacPlatform && !isSidebarOpen
+            ? ({ "--workspace-traffic-light-clearance": `${MAC_TRAFFIC_LIGHT_OVERHANG}px` } as CSSProperties)
+            : undefined
+        }
         onPointerDownCapture={handlePaneTouched}
         onKeyDownCapture={(event) => {
           if (!["Shift", "Control", "Alt", "Meta"].includes(event.key)) handlePaneTouched(event);
         }}
         className={cn(
-          "h-full min-w-0 flex-1 flex-col overflow-hidden bg-background",
+          "relative h-full min-w-0 flex-1 flex-col overflow-hidden bg-background",
           workspaceSurfaceVisible ? "flex" : "hidden",
         )}
       >
@@ -9320,7 +9685,26 @@ function WorkspaceApp({
             onExit={exitBroadcast}
           />
         ) : null}
-        {!activeRemoteHost ? <DesktopSupervisorSetupBanner projects={setupProjects} className="mx-3 mt-2" /> : null}
+        {!activeRemoteHost ? (
+          <TerminalDictationBadge
+            phase={terminalDictation.phase}
+            error={terminalDictation.error}
+            onStop={() => {
+              if (terminalDictation.targetSessionId) {
+                terminalDictation.toggle({ sessionId: terminalDictation.targetSessionId });
+              }
+            }}
+            onCancel={terminalDictation.cancel}
+            onDismissError={terminalDictation.dismissError}
+            onOpenVoiceSettings={() => handleOpenSettings("voice")}
+          />
+        ) : null}
+        {!activeRemoteHost ? (
+          <DesktopSupervisorSetupBanner
+            projects={setupProjects}
+            className={cn("mx-3 mt-2", isMacPlatform && !isSidebarOpen && "ml-9")}
+          />
+        ) : null}
         {activeRemoteHost ? (
           <div className="flex-1 flex flex-col min-h-0 bg-background overflow-hidden">
             <Suspense fallback={null}>
@@ -9417,6 +9801,7 @@ function WorkspaceApp({
             onSplitChat={chatLaunchAvailable ? handleSplitChat : undefined}
             onAskBrowserAgent={chatLaunchAvailable ? handleAskBrowserAgent : undefined}
             onSetPaneView={handleSetPaneView}
+            onSetSessionExecutionMode={setSessionExecutionMode}
             chatViewAvailable={chatLaunchAvailable}
             chatRemoteProject={isRemoteProject(activeProject)}
             remoteHostLabel={activeProjectHostLabel}
@@ -9482,6 +9867,7 @@ function WorkspaceApp({
         activeHostId={remoteDesktopHostId}
         onSelectHost={setRemoteDesktopHostId}
         onOpenBesideTerminal={handleOpenRemoteDesktopBeside}
+        trafficLightClearancePx={isMacPlatform && !isSidebarOpen ? MAC_TRAFFIC_LIGHT_OVERHANG : 0}
       />
       {/* Mounted once Mail mode is visited and kept alive while hidden so drafts, scroll position,
           and unread counts survive switches to other Activity Modes. */}
@@ -9541,6 +9927,8 @@ function WorkspaceApp({
             onManageDisk={setDiskManageProject}
             onOpenHistory={setHistoryProject}
             onRemoveProject={setPendingProjectRemove}
+            workspaceActions={activeWorkspaceActions}
+            onRunWorkspaceAction={handleRequestActiveWorkspaceAction}
             onAddTerminalTab={handleAddTerminalTab}
             onLaunchAgent={handleLaunchAgent}
             onNewChat={chatLaunchAvailable ? handleNewChat : undefined}
@@ -9828,6 +10216,26 @@ function WorkspaceApp({
           activeAgentCount={pendingClose.runningAgentCount}
           onCancel={handleCancelTabClose}
           onConfirm={handleConfirmTabClose}
+        />
+      ) : null}
+      {pendingWorkspaceAction ? (
+        <WorkspaceActionConfirmDialog
+          action={pendingWorkspaceAction.action}
+          manifest={pendingWorkspaceAction.manifest}
+          projectLabel={projectDisplayLabel(pendingWorkspaceAction.project, null, false)}
+          repoTrusted={isWorkspaceActionRepoTrusted(
+            pendingWorkspaceAction.manifest.rootPath,
+            pendingWorkspaceAction.manifest.digest,
+          )}
+          onCancel={() => setPendingWorkspaceAction(null)}
+          onConfirm={({ trustManifest }) => {
+            const target = pendingWorkspaceAction;
+            setPendingWorkspaceAction(null);
+            if (trustManifest && target.manifest.digest) {
+              trustWorkspaceActionRepo(target.manifest.rootPath, target.manifest.digest);
+            }
+            void executeWorkspaceAction(target.project, target.worktree, target.manifest, target.action);
+          }}
         />
       ) : null}
       {diskManageProject ? (

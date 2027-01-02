@@ -211,6 +211,8 @@ export interface DesktopSupervisorWorkspaceProps {
   readonly voiceConversation?: VoiceConversationProps;
   /** Voice port for Live voice inside supervisor chat (what it hears is sent like typed text). */
   readonly voicePort?: VoiceCallPort | null;
+  /** Optional currently focused terminal/chat session forwarded to Live Voice V2. */
+  readonly activeSession?: { readonly sessionRef: string; readonly title?: string | null } | null;
   readonly connection?: SupervisorConnection;
   readonly trafficLightClearancePx?: number;
   /** Done / Snooze / Undo on waiting sessions and the selected one; omitted, none is offered. */
@@ -280,6 +282,7 @@ export function DesktopSupervisorWorkspace({
   transcript,
   voiceConversation,
   voicePort,
+  activeSession,
   connection,
   trafficLightClearancePx = 0,
   triage,
@@ -403,6 +406,19 @@ export function DesktopSupervisorWorkspace({
 
   const callConverse = (text: string) =>
     actions.converse(text, []).then((result) => (result.ok && result.reply ? result.reply.text : ""));
+  const activeSessionRef = activeSession?.sessionRef ?? null;
+  const activeSessionTitle = activeSession?.title ?? null;
+  const contextualVoiceConversation = useMemo(
+    () =>
+      voiceConversation
+        ? {
+            ...voiceConversation,
+            activeSessionRef: voiceConversation.activeSessionRef ?? activeSessionRef,
+            activeSessionTitle: voiceConversation.activeSessionTitle ?? activeSessionTitle,
+          }
+        : undefined,
+    [activeSessionRef, activeSessionTitle, voiceConversation],
+  );
 
   const renderListRow = (item: UnifiedSessionItem) => {
     const isSelected = item.sessionRef === selectedRef;
@@ -765,7 +781,9 @@ export function DesktopSupervisorWorkspace({
             view={call?.view ?? null}
             client={call?.client ?? null}
             projectId={call?.projectId ?? null}
-            port={call?.port !== undefined ? call.port : call?.client ? undefined : null}
+            port={call?.port !== undefined ? call.port : voicePort ? () => voicePort : call?.client ? undefined : null}
+            activeSessionRef={activeSessionRef}
+            activeSessionTitle={activeSessionTitle}
             onConverse={callConverse}
           />
         ) : null}
@@ -823,6 +841,8 @@ export function DesktopSupervisorWorkspace({
             onOpenSession={readOnly ? undefined : actions.openSession}
             supervisorSession={readOnly || !panel ? null : (verb) => desktopSupervisorSession(verb, chat.client.botId)}
             voicePort={chatVoicePort}
+            activeSessionRef={activeSessionRef}
+            activeSessionTitle={activeSessionTitle}
             active={visible && panel !== null}
             readOnly={false}
             reconnecting={reconnecting}
@@ -961,7 +981,9 @@ export function DesktopSupervisorWorkspace({
                   view={call?.view ?? null}
                   client={call?.client ?? null}
                   projectId={call?.projectId ?? null}
-                  port={call?.port !== undefined ? call.port : call?.client ? undefined : null}
+                  port={call?.port !== undefined ? call.port : voicePort ? () => voicePort : call?.client ? undefined : null}
+                  activeSessionRef={activeSessionRef}
+                  activeSessionTitle={activeSessionTitle}
                   onConverse={callConverse}
                 />
               ) : null}
@@ -1217,7 +1239,7 @@ export function DesktopSupervisorWorkspace({
               <fieldset disabled={readOnly} className="m-0 min-w-0 shrink-0 border-0 border-t border-border px-5 py-3">
                 <Composer
                   sessions={mentions}
-                  voiceConversation={voiceConversation}
+                  voiceConversation={contextualVoiceConversation}
                   onSend={async (text, refs) => toComposerResult(await actions.converse(text, refs))}
                 />
               </fieldset>

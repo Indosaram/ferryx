@@ -7,10 +7,12 @@ import { browserErrorText, isRawBrowserErrorCode, logBrowserError } from "../../
 import {
   BROWSER_ZOOM_LEVELS,
   DEFAULT_BROWSER_PROFILE,
+  DEFAULT_EXTERNAL_CHROME_PORT,
   browserNamedProfilesSupported,
   isBuiltInBrowserProfileId,
   loadBrowserSettings,
   makeBrowserProfileId,
+  normalizeExternalChromePort,
   normalizeHomePageInput,
   supportedBrowserProfiles,
   useBrowserSettings,
@@ -90,6 +92,7 @@ export function BrowserSection() {
   const { settings, updateSettings, resetSettings } = useBrowserSettings();
   const [homeDraft, setHomeDraft] = useState(settings.homePage);
   const [homeError, setHomeError] = useState<string | null>(null);
+  const [externalPortDraft, setExternalPortDraft] = useState(String(settings.externalChromePort));
   const [tabActionError, setTabActionError] = useState<PlainError | null>(null);
   const [profileDraft, setProfileDraft] = useState("");
   const [importStatus, setImportStatus] = useState<Record<string, string>>({});
@@ -115,6 +118,7 @@ export function BrowserSection() {
   };
 
   useEffect(() => setHomeDraft(settings.homePage), [settings.homePage]);
+  useEffect(() => setExternalPortDraft(String(settings.externalChromePort)), [settings.externalChromePort]);
 
   /** Runs one request of `action`; only the newest request of the same action sets its error. */
   const trackAction = useCallback(async (action: string, lead: string, request: () => Promise<unknown>) => {
@@ -555,6 +559,40 @@ export function BrowserSection() {
               onCheckedChange={(checked) => void update({ askWhereToSave: checked })}
             />
           </SettingRow>
+          <SettingRow
+            label="External Chrome CDP Bridge (127.0.0.1 only)"
+            description="Opt-in bridge to attach to a local Chrome instance started with --remote-debugging-port on 127.0.0.1. Non-loopback endpoints are always rejected."
+          >
+            <Switch
+              id="browser-external-chrome-enabled"
+              aria-label="External Chrome CDP Bridge"
+              checked={settings.externalChromeEnabled}
+              onCheckedChange={(checked) => void update({ externalChromeEnabled: checked })}
+            />
+          </SettingRow>
+          {settings.externalChromeEnabled ? (
+            <SettingRow
+              label="External Chrome Loopback Port"
+              description={`Strict 127.0.0.1 TCP port for Chrome /json/list discovery (default ${DEFAULT_EXTERNAL_CHROME_PORT}).`}
+            >
+              <div className="flex items-center gap-1.5">
+                <span className="font-mono text-[12px] text-muted-foreground">127.0.0.1:</span>
+                <Input
+                  id="browser-external-chrome-port"
+                  aria-label="External Chrome loopback port"
+                  inputMode="numeric"
+                  value={externalPortDraft}
+                  onChange={(event) => setExternalPortDraft(event.target.value)}
+                  onBlur={() => {
+                    const normalized = normalizeExternalChromePort(externalPortDraft);
+                    setExternalPortDraft(String(normalized));
+                    void update({ externalChromePort: normalized });
+                  }}
+                  className="h-7 w-24 font-mono text-xs"
+                />
+              </div>
+            </SettingRow>
+          ) : null}
         </div>
       </SettingsGroup>
 

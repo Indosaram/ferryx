@@ -2,9 +2,10 @@
 // chat. The session's agent, model and effort are picked in the composer; earlier chats are read
 // under History. The desktop workspace, the sidebar panel and the phone all render it.
 import { Brain, History, Play, Plus, Square } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { cn } from "../../lib/cn";
+import { attachLiveVoicePort, getAttachedLiveVoicePort, type LiveVoicePort } from "../../lib/liveVoiceClient";
 import type { SupervisorChatClient } from "../../lib/supervisorChat";
 import type { HarnessView, SupervisorMessageRecord, SupervisorSession } from "../../lib/supervisorChatTypes";
 import {
@@ -74,6 +75,9 @@ export type SupervisorChatSurfaceProps = {
   /** Names the open session for chrome outside the surface. */
   readonly onTitleChange?: (title: string) => void;
   readonly voicePort?: VoiceCallPort | null;
+  /** Optional active terminal/chat session context forwarded to Live Voice V2. */
+  readonly activeSessionRef?: string | null;
+  readonly activeSessionTitle?: string | null;
   /** The paired computer serving the bot; unpairing it removes the drafts and held messages. */
   readonly hostId?: string;
   /** The surface around the chat has lost the supervisor; the chat finds out on its own too. */
@@ -142,6 +146,8 @@ export function SupervisorChatSurface({
   onThreadChange,
   onTitleChange,
   voicePort = null,
+  activeSessionRef,
+  activeSessionTitle,
   hostId,
   reconnecting = false,
   reconnectingError,
@@ -204,6 +210,26 @@ export function SupervisorChatSurface({
   const [memoryOpen, setMemoryOpen] = useState(false);
   const [harnesses, setHarnesses] = useState<readonly HarnessView[]>([]);
   const [answered, setAnswered] = useState(false);
+  const activeSessionRefCurrent = useRef(activeSessionRef ?? null);
+  activeSessionRefCurrent.current = activeSessionRef ?? null;
+  const activeSessionTitleCurrent = useRef(activeSessionTitle ?? null);
+  activeSessionTitleCurrent.current = activeSessionTitle ?? null;
+  const contextualVoicePort = useMemo<VoiceCallPort | null>(() => {
+    if (!voicePort) return null;
+    const attached = getAttachedLiveVoicePort(voicePort);
+    if (!attached) return voicePort;
+    const wrappedPort: VoiceCallPort = { ...voicePort };
+    const wrappedLive: LiveVoicePort = {
+      ...attached,
+      startSession: (request = {}) =>
+        attached.startSession({
+          ...(activeSessionRefCurrent.current ? { activeSessionRef: activeSessionRefCurrent.current } : {}),
+          ...(activeSessionTitleCurrent.current ? { activeSessionTitle: activeSessionTitleCurrent.current } : {}),
+          ...request,
+        }),
+    };
+    return attachLiveVoicePort(wrappedPort, wrappedLive);
+  }, [voicePort]);
 
   useEffect(() => {
     if (!threadId) return;
@@ -623,7 +649,7 @@ export function SupervisorChatSurface({
               identity={identity}
               title={title}
               onViewTerminal={onOpenSession && current?.terminalSession ? () => onOpenSession(`local:${current.terminalSession}`) : undefined}
-              voicePort={readOnly ? null : voicePort}
+              voicePort={readOnly ? null : contextualVoicePort}
               activityState={current?.activity === "working" ? "working" : null}
               headerActions={paneActions}
               composerSettings={composerSettings}

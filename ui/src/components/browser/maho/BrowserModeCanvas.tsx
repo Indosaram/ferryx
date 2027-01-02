@@ -21,7 +21,6 @@ import {
   lazy,
   useCallback,
   useEffect,
-  useMemo,
   useRef,
   useState,
   type CSSProperties,
@@ -35,7 +34,6 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 import {
   browserStore,
-  isSpaceIdentityIcon,
   selectFocusedBrowserId,
   selectSplitCandidate,
   selectSplitSecondaryId,
@@ -66,12 +64,11 @@ import {
 } from "../../../lib/browserTauri";
 import { NativeTerminalVisibilityProvider } from "../../../lib/nativeTerminalVisibility";
 import type { BrowserTab } from "../../../lib/types";
+import type { ThemeAppearance } from "../../../lib/themePalettes";
 import { BrowserPane } from "../../BrowserPane";
 import { SyncedTabBannerStack, SyncedTabOfflineLocalhostView } from "../SyncedTabBanners";
 import { MahoContentsHeader, MAHO_SEARCH_PLACEHOLDER } from "./MahoContentsHeader";
 import { MahoSpaceIdentity } from "./MahoSpaceIdentity";
-import { spacePaletteStyle, type MahoScheme } from "./mahoSpacePalette";
-import { useMahoThemeBase } from "./mahoThemeBase";
 import "./maho.css";
 import "./maho-split.css";
 import "./surfaces/canvas.css";
@@ -193,7 +190,7 @@ export type BrowserModeCanvasProps = {
   onToggleAgentPanel?: () => void;
   /** Left padding in pixels for the left-most pane header when the sidebar is collapsed on macOS. */
   trafficLightClearancePx?: number;
-  scheme?: MahoScheme;
+  scheme?: ThemeAppearance;
   /** Live tabs running on other online paired machines, indexed by shared `tabId`. */
   remoteLiveTabsByTabId?: RemoteLiveTabsLookup;
   /** Known paired hosts (determines online status & display name for foreign localhost tabs). */
@@ -290,15 +287,9 @@ export function BrowserModeCanvas({
     },
     store,
   );
-  const themeBase = useMahoThemeBase(scheme);
   const activeSpace = useBrowserStore((snapshot) => snapshot.spaces[targetSpaceId], store);
-  const spaceColor = activeSpace?.color;
   const localMachineId = useBrowserStore((snapshot) => snapshot.localMachineId, store);
   const deviceNames = useBrowserStore((snapshot) => snapshot.deviceNames, store);
-  const paletteStyle = useMemo(
-    () => (spaceColor ? (spacePaletteStyle(spaceColor, scheme, themeBase) as CSSProperties) : undefined),
-    [scheme, spaceColor, themeBase],
-  );
   const isMac = isMacShortcutPlatform();
   const { overrides } = useShortcutOverrides();
   const { preset } = useShortcutPreset(isMac);
@@ -590,7 +581,6 @@ export function BrowserModeCanvas({
         aria-label="Browser"
         data-maho-space={targetSpaceId}
         data-maho-scheme={scheme}
-        style={paletteStyle}
         className="maho-canvas"
       >
         {banner}
@@ -611,11 +601,7 @@ export function BrowserModeCanvas({
                 {activeSpace?.name ? (
                   <div className="maho-canvas__empty-space" aria-hidden="true">
                     <span className="maho-canvas__empty-space-mark">
-                      {isSpaceIdentityIcon(activeSpace.icon) ? (
-                        <MahoSpaceIdentity icon={activeSpace.icon} />
-                      ) : (
-                        <span className="maho-canvas__empty-space-dot" />
-                      )}
+                      <MahoSpaceIdentity icon={activeSpace.icon} fallback="Globe" />
                     </span>
                     <span className="maho-canvas__empty-space-name">{activeSpace.name}</span>
                   </div>
@@ -693,7 +679,6 @@ export function BrowserModeCanvas({
       aria-label="Browser"
       data-maho-space={targetSpaceId}
       data-maho-scheme={scheme}
-      style={paletteStyle}
       className="maho-canvas"
     >
       {banner}

@@ -1411,6 +1411,75 @@ describe("RemoteDesktopPane remote cursor", () => {
     await waitFor(() => expect(revokeObjectURL).toHaveBeenCalledTimes(66));
   });
 
+  it("clears data-rd-cursor and revokes previous blob URLs across session end and reconnect", async () => {
+    const { createObjectURL, revokeObjectURL } = installObjectUrls();
+    let connects = 0;
+    invoke.mockImplementation(async (command: string) => {
+      if (command === "cmd_rd_connect") {
+        connects += 1;
+        return { rdSessionId: `rd-${connects}` };
+      }
+      return undefined;
+    });
+    const view = render(<RemoteDesktopPane hostId="host-1" label="Studio" visible />);
+    await waitFor(() => expect(remoteDesktopStore.getSession("host-1")?.rdSessionId).toBe("rd-1"));
+    const pane = screen.getByTestId("remote-desktop-pane");
+
+    act(() => channels[0].onmessage(cursorFrame({ shapeId: 7, rgba, width: 2, height: 2 })));
+    await waitFor(() => expect(pane.getAttribute("data-rd-cursor") ?? "").toContain("blob:cursor-1"));
+    expect(createObjectURL).toHaveBeenCalledTimes(1);
+
+    // Ending the session drops rdSessionId to null: cached blob URL is revoked and CSS cursor
+    // must be cleared instead of continuing to reference the revoked URL.
+    act(() => channels[0].onmessage(statusFrame("ended")));
+    await waitFor(() => expect(revokeObjectURL).toHaveBeenCalledWith("blob:cursor-1"));
+    await waitFor(() => expect(pane.getAttribute("data-rd-cursor")).toBeNull());
+
+    // Reconnecting starts a fresh session (rd-2) and applies a new blob URL cleanly.
+    fireEvent.click(screen.getByTestId("rd-reconnect-btn"));
+    await waitFor(() => expect(remoteDesktopStore.getSession("host-1")?.rdSessionId).toBe("rd-2"));
+    expect(pane.getAttribute("data-rd-cursor")).toBeNull();
+
+    act(() => channels[1].onmessage(cursorFrame({ shapeId: 7, rgba, width: 2, height: 2 })));
+    await waitFor(() => expect(pane.getAttribute("data-rd-cursor") ?? "").toContain("blob:cursor-2"));
+    expect(createObjectURL).toHaveBeenCalledTimes(2);
+
+    view.unmount();
+    await waitFor(() => expect(revokeObjectURL).toHaveBeenCalledWith("blob:cursor-2"));
+  });
+
+  it("preserves an early cursor shape arriving before cmd_rd_connect resolves", async () => {
+    const { createObjectURL, revokeObjectURL } = installObjectUrls();
+    let resolveConnect!: (value: { rdSessionId: string }) => void;
+    invoke.mockImplementation((command: string) => {
+      if (command === "cmd_rd_connect") {
+        return new Promise<{ rdSessionId: string }>((resolve) => {
+          resolveConnect = resolve;
+        });
+      }
+      return Promise.resolve(undefined);
+    });
+    const view = render(<RemoteDesktopPane hostId="host-1" label="Studio" visible />);
+    await waitFor(() => expect(channels.length).toBe(1));
+    const pane = screen.getByTestId("remote-desktop-pane");
+
+    // Cursor shape lands on the frame channel before cmd_rd_connect returns rdSessionId.
+    act(() => channels[0].onmessage(cursorFrame({ shapeId: 7, rgba, width: 2, height: 2 })));
+    await waitFor(() => expect(pane.getAttribute("data-rd-cursor") ?? "").toContain("blob:cursor-1"));
+
+    // Resolving rdSessionId (null -> "rd-1") must not revoke or wipe that initial shape.
+    await act(async () => {
+      resolveConnect({ rdSessionId: "rd-1" });
+    });
+    await waitFor(() => expect(remoteDesktopStore.getSession("host-1")?.rdSessionId).toBe("rd-1"));
+    expect(revokeObjectURL).not.toHaveBeenCalled();
+    expect(pane.getAttribute("data-rd-cursor") ?? "").toContain("blob:cursor-1");
+    expect(createObjectURL).toHaveBeenCalledTimes(1);
+
+    view.unmount();
+    await waitFor(() => expect(revokeObjectURL).toHaveBeenCalledWith("blob:cursor-1"));
+  });
+
   it("caches canvas getBoundingClientRect across high-frequency pointermove and invalidates on resize", async () => {
     const { canvas } = await connectPane();
     act(() => channels[0].onmessage(nativePresentedFrame(400, 400)));

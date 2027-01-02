@@ -141,6 +141,13 @@ pub(super) fn linux_shape(
     })
 }
 
+/// Upper bound on macOS `NSImage.size` logical cursor dimensions before
+/// rejecting as malformed. macOS Accessibility allows up to 4x pointer size
+/// (~160pt); dimensions above `MAX_CURSOR_DIMENSION` (128) scale down
+/// proportionally to fit the wire limit instead of disappearing.
+#[cfg(any(target_os = "macos", test))]
+const MAX_MAC_LOGICAL_DIMENSION: f64 = 512.0;
+
 #[cfg(any(target_os = "macos", test))]
 fn image_geometry(
     logical: (f64, f64),
@@ -149,19 +156,105 @@ fn image_geometry(
 ) -> Option<(u16, u16, u16, u16)> {
     if !logical.0.is_finite()
         || !logical.1.is_finite()
+        || !hotspot.0.is_finite()
+        || !hotspot.1.is_finite()
         || logical.0 <= 0.0
         || logical.1 <= 0.0
+        || logical.0 > MAX_MAC_LOGICAL_DIMENSION
+        || logical.1 > MAX_MAC_LOGICAL_DIMENSION
         || pixels.0 == 0
         || pixels.1 == 0
-        || pixels.0 > 128
-        || pixels.1 > 128
     {
         return None;
     }
-    let (width, height) = (pixels.0 as u16, pixels.1 as u16);
-    let x = (hotspot.0 * pixels.0 as f64 / logical.0).round().max(0.0) as u16;
-    let y = (hotspot.1 * pixels.1 as f64 / logical.1).round().max(0.0) as u16;
+    // `CursorShape` carries no scale factor and CSS `cursor: url(...)` renders
+    // PNG pixels 1:1 as CSS pixels. Target `NSImage.size` logical points so
+    // Retina cursors stay native size instead of 2x oversized, and scale down
+    // Accessibility-enlarged cursors proportionally when above the 128px cap.
+    let max_dim = f64::from(ferryx_rd_proto::MAX_CURSOR_DIMENSION);
+    let scale = (max_dim / logical.0.max(logical.1)).min(1.0);
+    let width = (logical.0 * scale).round().clamp(1.0, max_dim) as u16;
+    let height = (logical.1 * scale).round().clamp(1.0, max_dim) as u16;
+    let x = (hotspot.0 * f64::from(width) / logical.0).round().max(0.0) as u16;
+    let y = (hotspot.1 * f64::from(height) / logical.1).round().max(0.0) as u16;
     Some((width, height, x.min(width - 1), y.min(height - 1)))
+}
+
+/// Rasterizes a macOS `CGImage` into a top-to-bottom straight-alpha RGBA buffer
+/// of `(width, height)` pixels.
+///
+/// # Safety
+/// `image_ptr` must be null or a valid, live `CGImageRef` for the duration of
+/// the call.
+#[cfg(target_os = "macos")]
+unsafe fn rasterize_cg_image_rgba(
+    image_ptr: *const std::ffi::c_void,
+    width: u16,
+    height: u16,
+) -> Option<Vec<u8>> {
+    use core_graphics::geometry::{CGPoint, CGRect, CGSize};
+    use std::ffi::c_void;
+
+    // `CGInterpolationQuality::High` (`kCGInterpolationHigh`).
+    const CG_INTERPOLATION_HIGH: i32 = 3;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
+        fn CGColorSpaceRelease(space: *mut c_void);
+        fn CGBitmapContextCreate(
+            data: *mut c_void,
+            width: usize,
+            height: usize,
+            bits: usize,
+            stride: usize,
+            space: *mut c_void,
+            info: u32,
+        ) -> *mut c_void;
+        fn CGContextSetInterpolationQuality(context: *mut c_void, quality: i32);
+        fn CGContextDrawImage(context: *mut c_void, rect: CGRect, image: *const c_void);
+        fn CGContextRelease(context: *mut c_void);
+    }
+
+    if image_ptr.is_null() || width == 0 || height == 0 {
+        return None;
+    }
+    let mut rgba = vec![0; usize::from(width) * usize::from(height) * 4];
+    unsafe {
+        let space = CGColorSpaceCreateDeviceRGB();
+        if space.is_null() {
+            return None;
+        }
+        // Big endian byte order + premultiplied last produces [R, G, B, A] bytes.
+        // `CGBitmapContextCreate` lays out row 0 at the top of the image and
+        // `CGContextDrawImage` draws `CGImage` upright in Quartz space, so do not
+        // flip the CTM vertically.
+        let context = CGBitmapContextCreate(
+            rgba.as_mut_ptr().cast(),
+            width.into(),
+            height.into(),
+            8,
+            usize::from(width) * 4,
+            space,
+            (4 << 12) | 1,
+        );
+        CGColorSpaceRelease(space);
+        if context.is_null() {
+            return None;
+        }
+        CGContextSetInterpolationQuality(context, CG_INTERPOLATION_HIGH);
+        CGContextDrawImage(
+            context,
+            CGRect::new(
+                &CGPoint::new(0.0, 0.0),
+                &CGSize::new(width.into(), height.into()),
+            ),
+            image_ptr,
+        );
+        CGContextRelease(context);
+    }
+    straight_alpha(&mut rgba);
+    Some(rgba)
 }
 
 #[cfg(target_os = "macos")]
@@ -185,28 +278,12 @@ fn mac_cursor_seed() -> Option<i32> {
 
 #[cfg(target_os = "macos")]
 pub(super) fn mac_shape(cache: &mut ShapeCache) -> Option<(u32, Option<CursorShape>)> {
-    use core_graphics::geometry::CGRect;
     use objc2_app_kit::NSCursor;
     use std::ffi::c_void;
     #[link(name = "CoreGraphics", kind = "framework")]
     unsafe extern "C" {
-        fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
-        fn CGColorSpaceRelease(space: *mut c_void);
-        fn CGBitmapContextCreate(
-            data: *mut c_void,
-            width: usize,
-            height: usize,
-            bits: usize,
-            stride: usize,
-            space: *mut c_void,
-            info: u32,
-        ) -> *mut c_void;
         fn CGImageGetWidth(image: *const c_void) -> usize;
         fn CGImageGetHeight(image: *const c_void) -> usize;
-        fn CGContextDrawImage(context: *mut c_void, rect: CGRect, image: *const c_void);
-        fn CGContextTranslateCTM(context: *mut c_void, x: f64, y: f64);
-        fn CGContextScaleCTM(context: *mut c_void, x: f64, y: f64);
-        fn CGContextRelease(context: *mut c_void);
     }
     let seed = mac_cursor_seed();
     if let Some(cached) = cache.cached_for_seed(seed) {
@@ -233,6 +310,8 @@ pub(super) fn mac_shape(cache: &mut ShapeCache) -> Option<(u32, Option<CursorSha
             || !size.height.is_finite()
             || size.width <= 0.0
             || size.height <= 0.0
+            || size.width > MAX_MAC_LOGICAL_DIMENSION
+            || size.height > MAX_MAC_LOGICAL_DIMENSION
         {
             return None;
         }
@@ -240,44 +319,12 @@ pub(super) fn mac_shape(cache: &mut ShapeCache) -> Option<(u32, Option<CursorSha
         let image_ptr = (&*cg as *const objc2_core_graphics::CGImage).cast();
         let pixel_width = CGImageGetWidth(image_ptr);
         let pixel_height = CGImageGetHeight(image_ptr);
-        // Wire dimensions are physical pixels of the selected CGImage
-        // representation, not NSImage points. Hotspots use the same scale.
         let (width, height, hotspot_x, hotspot_y) = image_geometry(
             (size.width, size.height),
             (pixel_width, pixel_height),
             (hotspot.x, hotspot.y),
         )?;
-        let mut rgba = vec![0; usize::from(width) * usize::from(height) * 4];
-        let space = CGColorSpaceCreateDeviceRGB();
-        if space.is_null() {
-            return None;
-        }
-        // Big endian byte order + premultiplied last means RGBA bytes.
-        let context = CGBitmapContextCreate(
-            rgba.as_mut_ptr().cast(),
-            width.into(),
-            height.into(),
-            8,
-            usize::from(width) * 4,
-            space,
-            (4 << 12) | 1,
-        );
-        CGColorSpaceRelease(space);
-        if context.is_null() {
-            return None;
-        }
-        CGContextTranslateCTM(context, 0.0, f64::from(height));
-        CGContextScaleCTM(context, 1.0, -1.0);
-        CGContextDrawImage(
-            context,
-            CGRect::new(
-                &core_graphics::geometry::CGPoint::new(0.0, 0.0),
-                &core_graphics::geometry::CGSize::new(width.into(), height.into()),
-            ),
-            image_ptr,
-        );
-        CGContextRelease(context);
-        straight_alpha(&mut rgba);
+        let rgba = rasterize_cg_image_rgba(image_ptr, width, height)?;
         Some(cache.update(CursorShape {
             shape_id: 0,
             width,
@@ -700,17 +747,160 @@ mod tests {
     }
 
     #[test]
-    fn retina_image_dimensions_and_hotspots_share_pixel_scale() {
+    fn mac_image_geometry_uses_logical_points_and_scales_accessibility_cursors() {
+        // 2x Retina CGImage maps to logical point dimensions and hotspot.
         assert_eq!(
-            image_geometry((16.0, 24.0), (32, 48), (3.0, 5.0)),
-            Some((32, 48, 6, 10))
+            image_geometry((28.0, 40.0), (56, 80), (5.0, 5.0)),
+            Some((28, 40, 5, 5))
         );
+        // 1x non-Retina CGImage keeps identical dimensions and hotspot.
         assert_eq!(
             image_geometry((16.0, 24.0), (16, 24), (3.0, 5.0)),
             Some((16, 24, 3, 5))
         );
-        assert_eq!(image_geometry((16.0, 24.0), (129, 48), (3.0, 5.0)), None);
+        // Accessibility cursor whose 2x backing exceeds 128px still fits logically.
+        assert_eq!(
+            image_geometry((70.0, 100.0), (140, 200), (12.5, 12.5)),
+            Some((70, 100, 13, 13))
+        );
+        // Accessibility cursor whose logical size exceeds 128pt scales proportionally.
+        assert_eq!(
+            image_geometry((112.0, 160.0), (224, 320), (20.0, 20.0)),
+            Some((90, 128, 16, 16))
+        );
+        // Out-of-bounds and negative hotspots clamp into valid CursorShape coordinates.
+        assert_eq!(
+            image_geometry((28.0, 40.0), (56, 80), (-3.0, 50.0)),
+            Some((28, 40, 0, 39))
+        );
+        // Invalid, zero, non-finite, or absurdly large dimensions are rejected.
         assert_eq!(image_geometry((0.0, 24.0), (32, 48), (3.0, 5.0)), None);
+        assert_eq!(image_geometry((28.0, 40.0), (0, 80), (5.0, 5.0)), None);
+        assert_eq!(
+            image_geometry((28.0, 40.0), (56, 80), (f64::NAN, 5.0)),
+            None
+        );
+        assert_eq!(image_geometry((513.0, 40.0), (513, 40), (5.0, 5.0)), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_rasterize_preserves_top_down_orientation_and_downscales_retina() {
+        use std::ffi::c_void;
+
+        #[link(name = "CoreGraphics", kind = "framework")]
+        unsafe extern "C" {
+            fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
+            fn CGColorSpaceRelease(space: *mut c_void);
+            fn CGBitmapContextCreate(
+                data: *mut c_void,
+                width: usize,
+                height: usize,
+                bits: usize,
+                stride: usize,
+                space: *mut c_void,
+                info: u32,
+            ) -> *mut c_void;
+            fn CGBitmapContextGetData(context: *mut c_void) -> *mut c_void;
+            fn CGBitmapContextGetBytesPerRow(context: *mut c_void) -> usize;
+            fn CGBitmapContextCreateImage(context: *mut c_void) -> *mut c_void;
+            fn CGContextRelease(context: *mut c_void);
+            fn CGImageRelease(image: *mut c_void);
+        }
+
+        // # Safety: returns an owned `CGImageRef` that the caller must release
+        // with `CGImageRelease`.
+        unsafe fn make_cg_image(width: usize, height: usize, rgba: &[u8]) -> *mut c_void {
+            let row_bytes = width * 4;
+            assert_eq!(rgba.len(), row_bytes * height);
+            unsafe {
+                let space = CGColorSpaceCreateDeviceRGB();
+                assert!(!space.is_null());
+                // Pass NULL so CoreGraphics owns the backing buffer independently of `rgba`.
+                let ctx = CGBitmapContextCreate(
+                    std::ptr::null_mut(),
+                    width,
+                    height,
+                    8,
+                    0,
+                    space,
+                    (4 << 12) | 1,
+                );
+                CGColorSpaceRelease(space);
+                assert!(!ctx.is_null());
+                let dst = CGBitmapContextGetData(ctx).cast::<u8>();
+                let stride = CGBitmapContextGetBytesPerRow(ctx);
+                assert!(!dst.is_null());
+                assert!(stride >= row_bytes);
+                for row in 0..height {
+                    std::ptr::copy_nonoverlapping(
+                        rgba.as_ptr().add(row * row_bytes),
+                        dst.add(row * stride),
+                        row_bytes,
+                    );
+                }
+                let image = CGBitmapContextCreateImage(ctx);
+                CGContextRelease(ctx);
+                assert!(!image.is_null());
+                image
+            }
+        }
+
+        // 0) Null image pointers and zero target dimensions fail closed.
+        unsafe {
+            assert_eq!(rasterize_cg_image_rgba(std::ptr::null(), 2, 2), None);
+        }
+
+        // 1) 1:1 rasterization must preserve top-to-bottom RGBA row order (no Y flip)
+        // and unpremultiply semi-transparent pixels into straight alpha.
+        let src_2x2_premul: [u8; 16] = [
+            // Row 0 (top): opaque red, premultiplied 50%-alpha orange-brown
+            255, 0, 0, 255, 64, 32, 0, 128, // Row 1 (bottom): opaque blue, opaque white
+            0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        let expected_2x2_straight: [u8; 16] = [
+            255, 0, 0, 255, 128, 64, 0, 128, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        unsafe {
+            let img = make_cg_image(2, 2, &src_2x2_premul);
+            assert_eq!(rasterize_cg_image_rgba(img, 0, 2), None);
+            assert_eq!(rasterize_cg_image_rgba(img, 2, 0), None);
+            let out = rasterize_cg_image_rgba(img, 2, 2).expect("rasterized 2x2 image");
+            CGImageRelease(img);
+            assert_eq!(out, expected_2x2_straight);
+        }
+
+        // 2) 2x Retina source (4x4: top two rows red, bottom two rows blue)
+        // downscaled into 2x2 logical points must keep top row red and bottom row blue.
+        let mut src_4x4 = Vec::with_capacity(4 * 4 * 4);
+        for row in 0..4 {
+            let px: [u8; 4] = if row < 2 {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            };
+            for _ in 0..4 {
+                src_4x4.extend_from_slice(&px);
+            }
+        }
+        unsafe {
+            let img = make_cg_image(4, 4, &src_4x4);
+            let out = rasterize_cg_image_rgba(img, 2, 2).expect("downscaled 4x4 -> 2x2");
+            CGImageRelease(img);
+            assert_eq!(out.len(), 2 * 2 * 4);
+            for top_px in out[..8].chunks_exact(4) {
+                assert!(
+                    top_px[0] > 200 && top_px[2] < 50 && top_px[3] == 255,
+                    "{top_px:?}"
+                );
+            }
+            for bot_px in out[8..].chunks_exact(4) {
+                assert!(
+                    bot_px[2] > 200 && bot_px[0] < 50 && bot_px[3] == 255,
+                    "{bot_px:?}"
+                );
+            }
+        }
     }
 
     #[test]

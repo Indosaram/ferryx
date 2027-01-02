@@ -10,11 +10,11 @@ These terms govern your use of the Ferryx desktop application, the `ferryx.dev` 
 
 ## The software license
 
-Ferryx is source-available under the [Ferryx License 1.0](https://github.com/Indosaram/ferryx/blob/main/LICENSE). What you may do with the desktop application is decided by that license, not by this page. The [License FAQ](/docs/license/) maps common situations to the deciding clause and quotes the license text.
+Ferryx is open source under the [MIT License](https://github.com/Indosaram/ferryx/blob/main/LICENSE). What you may do with the software is decided by that license, not by this page. The [License FAQ](/docs/license/) summarizes common situations and historical releases.
 
-- Personal, non-commercial, and small-company use is free under the license.
-- Some uses on behalf of larger companies require a Team plan, as described in the license.
-- The license text is the only binding version. Earlier releases remain under the license they shipped with.
+- Personal, commercial, and enterprise use of the desktop app, CLI, mobile app, and self-hosted relay is free under the MIT License for organizations of any size.
+- The MIT License covers source code only; the Ferryx name, logo, and official hosted service branding (`ferryx.dev` and `relay.ferryx.dev`) are covered separately by [`TRADEMARK.md`](https://github.com/Indosaram/ferryx/blob/main/TRADEMARK.md).
+- The `LICENSE` file is the binding text for current releases. Earlier releases remain under the license they shipped with.
 
 ## The hosted relay and account service
 

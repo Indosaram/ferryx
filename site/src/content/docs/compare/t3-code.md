@@ -1,39 +1,40 @@
 ---
 title: "Ferryx vs T3 Code: Terminal Workspace or Agent Control Plane"
-description: T3 Code is an MIT-licensed control plane for coding agents with desktop, web and phone clients. Compare it with Ferryx on architecture, worktrees and remote access.
+description: T3 Code is an MIT control plane for coding agents with desktop, web and phone apps. Compare it with Ferryx on terminals, worktrees and remote access.
 draft: false
 ---
 
-[T3 Code](https://github.com/pingdotgg/t3code) is the open-source control plane for coding agents from T3 Tools: it runs the agents on your machine, gives them one chat interface, and lets you approve the next step from your phone. The source is MIT-licensed, with a separate trademark policy. [Ferryx](https://github.com/Indosaram/ferryx) is a source-available desktop terminal workspace where each agent runs in its own terminal pane, optionally in its own git worktree.
+[T3 Code](https://github.com/pingdotgg/t3code) is the open-source control plane for coding agents from T3 Tools: it runs agents on your machine through structured provider protocols, gives them one chat interface with per-turn git checkpoints, and lets you review diffs and approve steps from your phone or browser. The source is MIT-licensed, with a separate trademark policy. [Ferryx](https://github.com/Indosaram/ferryx) is an MIT-licensed desktop terminal workspace where each agent runs in its own native GPU terminal pane, optionally in a managed git worktree.
 
-Facts as of 2026-12-08: checked on 2026-12-08 against the T3 Code [README](https://github.com/pingdotgg/t3code), its [source control](https://github.com/pingdotgg/t3code/blob/main/docs/user/source-control.md) and [remote access](https://github.com/pingdotgg/t3code/blob/main/docs/user/remote-access.md) docs, the desktop [package.json](https://github.com/pingdotgg/t3code/blob/main/apps/desktop/package.json) and release [v0.1.15](https://github.com/pingdotgg/t3code/releases/tag/v0.1.15) (2026-12-08). Ferryx facts are from [v2026.1203.1](https://github.com/Indosaram/ferryx/releases/latest) and the [product facts](/docs/facts/) page. Anything marked "not stated by the project" was not found in the project's own site, repository or release notes on that day.
+Facts as of 2027-01-02: checked on 2027-01-02 against the T3 Code [README](https://github.com/pingdotgg/t3code), its [source control](https://github.com/pingdotgg/t3code/blob/main/docs/user/source-control.md) and [remote access](https://github.com/pingdotgg/t3code/blob/main/docs/user/remote-access.md) docs, stable release [v0.1.18](https://github.com/pingdotgg/t3code/releases/tag/v0.1.18) (2026-12-26), and early-January `v0.1.19-nightly` builds ([releases](https://github.com/pingdotgg/t3code/releases)). Ferryx facts are from [v2026.1229.1](https://github.com/Indosaram/ferryx/releases/tag/v2026.1229.1) and the [product facts](/docs/facts/) page. Anything marked "not stated by the project" was not found in the project's own site, repository or release notes on that day.
 
 ## Availability at a glance
 
 | | Ferryx | T3 Code |
 | :--- | :--- | :--- |
-| Platforms | macOS arm64 DMG, Windows x64 (Microsoft Store or installer), Linux AppImage and .deb, headless `ferryx-cli` on Linux | macOS, Windows and Linux desktop; a `t3` CLI; web app; iOS and Android apps ([README](https://github.com/pingdotgg/t3code)) |
-| Shell | Tauri v2 with the OS webview; terminals parsed by libghostty-vt and drawn by WGPU | Electron desktop app (`electron` 44.10.1 in [package.json](https://github.com/pingdotgg/t3code/blob/main/apps/desktop/package.json)) |
-| Agents | Any CLI agent; status detection ships for <!-- agents:count -->16<!-- /agents:count --> | Claude Code, Codex, OpenCode, Grok Build, Antigravity, Kiro, Pi, Muse Code, fx and any ACP agent ([README](https://github.com/pingdotgg/t3code)) |
-| Worktrees | Managed worktrees at `.ferryx-worktrees/<workspace-id>/<slug>`, jailed to the repository root | Each thread can work in its own worktree ([README](https://github.com/pingdotgg/t3code)); naming not stated by the project |
-| Remote and mobile | Authenticated mobile app; relay traffic end-to-end encrypted, plaintext refused by default | LAN, Tailscale or the account-based T3 Connect relay ([remote access](https://github.com/pingdotgg/t3code/blob/main/docs/user/remote-access.md)); end-to-end encryption on T3 Connect is not stated by the project |
-| License | Ferryx License, source-available; free for individuals and companies under 50 people and USD 5M revenue | MIT for source code; trademarks not included ([README](https://github.com/pingdotgg/t3code)) |
+| Platforms | macOS arm64 DMG, Windows x64 (Microsoft Store or installer), Linux AppImage and `.deb`, headless `ferryx-cli`, Tauri mobile (store pending) | macOS, Windows and Linux desktop; `t3` CLI; web app; published iOS and Android apps ([README](https://github.com/pingdotgg/t3code)) |
+| Shell & terminal | Tauri v2 UI shell; native `libghostty-vt` FFI + WGPU desktop terminal; on-demand Chromium (CEF) browser tabs | Electron desktop app with `node-pty` and `libghostty-vt` in WebAssembly ([README](https://github.com/pingdotgg/t3code)) |
+| Agents | Any CLI agent in PTYs (status detection for <!-- agents:count -->16<!-- /agents:count -->, OSC 7501); hidden-pane `PaneHost` supervisor across macOS, Linux, and Windows | Claude Code, Codex, native GitHub Copilot, OpenCode, Grok Build, Antigravity, Kiro, Pi, Muse Code, fx and ACP agents; parallel subagents & on-demand MCP ([README](https://github.com/pingdotgg/t3code), [v0.1.18](https://github.com/pingdotgg/t3code/releases/tag/v0.1.18)) |
+| Worktrees & checkpoints | Managed worktrees at `.ferryx-worktrees/<workspace-id>/<slug>`, jailed to repo root; checkpoint backend (`refs/ferryx/checkpoints/*`, UI pending) | Per-thread git worktrees plus per-turn hidden git checkpoints (`refs/t3/checkpoints/`) with restore ([source control](https://github.com/pingdotgg/t3code/blob/main/docs/user/source-control.md)) |
+| Git & PR flow | No built-in diff viewer or Git commit/push UI on desktop or phone (removed Dec 2026); read-only PR/CI badges and unified file previews | Full review-to-PR flow (`@pierre/diffs`), multi-forge PR creation, and watched PR auto-wake ([source control](https://github.com/pingdotgg/t3code/blob/main/docs/user/source-control.md), [releases](https://github.com/pingdotgg/t3code/releases)) |
+| Remote & mobile | End-to-end encrypted Noise IK relay (self-hostable) + P2P QUIC; Tauri mobile with native APNs/FCM + Sealed Push + Live Activities (store pending) | LAN, Tailscale or account-based T3 Connect relay with APNs push and published mobile/web apps ([remote access](https://github.com/pingdotgg/t3code/blob/main/docs/user/remote-access.md)); end-to-end encryption on T3 Connect is not stated by the project |
+| License & telemetry | MIT License (OSI open source; trademarks in `TRADEMARK.md`); zero third-party telemetry | MIT for source code (trademarks excluded); PostHog telemetry on by default with env opt-out ([README](https://github.com/pingdotgg/t3code)) |
 
 ## Where the two actually differ
 
-**Threads or terminals.** T3 Code turns each agent into a chat thread: you can change models mid-thread and have Claude hand a task to Codex. Ferryx keeps each agent's own terminal UI in a pane and detects its status from the output.
+**Threads or terminals.** T3 Code turns each agent into a structured chat thread: you can switch models mid-thread, run parallel subagents, hand groups of threads across linked machines, and auto-resume when a usage limit resets. Ferryx keeps user panes on each agent's own real terminal UI rendered with native `libghostty-vt` and WGPU (with a Chat View overlay and OSC 7501 status), while running autonomous supervisor workflows in hidden daemon panes (`PaneHost`).
 
-**Git workflow.** T3 Code carries a thread from worktree through reviewing the diff to commit, push and pull request inside the app, across several forges. Ferryx's focus is isolating each agent in a managed worktree with its own terminal. From the next release after v2026.1214.3, the Ferryx desktop app has no diff view or commit buttons: you read an agent's changes in your editor or with `git diff`. The phone client keeps commit, push, land, pull request creation and squash merge for a worktree, each behind a confirmation sheet, without showing the diff.
+**Git workflow and checkpoints.** T3 Code carries a thread from per-turn git checkpoints through diff review to commit, push, and pull request across multiple forges. Ferryx removed its desktop diff/Git write controls (December 15) and phone Git client (December 29) so diffs and commits stay in your editor or CLI; its GC-safe `refs/ferryx/checkpoints/*` backend is implemented in Rust without UI wiring yet.
 
-**Remote.** T3 Code connects over your local network, Tailscale, or T3 Connect, which links devices through an account without port forwarding. Ferryx's remote client goes through an end-to-end encrypted relay or a direct QUIC path between paired machines.
+**Remote, security, and surrounding surfaces.** T3 Code ships published iOS, Android, and web clients out of the box. Ferryx's mobile companion has native APNs/FCM Sealed Push, Live Activities, and CarPlay in source but is not yet published on app stores (and retired its web client on December 24). Around the terminal, Ferryx adds an end-to-end encrypted self-hostable relay + P2P QUIC, zero telemetry, a zero-read Agent Vault (`ferryx-vault`), embedded Chromium (CEF) browser control, and cross-platform remote desktop/computer use (`ferryx-rd`).
 
 ## What T3 Code does better
 
-T3 Code ships native iOS and Android apps, a web client, one-button pull requests, MCP for outside agents, and a broad agent list. Its MIT license is OSI open source, which the Ferryx License is not.
+T3 Code ships published iOS and Android apps, a web client, per-turn git checkpoint restore in the UI, one-button multi-forge pull requests with diff review, watched-PR auto-wake, usage-limit auto-resume, parallel subagent threads, backed by a large community (both tools are MIT-licensed).
 
 ## When T3 Code is the better choice
 
-Choose T3 Code if you want agents as chat threads with a full review-to-pull-request flow and native phone apps. Ferryx fits better when you want each agent's real terminal UI, a desktop app without a bundled Chromium, and sessions owned by a background daemon.
+Choose T3 Code if you want agents as structured chat threads with per-turn rollback, built-in diff review to PR merge, and ready-to-install phone and web apps . Choose Ferryx when you want each agent's real GPU-rendered terminal UI, daemon-to-daemon upgrade handovers, zero telemetry, an end-to-end encrypted self-hostable relay, a zero-read Agent Vault, or cross-platform remote desktop and computer use.
 
 ## Where to read next
 

@@ -307,6 +307,10 @@ pub const PASTE_UNKNOWN_CODE: &str = "PASTE_UNKNOWN";
 /// so a client can tell such a failure from an older daemon's untyped "malformed request" reply.
 pub const AGENT_INTEGRATION_ERROR_CODE: &str = "AGENT_INTEGRATION_FAILED";
 
+/// Error code a daemon that knows the scrollback persistence requests puts on failures, so clients
+/// can distinguish persistence errors from an older daemon's untyped malformed-request reply.
+pub const SCROLLBACK_PERSISTENCE_ERROR_CODE: &str = "SCROLLBACK_PERSISTENCE_FAILED";
+
 pub const LOCAL_SPLIT_VALIDITY_MS: u64 = 600_000;
 
 pub const ATTEMPT_TOTAL_BUDGET_MS: u64 = 15_000;
@@ -1579,6 +1583,9 @@ pub struct AgentStateReportLine {
     /// The agent says its turn just ended in an error. Absent from older hooks.
     #[serde(default)]
     pub turn_failed: bool,
+    /// The agent says a new turn just started (e.g. `UserPromptSubmit`). Absent from older hooks.
+    #[serde(default)]
+    pub turn_started: bool,
     /// Every permission request the agent holds open now. Absent from reporters that do not say.
     #[serde(default, deserialize_with = "deserialize_lenient_option")]
     pub permissions: Option<Vec<ferryx_remote_chat::types::PendingPermission>>,

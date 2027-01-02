@@ -2,15 +2,15 @@
 
 Thanks for helping. Before you open a pull request:
 
-1. **Sign the CLA.** Every contributor signs the [Contributor License Agreement](CLA.md) once. When
-   you open your first pull request, a bot asks you to comment
-   `I have read the CLA Document and I hereby sign the CLA`. The pull request cannot be merged until
-   you do. The CLA lets the maintainer change Ferryx's license in the future, including to
-   commercial terms; you keep the copyright in your work.
+1. **Licensing (MIT inbound = outbound).** Ferryx is open source under the OSI-approved
+   [MIT License](LICENSE). Going forward, contributions are accepted under the MIT License
+   (inbound = outbound) and no separate CLA signature is required; see [`CLA.md`](CLA.md) for the
+   historical CLA notice and [`TRADEMARK.md`](TRADEMARK.md) for brand guidelines.
 2. **Read `AGENTS.md`.** It lists the project conventions and the patterns that are not accepted.
 3. **Describe the user-visible result** in the pull request and how you checked it.
 
-Ferryx is source-available under the license in [`LICENSE`](LICENSE). It is not OSI open source.
+Ferryx is open source under the [MIT License](LICENSE). Branding and official hosted service marks
+are covered separately in [`TRADEMARK.md`](TRADEMARK.md).
 
 ## Build prerequisites
 
@@ -70,5 +70,6 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib
 BASE_URL=/ bun run --cwd site build
 ```
 
-Contributions are accepted under the [Ferryx License](LICENSE) and require the
-[Contributor License Agreement](CLA.md) described above.
+Contributions are accepted under the [MIT License](LICENSE) (inbound = outbound). See
+[`CLA.md`](CLA.md) for the historical CLA notice and [`TRADEMARK.md`](TRADEMARK.md) for trademark
+guidelines.

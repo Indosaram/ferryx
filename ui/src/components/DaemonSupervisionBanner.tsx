@@ -67,6 +67,7 @@ export function DaemonSupervisionBanner({ refreshKey }: DaemonSupervisionBannerP
       <div
         role="alert"
         data-testid="daemon-supervision-banner"
+        style={{ paddingLeft: "calc(1rem + var(--workspace-traffic-light-clearance, 0px))" }}
         className="flex items-start gap-2 bg-destructive px-4 py-2 text-[12px] font-medium text-destructive-foreground"
       >
         <AlertTriangle aria-hidden="true" className="mt-0.5 size-3.5 shrink-0" />
@@ -91,6 +92,7 @@ export function DaemonSupervisionBanner({ refreshKey }: DaemonSupervisionBannerP
       <div
         role="status"
         data-testid="daemon-deferred-update-banner"
+        style={{ paddingLeft: "calc(1rem + var(--workspace-traffic-light-clearance, 0px))" }}
         className="flex items-center gap-2 border-b border-border bg-card px-4 py-2 text-[12px] font-medium text-foreground"
       >
         <Clock aria-hidden="true" className="size-3.5 shrink-0 text-status-warning" />

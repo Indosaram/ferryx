@@ -386,6 +386,7 @@ function SettingsDialogBody({ onClose, initialSection, initialAnchor, hasActiveW
               shell={localSettings.shell}
               scrollback={localSettings.scrollback}
               scrollbackCompression={settings.scrollbackCompression}
+              persistScrollbackAcrossReboots={settings.persistScrollbackAcrossReboots}
               source={terminalSource}
               sourcePath={nativePreferences.sourcePath}
               onFontFamily={(fontFamily) => updateSettings({ fontFamily })}
@@ -394,6 +395,9 @@ function SettingsDialogBody({ onClose, initialSection, initialAnchor, hasActiveW
               onShell={(shell) => updateSettings({ shell })}
               onScrollback={(scrollback) => updateSettings({ scrollback })}
               onScrollbackCompression={(scrollbackCompression) => updateSettings({ scrollbackCompression })}
+              onPersistScrollbackAcrossReboots={(persistScrollbackAcrossReboots) =>
+                updateSettings({ persistScrollbackAcrossReboots })
+              }
               onUseImported={() => {
                 updateSettings({
                   fontFamily: null,

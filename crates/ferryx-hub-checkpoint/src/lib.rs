@@ -15,3 +15,4 @@ pub(crate) use ferryx_hub_engine::{cron_pin, goals, lanes, schedule, supervisor}
 pub mod adoption;
 pub mod checkpoint;
 pub mod checkpoint_import;
+pub mod group_handoff;

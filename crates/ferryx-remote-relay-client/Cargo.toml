@@ -13,12 +13,15 @@ default = []
 test-support = ["ferryx-remote-core/test-support"]
 
 [dependencies]
+async-trait = "0.1"
 # Same versions and features src-tauri already resolves.
 ferryx-daemon-client = { path = "../ferryx-daemon-client" }
 ferryx-foundation = { path = "../ferryx-foundation" }
 ferryx-paired-host = { path = "../ferryx-paired-host" }
 ferryx-paired-host-runtime = { path = "../ferryx-paired-host-runtime" }
 ferryx-remote-core = { path = "../ferryx-remote-core" }
+# Carries sealed phone alerts to the relay.
+ferryx-remote-push = { path = "../ferryx-remote-push" }
 anyhow = "1.0"
 futures-util = "0.3"
 parking_lot = "0.12"
@@ -30,6 +33,7 @@ thiserror = "2.0"
 tokio = { version = "1.53", features = ["full"] }
 tokio-tungstenite = { version = "0.29.0", features = ["rustls-tls-webpki-roots"] }
 tracing = "0.1"
+uuid = { version = "1.26", features = ["v4", "serde"] }
 
 [dev-dependencies]
 base64 = "0.23"
@@ -38,4 +42,3 @@ ferryx-remote-core = { path = "../ferryx-remote-core", features = ["test-support
 tempfile = "3.17"
 tokio = { version = "1.53", features = ["test-util"] }
 tracing-subscriber = "0.3"
-uuid = { version = "1.26", features = ["v4", "serde"] }

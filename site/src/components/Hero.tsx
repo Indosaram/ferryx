@@ -23,7 +23,7 @@ export function Hero({ basePath, locale }: { readonly basePath: string; readonly
           </div>
           <p className="mt-1 text-[13px] leading-relaxed text-ink-soft">
             {locale.hero.license}{" "}
-            <a href={`${GITHUB_REPO_URL}/blob/main/LICENSE`} target="_blank" rel="noreferrer" className={metaLink}>Ferryx License</a>
+            <a href={`${GITHUB_REPO_URL}/blob/main/LICENSE`} target="_blank" rel="noreferrer" className={metaLink}>MIT License</a>
             {" · "}
             <a href={`${basePath}docs/facts/`} className={metaLink}>{locale.hero.facts}</a>
           </p>

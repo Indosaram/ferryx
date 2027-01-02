@@ -38,7 +38,7 @@ export const SETTINGS_NAV_GROUPS: readonly SettingsNavGroupMeta[] = [
     heading: "Agents",
     items: [
       { id: "chat", label: "Chat", group: "Agents", iconClass: "bg-status-working", sub: "Tool calls, math", keywords: "chat display tool calls math screen reader" },
-      { id: "agents", label: "Agents", group: "Agents", iconClass: "bg-primary", sub: "Defaults and installs", keywords: "agents cli codex claude default supervisor" },
+      { id: "agents", label: "Agents", group: "Agents", iconClass: "bg-primary", sub: "Defaults and installs", keywords: "agents cli codex claude default supervisor usage limit auto-resume reset" },
       { id: "voice", label: "Voice", group: "Agents", iconClass: "bg-status-warning", sub: "Dictation provider", keywords: "voice dictation speech api key realtime" },
     ],
   },

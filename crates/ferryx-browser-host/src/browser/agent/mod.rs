@@ -2,10 +2,6 @@
 
 pub mod authority;
 pub use ferryx_browser::browser::agent::catalog;
-#[cfg(all(
-    feature = "desktop",
-    any(target_os = "windows", target_os = "macos", target_os = "linux")
-))]
 pub mod cdp;
 #[cfg(all(
     feature = "desktop",
@@ -23,6 +19,7 @@ pub mod client;
     any(target_os = "windows", target_os = "macos", target_os = "linux")
 ))]
 pub mod daemon_host;
+pub mod external_chrome;
 #[cfg(all(
     any(test, feature = "test-support"),
     feature = "desktop",

@@ -1064,3 +1064,48 @@ async fn probe_slot_liveness_targets_only_matching_live_slot() {
     ));
     server_task.abort();
 }
+
+#[tokio::test]
+async fn active_path_in_lane_and_is_direct_live_cover_bulk_lane() {
+    let host_id = "host-bulk-lane-direct-live-test";
+    evict_host(host_id);
+    let key = MuxKey {
+        host_id: host_id.to_owned(),
+        generation: 1,
+    };
+
+    let (bulk_mux, srv) = make_mux_pair().await;
+    let opened = open_lane_channel_with(MuxLane::Bulk, key, move || async move {
+        Ok((bulk_mux, AttachPath::Direct.into()))
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        opened,
+        OpenChannelOutcome::Stream {
+            path: AttachPath::Direct,
+            ..
+        }
+    ));
+
+    assert_eq!(active_path(host_id), None);
+    assert_eq!(
+        active_path_in_lane(MuxLane::Interactive, host_id),
+        None,
+        "interactive lane has no live mux"
+    );
+    assert_eq!(
+        active_path_in_lane(MuxLane::Bulk, host_id),
+        Some(AttachPath::Direct),
+        "bulk lane reports its own Direct path"
+    );
+    assert!(
+        is_direct_live(host_id),
+        "a live Direct bulk mux must count as a live direct link"
+    );
+
+    evict_host(host_id);
+    assert_eq!(active_path_in_lane(MuxLane::Bulk, host_id), None);
+    assert!(!is_direct_live(host_id));
+    srv.abort();
+}

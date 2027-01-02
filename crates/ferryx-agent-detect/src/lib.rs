@@ -5,6 +5,7 @@ pub mod matcher;
 pub mod owner;
 pub mod region;
 pub mod registry;
+pub mod usage_limit;
 
 pub use adapter::{
     provider_adapter, refuse_unless_rollback, refuse_unless_rollback_for, shipped_adapters,
@@ -18,6 +19,10 @@ pub use manifest::{
 pub use matcher::{CompiledMatcherNode, MatcherError, MatcherNode};
 pub use owner::{classify_agent_process, owner_proof, Classified, OwnerProof, ProcessTreeIndex};
 pub use region::{Region, RegionError, RegionView, ScreenInput};
+pub use usage_limit::{
+    detect_usage_limit, detect_usage_limit_in_screen, parse_reset_hint, strip_ansi,
+    ParsedResetHint, UsageLimitDetection, UsageLimitKind, UsageLimitProvider,
+};
 
 /// Identities a shared runtime reports for itself rather than for the agent running on top of it.
 ///

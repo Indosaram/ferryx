@@ -191,6 +191,15 @@ jobs:
       - name: Test notification boundary policy gate
         run: bun test scripts/check-notification-boundaries.test.mjs scripts/check-notification-boundaries.regression.test.mjs
 
+      - name: Verify documentation source anchors
+        run: bun scripts/verify-source-anchors.mjs
+
+      - name: Test documentation source anchor verifier
+        run: bun test scripts/verify-source-anchors.test.mjs
+
+      - name: Verify compare page source citations
+        run: bun scripts/check-compare-sources.mjs site/src/content/docs/compare/*.md
+
       - name: Test mobile native patch scripts
         run: bun test mobile/scripts/patches.test.mjs
 
@@ -534,6 +543,12 @@ jobs:
 
       - name: Test Landing Site
         run: bun test --cwd site
+
+      - name: Verify documentation source anchors
+        run: bun scripts/verify-source-anchors.mjs
+
+      - name: Verify compare page source citations
+        run: bun scripts/check-compare-sources.mjs site/src/content/docs/compare/*.md
 
       # These packaging and release script tests were previously never executed in CI. The
       # suite spawns real child processes, so it needs a per-test bound and a step bound: on

@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { AlertCircle, ChevronDown, ChevronRight, Trash2 } from "lucide-react";
 import { MACHINE_STATUS_EXPLANATIONS } from "../../../lib/machineStatus";
+import { useAutoForwardLocalhost } from "../../../lib/remoteLocalhostForward";
 import type { SshAuthMethod, SshHost, SshRemoteEnvironment, SshTargetSummary } from "../../../lib/sshHosts";
 import type { HostFormData } from "../AddMachineModal";
 import { applySshTarget, hostnamePasteHandler, SshCommandField } from "./SshCommandField";
@@ -84,6 +85,7 @@ export interface RepairFeedback {
 function PairedDetails(props: PairedDetailsProps) {
   const { host, busy, nativeReady } = props;
   const status = usePairedRowStatus(props);
+  const [autoForwardLocalhost, setAutoForwardLocalhost] = useAutoForwardLocalhost(host.hostId);
   const name = host.name;
   const displayName = pairedDisplayName(host);
   return (
@@ -101,6 +103,21 @@ function PairedDetails(props: PairedDetailsProps) {
         <Field label="Access status" value={host.authStatus} />
         {props.lastSeenAt ? <Field label="Last seen" value={formatLastSeen(props.lastSeenAt)} /> : null}
       </dl>
+      <label className="flex cursor-pointer items-start gap-2 rounded border border-border/60 bg-accent/15 p-2.5 text-[12px]">
+        <input
+          type="checkbox"
+          data-testid={`auto-forward-localhost-${host.hostId}`}
+          checked={autoForwardLocalhost}
+          onChange={(event) => setAutoForwardLocalhost(event.currentTarget.checked)}
+          className="mt-0.5 size-3.5 accent-foreground"
+        />
+        <span>
+          <span className="font-medium text-foreground">Auto-forward remote localhost links</span>
+          <span className="block text-[11px] text-muted-foreground">
+            Click localhost URLs in terminals on this host to open via an ephemeral local port forward in a split CEF tab.
+          </span>
+        </span>
+      </label>
       <div className="flex flex-wrap gap-2">
         <Button type="button" variant="outline" size="sm" aria-label={`Check capabilities for ${name}`} disabled={busy || !host.generation || !nativeReady} onClick={props.onCheck}>
           Check connection
@@ -380,8 +397,30 @@ function SshDetails(props: SshDetailsProps) {
           onCancel={props.onCancelDelete}
         />
       ) : null}
+      <SshAutoForwardLocalhostToggle hostId={host.id} />
       {props.tunnels ? <SshTunnelsEditor host={host} busy={busy} {...props.tunnels} /> : null}
     </div>
+  );
+}
+
+function SshAutoForwardLocalhostToggle({ hostId }: { hostId: string }) {
+  const [enabled, setEnabled] = useAutoForwardLocalhost(hostId);
+  return (
+    <label className="flex cursor-pointer items-start gap-2 rounded border border-border/60 bg-accent/15 p-2.5 text-[12px]">
+      <input
+        type="checkbox"
+        data-testid={`auto-forward-localhost-${hostId}`}
+        checked={enabled}
+        onChange={(event) => setEnabled(event.currentTarget.checked)}
+        className="mt-0.5 size-3.5 accent-foreground"
+      />
+      <span>
+        <span className="font-medium text-foreground">Auto-forward remote localhost links</span>
+        <span className="block text-[11px] text-muted-foreground">
+          Click localhost URLs in terminals on this host to open via an ephemeral local port forward in a split CEF tab.
+        </span>
+      </span>
+    </label>
   );
 }
 

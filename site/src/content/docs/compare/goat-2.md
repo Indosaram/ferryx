@@ -4,38 +4,36 @@ description: GOAT 2 is a bot-first agent development environment with a Rust hos
 draft: false
 ---
 
-[GOAT 2](https://github.com/goat-si/goat) is a bot-first agent development environment (ADE): long-lived bots sit in the foreground with worker threads beneath them, driven by a standalone Rust host and linked across machines by an encrypted mesh called Pen 2. It is MIT-licensed and currently ships nightly builds only. [Ferryx](https://github.com/Indosaram/ferryx) is a source-available desktop terminal workspace where each agent runs in a real terminal pane, optionally in its own git worktree.
+[GOAT 2](https://github.com/goat-si/goat) is an MIT-licensed, bot-first agent development environment (ADE): long-lived bots sit in the foreground with delegated worker threads beneath them, driven by a standalone Rust host and linked across machines by the encrypted Pen 2 mesh. Having graduated from nightly-only previews to `v0.1.6` stable tags (plus a native Android beta), it approaches orchestration from threads rather than terminal panes. [Ferryx](https://github.com/Indosaram/ferryx) is an MIT-licensed desktop terminal workspace where each agent runs in a real GPU-rendered terminal pane, optionally in its own managed git worktree.
 
-Facts as of 2026-12-08: checked on 2026-12-08 against the GOAT 2 [README](https://github.com/goat-si/goat) on its `goat2` branch, the [Pen 2 guide](https://github.com/goat-si/goat/blob/goat2/pen/README.md) and the [goat2-releases](https://github.com/goat-si/goat2-releases/releases) feed (latest nightly `goat2-v0.1.0-nightly.20261208.2`, 2026-12-08). Ferryx facts are from [v2026.1203.1](https://github.com/Indosaram/ferryx/releases/latest) and the [product facts](/docs/facts/) page. Anything marked "not stated by the project" was not found in the project's own site, repository or release notes on that day.
+Facts as of 2027-01-02: checked on 2027-01-02 against the GOAT 2 [README](https://github.com/goat-si/goat), the [Pen 2 guide](https://github.com/goat-si/goat/blob/goat2/pen/README.md), and release [goat2-v0.1.6](https://github.com/goat-si/goat/releases/tag/goat2-v0.1.6) (2027-01-02) plus the [goat2-releases](https://github.com/goat-si/goat2-releases/releases) feed. Ferryx facts are from [v2026.1229.1](https://github.com/Indosaram/ferryx/releases/tag/v2026.1229.1) and the [product facts](/docs/facts/) page. Anything marked "not stated by the project" was not found in the project's own site, repository or release notes on that day.
 
 ## Availability at a glance
 
 | | Ferryx | GOAT 2 |
 | :--- | :--- | :--- |
-| Release channel | Calendar-versioned releases | Nightly only while migration from GOAT 1 finishes; stable comes after acceptance ([README](https://github.com/goat-si/goat)) |
-| Platforms | macOS arm64 DMG, Windows x64 (Microsoft Store or installer), Linux AppImage and .deb, headless `ferryx-cli` on Linux | macOS Apple Silicon, Linux x64 and arm64, Windows x64 and arm64; headless host installer ([README](https://github.com/goat-si/goat)) |
-| Shell | Tauri v2 with the OS webview; terminals parsed by libghostty-vt and drawn by WGPU | Thin Electron window over a React UI, with the standalone Rust `goat2-host` ([README](https://github.com/goat-si/goat)) |
-| Agents | Any CLI agent; status detection ships for <!-- agents:count -->16<!-- /agents:count --> | Codex, Claude Code, ACP agents, Cursor, OpenCode, Muse, Pi and OmO, driven through their CLIs and protocols ([README](https://github.com/goat-si/goat)) |
+| Release channel | Calendar-versioned releases (`v2026.1229.1`) | `v0.1.6` stable and nightly releases plus native Android beta ([releases](https://github.com/goat-si/goat/releases/tag/goat2-v0.1.6), [goat2-releases](https://github.com/goat-si/goat2-releases/releases)) |
+| Platforms | macOS arm64 DMG, Windows x64 (Microsoft Store or installer), Linux AppImage and `.deb`, headless `ferryx-cli` | macOS Apple Silicon, Linux x64 and arm64, Windows x64 and arm64; headless host installer ([README](https://github.com/goat-si/goat), [v0.1.6](https://github.com/goat-si/goat/releases/tag/goat2-v0.1.6)) |
+| Shell & terminal | Tauri v2 UI shell; native `libghostty-vt` FFI + WGPU desktop terminal | Thin Electron window over a React UI with standalone Rust `goat2-host` ([README](https://github.com/goat-si/goat)) |
+| Agents | Any CLI agent in PTYs (status detection for <!-- agents:count -->16<!-- /agents:count -->, OSC 7501) + hidden-pane `PaneHost` supervisor | Codex, Claude Code, ACP agents, Cursor, OpenCode, Muse, Pi and OmO driven through structured CLIs and protocols ([README](https://github.com/goat-si/goat)) |
 | Worktrees | Managed worktrees at `.ferryx-worktrees/<workspace-id>/<slug>`, jailed to the repository root | not stated by the project ([README](https://github.com/goat-si/goat)) |
-| Interface model | Terminal panes, one per agent | Bots with delegated worker threads, file-first thread logs ([README](https://github.com/goat-si/goat)) |
-| Remote and mobile | Authenticated mobile app; relay traffic end-to-end encrypted, plaintext refused by default | Pen 2 end-to-end encrypted peer mesh with relay ciphertext forwarding; Expo iOS and Android companion ([README](https://github.com/goat-si/goat), [Pen 2](https://github.com/goat-si/goat/blob/goat2/pen/README.md)) |
-| License | Ferryx License, source-available; free for individuals and companies under 50 people and USD 5M revenue | MIT ([README](https://github.com/goat-si/goat)) |
+| Control & channels | `ferryx-cli mcp`, `ferryx-rd` cross-platform computer use, CEF `ferryx-browser` MCP, `ferryx-vault`, Slack/Discord/Telegram/Voice supervisor | Progressive MCP control plane, Computer Use, sandboxed browser helper, synced Markdown memory, Slack and pluggable channels ([README](https://github.com/goat-si/goat)) |
+| Remote & mobile | E2E encrypted Noise IK relay + P2P QUIC; Tauri mobile with native APNs/FCM + Sealed Push + Live Activities (store pending) | Pen 2 end-to-end encrypted peer mesh with OpenRaft coordination and native/Expo mobile apps ([Pen 2](https://github.com/goat-si/goat/blob/goat2/pen/README.md), [goat2-releases](https://github.com/goat-si/goat2-releases/releases)) |
+| License | MIT License (OSI open source; trademarks in `TRADEMARK.md`) | MIT ([README](https://github.com/goat-si/goat)) |
 
 ## Where the two actually differ
 
-**Chat threads or terminals.** GOAT 2 drives agents through their structured interfaces, such as Codex `app-server` and Claude Code `stream-json`, and presents them as bots and threads with a runtime stamp of the CLI version, model, machine and permissions behind every run. Ferryx runs each agent's own terminal UI in a pane and reads its output to tell whether it is working, waiting on you or idle.
+**Bot threads vs. terminal panes.** GOAT 2 drives every agent through structured interfaces (`app-server`, `stream-json`, ACP) and presents work as foreground bots with delegated worker threads, synced Markdown memory, and runtime stamps. Ferryx keeps user sessions in real GPU-rendered terminals with managed worktrees while running its own autonomous supervisor hub (`PaneHost`) across Slack, Discord, Telegram, app chat, and voice.
 
-**Machines.** GOAT 2's Pen 2 mesh links laptops, desktops and headless servers into one fleet with OpenRaft coordination for placement across machines. Ferryx pairs machines through an account and a relay, upgrading a live session to a direct encrypted QUIC path when it can.
-
-**Maturity.** GOAT 2 says so plainly: it ships nightly builds only while workflows migrate from GOAT 1, which stays available for anyone who needs a stable release. Ferryx publishes regular releases, and is itself early software.
+**Fleet coordination vs. terminal/vault stack.** GOAT 2 uses OpenRaft over its Pen 2 peer mesh to place work across laptops and headless servers, and ships Windows/Linux arm64 desktop builds. Ferryx pairs machines over Noise IK relays with direct QUIC upgrades and differentiates on its native `libghostty-vt`/WGPU terminal, zero-read Agent Vault (`ferryx-vault`), daemon upgrade handovers, and CarPlay/Live Activities mobile bridge.
 
 ## What GOAT 2 does better
 
-GOAT 2 brings a lot Ferryx doesn't: synced Markdown memory, a progressive MCP control plane, Computer Use and a sandboxed browser helper, Slack and pluggable channels, and native companion apps on iOS and Android. Its MIT license matters if you need OSI open source, which the Ferryx License is not.
+GOAT 2's bot-and-thread model with synced Markdown memory, OpenRaft multi-machine fleet placement, native Windows/Linux arm64 desktop builds, stand out if you prefer a thread-first ADE over a terminal workspace (both are MIT-licensed).
 
 ## When GOAT 2 is the better choice
 
-Choose GOAT 2 if you think in bots and threads rather than terminals, want a fleet of your own machines behind one encrypted mesh, and are comfortable on nightly builds. Ferryx fits better when you want each agent's own terminal UI, managed worktrees per agent, and stable releases.
+Choose GOAT 2 if you think in bots and delegated threads rather than terminals, want OpenRaft coordination across a fleet of your own machines, . Choose Ferryx when you want each agent's real GPU-rendered terminal UI, root-jailed managed worktrees, a zero-read Agent Vault, and daemon-to-daemon upgrade survival.
 
 ## Where to read next
 

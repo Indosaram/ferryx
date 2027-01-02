@@ -126,6 +126,35 @@ const DOC_PAGES = [
 
 const REQUIRED_PAGES = ["/index.html", "/404.html", ...DOC_PAGES];
 
+function builtComparePages(pages: Record<string, string>): string[] {
+  return Object.keys(pages)
+    .filter((route) => /^\/compare\/[^/]+\/index\.html$/.test(route))
+    .sort();
+}
+
+function assertCompareDescriptionsUniqueAndPresent(pages: Record<string, string>): void {
+  const compareRoutes = builtComparePages(pages);
+  if (compareRoutes.length === 0) {
+    throw new Error("no built /compare/*/index.html pages found");
+  }
+  const routes = [
+    ...(pages["/compare/index.html"] ? ["/compare/index.html"] : []),
+    ...compareRoutes,
+  ];
+  const seen = new Map<string, string>();
+  for (const route of routes) {
+    const description = (metaContent(pages[route]!, { name: "description" }) ?? "").trim();
+    if (!description) {
+      throw new Error(`${route} has a missing description`);
+    }
+    const existing = seen.get(description);
+    if (existing) {
+      throw new Error(`${route} has a duplicate description matching ${existing}`);
+    }
+    seen.set(description, route);
+  }
+}
+
 function distFileFor(href: string): string | null {
   let pathname = href;
   if (/^https?:\/\//.test(href)) {
@@ -261,8 +290,8 @@ describe("SEO — structured data", () => {
   test("SoftwareApplication states the license, price freedom, and concrete capabilities", () => {
     const html = readFileSync(path.join(DIST, "index.html"), "utf8");
     const app = nodesOfType(html, "SoftwareApplication")[0]!;
-    // The offer says free; without an explicit license a crawler cannot tell whether
-    // that means open source, and the Ferryx License is source-available, emphatically not OSI open source.
+    // The offer says free; linking the MIT LICENSE file explicitly lets crawlers
+    // verify the exact OSI open-source terms for the software.
     expect(String(app.license)).toBe("https://github.com/Indosaram/ferryx/blob/main/LICENSE");
     expect(app.isAccessibleForFree).toBe(true);
     expect(String(app.downloadUrl)).toMatch(/^https:\/\/github\.com\/Indosaram\/ferryx\/releases/);
@@ -329,8 +358,9 @@ describe("SEO — head metadata and icons", () => {
 
   test("every content page ships a unique SERP-sized description", () => {
     const pages = builtPages();
+    const routes = [...new Set([...DOC_PAGES, ...builtComparePages(pages)])].sort();
     const seen = new Map<string, string>();
-    for (const route of DOC_PAGES) {
+    for (const route of routes) {
       const description = metaContent(pages[route]!, { name: "description" }) ?? "";
       expect(description.length, `${route} description is too short to be useful`).toBeGreaterThan(70);
       expect(description.length, `${route} description will be truncated in results`).toBeLessThanOrEqual(160);
@@ -338,6 +368,26 @@ describe("SEO — head metadata and icons", () => {
       expect(seen.get(description), `${route} reuses the description from ${seen.get(description)}`).toBeUndefined();
       seen.set(description, route);
     }
+  });
+
+  test("every compare page ships a non-empty unique description and missing/duplicate descriptions fail", () => {
+    const pages = builtPages();
+    const compareRoutes = builtComparePages(pages);
+    expect(compareRoutes.length, "no /compare/*/index.html pages discovered").toBeGreaterThan(0);
+    expect(() => assertCompareDescriptionsUniqueAndPresent(pages)).not.toThrow();
+
+    const missingFixture: Record<string, string> = {
+      "/compare/alpha/index.html": "<html><head></head></html>",
+    };
+    expect(() => assertCompareDescriptionsUniqueAndPresent(missingFixture)).toThrow(/missing description/i);
+
+    const dupHtml =
+      '<html><head><meta name="description" content="Duplicate compare summary for two tools."></head></html>';
+    const duplicateFixture: Record<string, string> = {
+      "/compare/alpha/index.html": dupHtml,
+      "/compare/beta/index.html": dupHtml,
+    };
+    expect(() => assertCompareDescriptionsUniqueAndPresent(duplicateFixture)).toThrow(/duplicate description/i);
   });
 
   test("every page links an apple-touch-icon that exists at 180x180", () => {
@@ -486,10 +536,27 @@ describe("SEO — crawlable content and internal linking", () => {
       heroLinks.some((href) => href.endsWith("/blob/main/LICENSE")),
       "the hero does not link the license the free offer refers to",
     ).toBe(true);
+    expect(hero, "the hero should state the MIT License").toContain("MIT License");
+    expect(hero, "the hero should not describe Ferryx as source-available").not.toContain("source-available");
     expect(
       heroLinks.some((href) => href.includes("docs/facts")),
       "the hero does not link the product facts page",
     ).toBe(true);
+  });
+
+  test("license and pricing pages publish MIT open-source terms without company-size caps", () => {
+    const licenseHtml = readFileSync(path.join(DIST, "docs", "license", "index.html"), "utf8");
+    const licenseMain = licenseHtml.match(/<main\b[\s\S]*?<\/main>/)?.[0] ?? "";
+    expect(licenseMain, "/docs/license/ has no <main>").toBeTruthy();
+    expect(licenseMain).toContain("MIT License");
+    expect(licenseMain).toContain("TRADEMARK.md");
+
+    const pricingHtml = readFileSync(path.join(DIST, "docs", "pricing", "index.html"), "utf8");
+    const pricingMain = pricingHtml.match(/<main\b[\s\S]*?<\/main>/)?.[0] ?? "";
+    expect(pricingMain, "/docs/pricing/ has no <main>").toBeTruthy();
+    expect(pricingMain).toContain("MIT License");
+    expect(pricingMain).not.toContain("fewer than 50 employees");
+    expect(pricingMain).not.toContain("source-available");
   });
 
   test("the product facts page is reachable and cites repository sources", () => {

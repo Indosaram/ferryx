@@ -42,6 +42,7 @@ export type LinkRoutingOptions = {
 
 export type TerminalLinkActionRequest = {
   url: string;
+  forwardLocalhost?: () => Promise<void>;
 };
 
 type BuiltInBrowserOpener = (url: string) => void | Promise<void>;
@@ -138,7 +139,11 @@ export async function routeHttpLink(url: string, options: LinkRoutingOptions = {
   return "external";
 }
 
-export async function requestTerminalLinkOpen(url: string, shiftKey = false): Promise<"chooser" | LinkDestination> {
+export async function requestTerminalLinkOpen(
+  url: string,
+  shiftKey = false,
+  options?: { forwardLocalhost?: () => Promise<void> },
+): Promise<"chooser" | LinkDestination> {
   const settings = loadBrowserSettings();
   if (shiftKey && settings.shiftOpensSystemBrowser) {
     return routeHttpLink(url, { shiftKey: true, source: "terminal" });
@@ -150,7 +155,10 @@ export async function requestTerminalLinkOpen(url: string, shiftKey = false): Pr
     return routeHttpLink(url, { source: "terminal" });
   }
   window.dispatchEvent(new CustomEvent<TerminalLinkActionRequest>(TERMINAL_LINK_ACTION_EVENT, {
-    detail: { url },
+    detail: {
+      url,
+      ...(options?.forwardLocalhost ? { forwardLocalhost: options.forwardLocalhost } : {}),
+    },
   }));
   return "chooser";
 }
@@ -188,6 +196,7 @@ export type OpenTerminalTokenOptions = {
   editor?: "system" | "vscode" | "cursor" | "zed";
   preview?: boolean;
   source?: FilePreviewSource;
+  forwardLocalhost?: () => Promise<void>;
 };
 
 /**
@@ -200,7 +209,9 @@ export async function openTerminalToken(
   options: OpenTerminalTokenOptions = {},
 ): Promise<boolean> {
   if (token.type === "url") {
-    await requestTerminalLinkOpen(token.target, options.shiftKey);
+    await requestTerminalLinkOpen(token.target, options.shiftKey, {
+      forwardLocalhost: options.forwardLocalhost,
+    });
     return true;
   }
 

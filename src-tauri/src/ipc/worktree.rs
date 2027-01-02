@@ -17,13 +17,14 @@ use std::sync::Arc;
 #[cfg(feature = "desktop")]
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 
+pub use ferryx_foundation::workspace_actions::WorkspaceActionsManifest;
 pub use ferryx_worktree::change_events::{
     WorktreeChangeKind, WorktreeChangedPayload, WORKTREE_CHANGED_EVENT,
 };
 pub use ferryx_worktree::ipc_worktree::{
-    detect_external_worktree_configs, worktree_response, worktree_settings_get,
-    worktree_settings_set, CreateWorktreeRequest, DeleteWorktreeRequest, WorktreeSettingsResponse,
-    WorktreeSettingsSetRequest, WorktreeStatusRequest,
+    detect_external_worktree_configs, workspace_actions_list, worktree_response,
+    worktree_settings_get, worktree_settings_set, CreateWorktreeRequest, DeleteWorktreeRequest,
+    WorktreeSettingsResponse, WorktreeSettingsSetRequest, WorktreeStatusRequest,
 };
 
 #[cfg(feature = "desktop")]
@@ -117,6 +118,18 @@ pub async fn cmd_worktree_settings_set(
 ) -> Result<WorktreeSettingsResponse, IpcError> {
     let registry = (*registry).clone();
     run_blocking(move || worktree_settings_set(&registry, &request)).await
+}
+
+#[cfg(feature = "desktop")]
+#[tauri::command]
+pub async fn cmd_workspace_actions_list(
+    registry: State<'_, WorkspaceRegistry>,
+    workspace_id: String,
+    worktree_path: Option<String>,
+) -> Result<WorkspaceActionsManifest, IpcError> {
+    let registry = (*registry).clone();
+    run_blocking(move || workspace_actions_list(&registry, &workspace_id, worktree_path.as_deref()))
+        .await
 }
 
 #[cfg(feature = "desktop")]

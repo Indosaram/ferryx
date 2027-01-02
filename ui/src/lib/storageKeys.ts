@@ -15,12 +15,18 @@ export function worktreeOrderOutboxStorageKey(groupId: string): string {
 /** Worktrees deleted here whose sessions are not all closed yet, per project. */
 export const DELETED_WORKTREES_STORAGE_KEY = "ferryx.worktrees.deleted";
 export const TERMINAL_SETTINGS_STORAGE_KEY = "ferryx.terminal.settings";
+/** Persist redacted, compressed terminal scrollback tails across daemon restarts and reboots ("true" | "false"). */
+export const TERMINAL_PERSIST_SCROLLBACK_STORAGE_KEY = "ferryx.terminal.persistScrollbackAcrossReboots";
 export const NOTIFICATION_SETTINGS_STORAGE_KEY = "ferryx.settings.notifications:v1";
 export const APPEARANCE_SETTINGS_STORAGE_KEY = "ferryx.settings.appearance";
 export const APPEARANCE_SETTINGS_LEGACY_BACKUP_KEY = "ferryx.settings.appearance.legacyBackup";
 export const BROWSER_SETTINGS_STORAGE_KEY = "ferryx.settings.browser";
 export const BROWSER_HISTORY_STORAGE_KEY = "ferryx.browser.history";
 export const BROWSER_HISTORY_ENABLED_STORAGE_KEY = "ferryx.browser.history.enabled";
+/** Opt-in external Chrome CDP bridge (127.0.0.1 loopback only): "true" or "false"; default false. */
+export const BROWSER_EXTERNAL_CHROME_ENABLED_STORAGE_KEY = "ferryx.browser.externalChromeEnabled";
+/** Configurable loopback TCP port for the opt-in external Chrome CDP bridge (default 9222). */
+export const BROWSER_EXTERNAL_CHROME_PORT_STORAGE_KEY = "ferryx.browser.externalChromePort";
 /** URL-keyed scroll positions restored on revisit; cleared together with browsing history. */
 export const BROWSER_SCROLL_STORAGE_KEY = "ferryx.browser.scroll-positions";
 /** Per-tab back/forward stacks (browser id -> entries), restored with the tab; never private tabs. */
@@ -75,6 +81,8 @@ export const MOBILE_KEY_DOCK_CONFIG_STORAGE_KEY = "ferryx.mobile.keyDockConfig:v
 export const REMOTE_DIRECT_PATH_STORAGE_KEY = "ferryx.remote.directPath";
 /** Remote terminal "Keep screen on" (Screen Wake Lock) preference: "true" or "false". */
 export const REMOTE_KEEP_SCREEN_ON_STORAGE_KEY = "ferryx.remote.keepScreenOn";
+/** Per-host opt-in to auto-forward clicked remote localhost URLs into a split local CEF browser tab. */
+export const REMOTE_AUTO_FORWARD_LOCALHOST_STORAGE_KEY = "ferryx.remote.autoForwardLocalhost";
 export const RD_STATS_OVERLAY_STORAGE_KEY = "ferryx.rd.statsOverlay";
 export const RD_PLAYOUT_MODE_STORAGE_KEY = "ferryx.rd.playoutMode";
 export const RD_SCALE_MODE_STORAGE_KEY = "ferryx.rd.scaleMode";
@@ -92,6 +100,8 @@ export const WORKTREE_DISK_UNUSED_DAYS_KEY = "ferryx.worktree-disk.unused-days";
 export const FILE_OPEN_TARGETS_STORAGE_KEY = "ferryx.fileOpen.targets";
 /** General > "Advanced features": shows the browser, DAG, supervisor and their settings. */
 export const ADVANCED_FEATURES_STORAGE_KEY = "ferryx.ui.advancedFeatures";
+/** Agents > Usage: auto-resume paused panes on provider usage-limit reset ("true" | "false", default false). */
+export const AGENTS_AUTO_RESUME_ON_LIMIT_RESET_STORAGE_KEY = "ferryx.agents.autoResumeOnLimitReset";
 /** General > "Reveal new worktrees in the sidebar": "true" or "false", absent means on. */
 export const SIDEBAR_REVEAL_ON_WORKTREE_CREATE_STORAGE_KEY = "ferryx.sidebar.revealOnWorktreeCreate";
 /** General > "Show worktrees in the sidebar": "true" lists every worktree; absent or "false" hides them. */
@@ -348,6 +358,10 @@ export const FILE_PREVIEW_MARKDOWN_WIDE_STORAGE_KEY = "ferryx.filePreview.markdo
 export const EXTERNAL_WORKTREE_PROMPTED_STORAGE_KEY = "ferryx.worktrees.externalPrompted";
 /** Workspace ids whose outside-project worktree prompt the user turned off ("Don't ask again"). */
 export const EXTERNAL_WORKTREE_PROMPT_MUTED_STORAGE_KEY = "ferryx.worktrees.externalPromptMuted";
+/** Whether automatic turn-boundary checkpoints are enabled for managed git worktrees ("true" | "false", default true). */
+export const WORKTREE_AUTO_TURN_CHECKPOINTS_STORAGE_KEY = "ferryx.worktree.autoTurnCheckpoints";
+/** Approved `.ferryx/actions.json` manifest digests keyed by canonical workspace root. */
+export const WORKSPACE_ACTIONS_TRUSTED_REPOS_STORAGE_KEY = "ferryx.workspaceActions.trustedRepos:v1";
 /** Supervisor setup next-action kinds whose banner the user dismissed ("Not now"). */
 export const SUPERVISOR_SETUP_BANNER_DISMISSED_STORAGE_KEY = "ferryx.supervisor.setupBannerDismissed";
 export const RD_HOST_MACS_STORAGE_KEY = "ferryx.rd.hostMacs";

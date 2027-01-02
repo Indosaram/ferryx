@@ -88,7 +88,7 @@ impl PushActor {
     pub async fn send_test_push(
         &self,
         state: &Arc<RemoteGatewayState>,
-        sub: ferryx_remote_push::apns::ApnsSubscription,
+        sub: ferryx_remote_push::push::PushSubscription,
         notification: ferryx_remote_push::push::AgentStateNotification,
     ) -> ferryx_remote_push::push::SendOutcome {
         let view: Arc<dyn PushGatewayView> = Arc::clone(state) as Arc<dyn PushGatewayView>;

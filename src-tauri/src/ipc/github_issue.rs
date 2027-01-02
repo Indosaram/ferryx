@@ -1,9 +1,11 @@
 //! Desktop Tauri commands for GitHub issue intake and star checks; the pure runner,
 //! parsers, and types live in [`ferryx_worktree::github_issue`].
 
-use crate::ipc::error::IpcError;
+use crate::ipc::error::{IpcError, IpcErrorCode};
 use crate::ipc::run_blocking;
 use crate::worktree::WorkspaceRegistry;
+use ferryx_hub::trackers::{preview_tracker_issue_default, TrackerKind};
+pub use ferryx_hub::trackers::{TrackerIssuePreview, TrackerIssuePreviewRequest};
 use ferryx_worktree::github_issue::{
     gh_not_found_error, preview_github_issue, probe_star_status, star_repository, GH_PROGRAM,
 };
@@ -37,6 +39,64 @@ pub async fn cmd_github_issue_preview(
     run_blocking(move || preview_github_issue(&registry, &request, resolve_gh_program)).await
 }
 
+/// Previews one issue from any supported issue tracker provider (GitHub, Linear, GitLab, Jira)
+/// for a registered local Git-backed project. Synchronous workspace checks and config reads run
+/// strictly via `run_blocking` / `spawn_blocking`.
+#[tauri::command]
+pub async fn cmd_tracker_issue_preview(
+    registry: State<'_, WorkspaceRegistry>,
+    request: TrackerIssuePreviewRequest,
+) -> Result<TrackerIssuePreview, IpcError> {
+    let registry_check = (*registry).clone();
+    let workspace_id = request.workspace_id.clone();
+    run_blocking(move || {
+        let manager = registry_check
+            .manager(&workspace_id)
+            .map_err(IpcError::from)?;
+        if !manager.git_backing().map_err(IpcError::from)? {
+            return Err(IpcError::new(
+                IpcErrorCode::NotAGitRepository,
+                "Reading an issue needs a local Git-backed project.",
+            ));
+        }
+        Ok(())
+    })
+    .await?;
+
+    match preview_tracker_issue_default(&request).await {
+        Ok(preview) => Ok(preview),
+        Err(error)
+            if request.provider == TrackerKind::GitHub
+                && request.connection_id.is_none()
+                && error.code == IpcErrorCode::Unsupported =>
+        {
+            let registry = (*registry).clone();
+            let gh_request = GitHubIssuePreviewRequest {
+                workspace_id: request.workspace_id,
+                issue_ref: request.issue_ref,
+            };
+            let gh = run_blocking(move || {
+                preview_github_issue(&registry, &gh_request, resolve_gh_program)
+            })
+            .await?;
+            Ok(TrackerIssuePreview {
+                provider: TrackerKind::GitHub,
+                id: gh.number.to_string(),
+                key: format!("#{}", gh.number),
+                title: gh.title,
+                body: gh.body,
+                body_truncated: gh.body_truncated,
+                url: gh.url,
+                state: String::new(),
+                labels: Vec::new(),
+                assignee: None,
+                suggested_branch_slug: gh.suggested_slug,
+            })
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Whether the signed-in `gh` account has starred Ferryx.
 #[tauri::command]
 pub async fn cmd_github_star_status() -> GitHubStarStatus {
@@ -55,7 +115,6 @@ pub async fn cmd_github_star_repository() -> Result<(), IpcError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ipc::error::IpcErrorCode;
     use tauri::Manager;
 
     #[tokio::test]

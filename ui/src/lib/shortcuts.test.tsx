@@ -31,6 +31,7 @@ import {
   routeNativeBrowserModeShortcut,
   NATIVE_BROWSER_MODE_SWALLOW,
   formatBindingAccelerator,
+  formatBindingLabel,
   shortcutAccelerator,
   shortcutAliasesLabels,
   shortcutLabel,
@@ -431,6 +432,7 @@ describe("shortcut registry", () => {
       "terminal.copyMode",
       "terminal.restart",
       "pane.toggleChatView",
+      "voice.dictate",
       "sidebar.left.toggle",
       "project.add",
       "commandPalette.open",
@@ -500,6 +502,12 @@ describe("shortcut registry", () => {
     expect(shortcutLabel("terminal.restart", false)).toBe("Ctrl+Shift+R");
     expect(shortcutLabel("pane.toggleChatView", true)).toBe("⌘⇧M");
     expect(shortcutLabel("pane.toggleChatView", false)).toBe("Ctrl+Shift+M");
+    expect(shortcutLabel("voice.dictate", true)).toBe("⌥⇧Space");
+    expect(shortcutLabel("voice.dictate", false)).toBe("Alt+Shift+Space");
+    expect(formatBindingLabel({ key: " ", mod: true, shift: true }, true)).toBe("⌘⇧Space");
+    expect(formatBindingLabel({ key: " ", mod: true, shift: true }, false)).toBe("Ctrl+Shift+Space");
+    expect(buildNativeMenuTable(SHORTCUTS, { isMac: true, hasActiveTab: true })
+      .find((section) => section.label === "Session")?.items.some((item) => item.id === "voice.dictate")).toBe(true);
     expect(shortcutLabel("settings.toggle", true)).toBe("⌘,");
     expect(shortcutLabel("settings.toggle", false)).toBe("Ctrl+,");
     expect(shortcutLabel("workspace.select1", true)).toBe("⌘1");
@@ -716,8 +724,8 @@ describe("shortcut registry", () => {
     expect(commands.get("browser.showHistory")?.keepsFocus).toBeFalsy();
   });
 
-  it("toggles the palette once while its chord is held, and still repeats tab stepping", () => {
-    const handlers = { "commandPalette.open": vi.fn(), "tab.next": vi.fn() };
+  it("toggles the palette and pane restart once while their chords are held, and still repeats tab stepping", () => {
+    const handlers = { "commandPalette.open": vi.fn(), "terminal.restart": vi.fn(), "tab.next": vi.fn() };
     renderHook(() => useShortcuts(handlers, { isMac: true }));
 
     fireEvent.keyDown(window, { key: "k", code: "KeyK", metaKey: true });
@@ -725,6 +733,19 @@ describe("shortcut registry", () => {
     window.dispatchEvent(repeated);
     expect(repeated.defaultPrevented).toBe(true);
     expect(handlers["commandPalette.open"]).toHaveBeenCalledOnce();
+
+    fireEvent.keyDown(window, { key: "r", code: "KeyR", metaKey: true, shiftKey: true });
+    const repeatedRestart = new KeyboardEvent("keydown", {
+      key: "r",
+      code: "KeyR",
+      metaKey: true,
+      shiftKey: true,
+      repeat: true,
+      cancelable: true,
+    });
+    window.dispatchEvent(repeatedRestart);
+    expect(repeatedRestart.defaultPrevented).toBe(true);
+    expect(handlers["terminal.restart"]).toHaveBeenCalledOnce();
 
     fireEvent.keyDown(window, { key: "Tab", code: "Tab", ctrlKey: true });
     fireEvent.keyDown(window, { key: "Tab", code: "Tab", ctrlKey: true, repeat: true });
@@ -738,6 +759,7 @@ describe("shortcut registry", () => {
       "commandPalette.open": vi.fn(),
       "settings.toggle": vi.fn(),
       "notifications.toggle": vi.fn(),
+      "voice.dictate": vi.fn(),
     };
     renderHook(() => useShortcuts(handlers, { isMac: false }));
     const input = document.createElement("input");
@@ -751,6 +773,9 @@ describe("shortcut registry", () => {
 
     fireEvent.keyDown(input, { key: "i", ctrlKey: true, shiftKey: true });
     expect(handlers["notifications.toggle"]).toHaveBeenCalledOnce();
+
+    fireEvent.keyDown(input, { key: " ", code: "Space", altKey: true, shiftKey: true });
+    expect(handlers["voice.dictate"]).toHaveBeenCalledOnce();
     input.remove();
   });
 

@@ -1466,6 +1466,8 @@ pub struct DaemonSessionService {
     pub pane_continuity: Arc<crate::daemon::pane_continuity::store::PaneContinuityStore>,
     /// Writes each daemon-owned pane's life into `pane_continuity`.
     pub pane_records: Arc<PaneRecorder>,
+    /// Bounded, redacted on-disk terminal scrollback tail persistence across restarts/reboots.
+    pub scrollback_persistence: Arc<crate::daemon::scrollback_persistence::ScrollbackPersistence>,
     /// What this start restores; filled before any client is accepted.
     pub recovery: RecoveryPlan,
     pub(super) ssh_store_path: PathBuf,
@@ -8401,7 +8403,7 @@ impl DaemonSessionService {
                     }
                 }
                 let (session_id, mut lifecycle_rx) = terminal_service
-                    .spawn_in_worktree_resolved_with_pane_env(
+                    .spawn_in_worktree_resolved_with_restore_history(
                         raw_id,
                         cmd,
                         cols,
@@ -8423,6 +8425,12 @@ impl DaemonSessionService {
                             attribution_bin: pane_options.attribution_bin,
                             ..Default::default()
                         },
+                        restore.as_ref().and_then(|restore| {
+                            restore
+                                .preloaded_scrollback
+                                .as_ref()
+                                .map(|snap| (snap.bytes.as_slice(), snap.saved_at_unix_ms))
+                        }),
                         restore.as_ref().and_then(|restore| restore.notice.as_deref()),
                     )
                     .map_err(|e| SpawnError::Other(e.to_string()))?;
@@ -9144,6 +9152,7 @@ impl DaemonSessionService {
         self.release_session_ownership(session_id);
         self.session_removed(session_id);
         self.agent_states.remove(session_id);
+        self.delete_scrollback_for_closed_session(session_id).await;
         if remote {
             self.persist_remote_sessions_at(self.remote_sessions_path.clone())
                 .await

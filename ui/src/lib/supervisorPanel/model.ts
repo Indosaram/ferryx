@@ -241,6 +241,7 @@ export function applyPanelEvent(
   switch (event.type) {
     case "panel.decision": {
       const { decision } = event;
+      if (decision === undefined) return snapshot;
       if (decision === null) {
         return {
           ...snapshot,
@@ -263,6 +264,7 @@ export function applyPanelEvent(
     }
     case "panel.action": {
       const { action } = event;
+      if (!action) return snapshot;
       let supersedesAll = true;
       let inHandling = false;
       let inLog = false;
@@ -300,7 +302,10 @@ export function applyPanelEvent(
         : { ...snapshot, handling, log: insertSortedAction(log, action) };
     }
     case "panel.session": {
+      // A holder's `panel.session` can name a paired machine's pane with no `session` payload:
+      // that frame marks presence, it does not upsert a snapshot row.
       const { session } = event;
+      if (!session) return snapshot;
       const current = snapshot.sessions.find((item) => item.sessionRef === session.sessionRef);
       // The daemon stamps every read uniquely (`observedAt`), so an equal stamp is the held read
       // announced again with what changed around it: `stale`, or who handles it.
@@ -323,7 +328,7 @@ export function applyPanelEvent(
     case "panel.resync":
       return snapshot;
     case "panel.rules":
-      return { ...snapshot, rules: event.rules };
+      return Array.isArray(event.rules) ? { ...snapshot, rules: event.rules } : snapshot;
     case "panel.prs":
     case "panel.lanes":
       // These have their own stores, outside the fleet panel snapshot.

@@ -13,6 +13,7 @@ use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 
+pub mod auto_resume;
 pub mod probe_claude;
 pub mod probe_codex;
 #[cfg(feature = "hub")]
@@ -20,12 +21,71 @@ pub mod routing;
 pub mod store;
 pub mod view;
 
+pub use auto_resume::{
+    select_fallback_account, snapshot_shows_recovery, AutoResumeDecision, AutoResumePolicy,
+    CancelReason, FallbackCandidate, PausePhase, ResumeDispatch, ResumeTrigger, TrackedPause,
+    UsageAutoResumeCoordinator, UsageLimitPause, DEFAULT_RESUME_PROMPT,
+};
 pub use store::{AgentAccountProfile, AgentAccountStore, AgentAccountsFile, UpsertAccountRequest};
 pub use view::{
     accounts_view, project_accounts_quota, redact_quota_text, sanitize_quota_status,
     toggle_fleet_account, AccountQuotaEntry, AgentAccountsQuotaView, AgentAccountsView,
     FleetToggleReport,
 };
+
+/// Weight of an account whose headroom is not known (never sampled, stale, probe off/failed):
+/// neither preferred nor treated as exhausted.
+pub const NEUTRAL_WEIGHT: u32 = 5;
+pub const MAX_WEIGHT: u32 = 10;
+/// A weekly window resetting within this long with unused quota earns the urgency boost.
+pub const WEEKLY_URGENCY_WINDOW_MS: u64 = 24 * 60 * 60 * 1000;
+pub const WEEKLY_URGENCY_MIN_REMAINING_PCT: f64 = 25.0;
+pub const WEEKLY_URGENCY_BOOST: u32 = 3;
+/// Below this weekly headroom an account is only used at the lowest weight.
+pub const WEEKLY_RESERVE_PCT: f64 = 10.0;
+
+fn pct_weight(remaining_pct: f64) -> u32 {
+    if remaining_pct.is_nan() || remaining_pct <= 0.0 {
+        0
+    } else {
+        ((remaining_pct.min(100.0) / 10.0).ceil() as u32).clamp(1, MAX_WEIGHT)
+    }
+}
+
+/// The routing weight of `profile` at `now_ms`.
+///
+/// `Fresh` readings weigh by five-hour headroom (0 when exhausted) with a boost when a weekly
+/// window with unused quota resets soon, and drop to 1 when weekly headroom is nearly gone.
+/// Every other state weighs [`NEUTRAL_WEIGHT`], capped by its last good numbers but never 0:
+/// an old or missing reading is not evidence of exhaustion.
+pub fn account_weight(profile: &AgentAccountProfile, now_ms: u64) -> u32 {
+    let Some(snapshot) = profile
+        .last_quota
+        .as_ref()
+        .map(|snapshot| snapshot.effective(now_ms, profile.provider.probe_cadence_ms()))
+    else {
+        return NEUTRAL_WEIGHT;
+    };
+    let headroom = snapshot.five_hour_remaining_pct.map(pct_weight);
+    if snapshot.status != QuotaStatus::Fresh {
+        return headroom.map_or(NEUTRAL_WEIGHT, |weight| weight.clamp(1, NEUTRAL_WEIGHT));
+    }
+    let mut weight = headroom.unwrap_or(NEUTRAL_WEIGHT);
+    if weight == 0 {
+        return 0;
+    }
+    if let Some(weekly) = snapshot.weekly_remaining_pct {
+        let resets_soon = snapshot
+            .weekly_resets_at_ms
+            .is_some_and(|reset| reset > now_ms && reset - now_ms <= WEEKLY_URGENCY_WINDOW_MS);
+        if resets_soon && weekly >= WEEKLY_URGENCY_MIN_REMAINING_PCT {
+            weight += WEEKLY_URGENCY_BOOST;
+        } else if weekly < WEEKLY_RESERVE_PCT {
+            weight = 1;
+        }
+    }
+    weight
+}
 
 /// The agent CLIs that support named account homes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

@@ -3,27 +3,128 @@
 // lane order is the hub's (`prLane.ts`); this component only draws rows and reports refusals.
 // Failing checks (todo 37) are listed first, each with "Open check" (an https link only) and
 // "Ask agent", which hands that one check to the agent through the same hand-off queue.
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 
 import { cn } from '../../lib/cn';
 import { openExternal } from '../../lib/externalLinks';
-import type { PanelActions } from '../../lib/supervisorPanel/actions';
+import type { PanelActionResult, PanelActions, PrWatchTarget } from '../../lib/supervisorPanel/actions';
 import {
   handOffCheckPrompt,
   handOffPrompt,
   noWorktreeMessage,
+  prWatchKey,
+  resolvePrWatchState,
   safeDetailsUrl,
   singleLineCheckName,
   type PrCheck,
   type PrCheckItemState,
   type PrLaneStatus,
   type PrLaneView,
+  type PrWatchState,
   type PullRequestRowView,
 } from '../../lib/supervisorPanel/prLane';
 import { ErrorNote } from '../ui/ErrorNote';
 import type { TouchProps } from './types';
 
 import { tr } from "../../mail/app/i18n/language";
+
+/** Canonical localStorage key for UI-persisted PR auto-wake watch toggles. */
+export const PR_WATCH_STORAGE_KEY = 'ferryx.prWatch.watched';
+
+function readStoredWatchedPrs(): Record<string, PrWatchState> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(PR_WATCH_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return {};
+    const result: Record<string, PrWatchState> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value === 'boolean') {
+        if (value) result[key] = { watched: true };
+      } else if (value && typeof value === 'object' && (value as PrWatchState).watched === true) {
+        const ctx = (value as PrWatchState).lastEventContext;
+        result[key] = { watched: true, ...(typeof ctx === 'string' && ctx ? { lastEventContext: ctx } : {}) };
+      }
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
+function writeStoredWatchedPrs(state: Readonly<Record<string, PrWatchState>>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(PR_WATCH_STORAGE_KEY, JSON.stringify(state));
+  } catch {
+    // Ignore storage quota or private-mode failures.
+  }
+}
+
+/**
+ * Manages PR auto-wake watch toggle state & badge metadata across rows, optionally persisted
+ * under `ferryx.prWatch.watched` and backed by a remote `onToggle` handler.
+ */
+export function usePrWatchState(options: {
+  readonly persist?: boolean;
+  readonly initial?: Readonly<Record<string, boolean | PrWatchState>>;
+  readonly onToggle?: (target: PrWatchTarget) => Promise<PanelActionResult> | void;
+} = {}) {
+  const persist = options.persist ?? false;
+  const onToggle = options.onToggle;
+  const [watchedPrs, setWatchedPrs] = useState<Record<string, PrWatchState>>(() => {
+    const base: Record<string, PrWatchState> = persist ? readStoredWatchedPrs() : {};
+    if (options.initial) {
+      for (const [key, value] of Object.entries(options.initial)) {
+        const normalized = typeof value === 'boolean' ? { watched: value } : value;
+        if (normalized.watched) base[key] = normalized;
+        else delete base[key];
+      }
+    }
+    return base;
+  });
+
+  const toggleWatchPr = useCallback(
+    async (target: PrWatchTarget): Promise<PanelActionResult> => {
+      if (onToggle) {
+        const result = await onToggle(target);
+        if (result && !result.ok) return result;
+      }
+      const key = prWatchKey(target);
+      setWatchedPrs((prev) => {
+        const next = { ...prev };
+        if (target.watched) {
+          next[key] = { watched: true, lastEventContext: prev[key]?.lastEventContext ?? null };
+        } else {
+          delete next[key];
+        }
+        if (persist) writeStoredWatchedPrs(next);
+        return next;
+      });
+      return { ok: true };
+    },
+    [onToggle, persist],
+  );
+
+  const recordWakeContext = useCallback(
+    (pr: Pick<PullRequestRowView, 'repo' | 'number'>, context: string) => {
+      const key = prWatchKey(pr);
+      setWatchedPrs((prev) => {
+        const next: Record<string, PrWatchState> = {
+          ...prev,
+          [key]: { watched: true, lastEventContext: context },
+        };
+        if (persist) writeStoredWatchedPrs(next);
+        return next;
+      });
+    },
+    [persist],
+  );
+
+  return { watchedPrs, toggleWatchPr, recordWakeContext } as const;
+}
+
 export interface PrSectionProps extends TouchProps {
   view: PrLaneView;
   actions: PanelActions;
@@ -31,6 +132,10 @@ export interface PrSectionProps extends TouchProps {
   checks?: Readonly<Record<number, readonly PrCheck[]>>;
   /** Why the lane holds what it holds; anything but `ok` is drawn as its own state. */
   status?: PrLaneStatus;
+  /** Watched PR states keyed by `owner/repo#number` (see `prWatchKey`) or PR number string. */
+  watchedPrs?: Readonly<Record<string, boolean | PrWatchState>>;
+  /** Optional watch toggle callback; falls back to `actions.toggleWatchPr`. */
+  onToggleWatchPr?: (target: PrWatchTarget) => Promise<PanelActionResult> | void;
 }
 
 const CHECK_ORDER: readonly PrCheckItemState[] = ['failing', 'cancelled', 'pending', 'neutral', 'passing'];
@@ -170,10 +275,62 @@ function PrChecks({ row, checks, actions, touch }: { row: PullRequestRowView; ch
   );
 }
 
-function PrRow({ row, actions, touch, checks }: { row: PullRequestRowView; actions: PanelActions; checks?: readonly PrCheck[] } & TouchProps) {
+function WatchBadge({
+  row,
+  watchState,
+  touch,
+}: {
+  row: PullRequestRowView;
+  watchState: PrWatchState;
+  touch?: boolean;
+}) {
+  if (!watchState.watched) return null;
+  const detail = watchState.lastEventContext?.trim();
+  return (
+    <span
+      data-testid={`pr-watch-badge-${row.number}`}
+      title={detail || tr('Auto-wake enabled for this PR', '이 PR의 자동 깨우기 활성화됨')}
+      className={cn(
+        'inline-flex shrink-0 items-center rounded-full border border-border bg-accent/40 px-1.5 py-0.5 font-medium text-foreground',
+        touch ? 'text-xs' : 'text-[11px]',
+      )}
+    >
+      {tr('Watching', '감시 중')}
+    </span>
+  );
+}
+
+function PrRow({
+  row,
+  actions,
+  touch,
+  checks,
+  watchState,
+  onToggleWatchPr,
+}: {
+  row: PullRequestRowView;
+  actions: PanelActions;
+  checks?: readonly PrCheck[];
+  watchState?: PrWatchState | null;
+  onToggleWatchPr?: (target: PrWatchTarget) => Promise<PanelActionResult> | void;
+} & TouchProps) {
   const [pending, setPending] = useState(false);
+  const [watchPending, setWatchPending] = useState(false);
+  const [localWatched, setLocalWatched] = useState<boolean>(Boolean(watchState?.watched));
   const [error, setError] = useState<string | null>(null);
   const handOff = actions.handOffPr;
+  const toggleWatch = onToggleWatchPr ?? actions.toggleWatchPr;
+
+  useEffect(() => {
+    if (watchState !== undefined) {
+      setLocalWatched(Boolean(watchState?.watched));
+    }
+  }, [watchState]);
+
+  const effectiveWatchState: PrWatchState = {
+    watched: watchState !== undefined && watchState !== null ? watchState.watched : localWatched,
+    lastEventContext: watchState?.lastEventContext ?? null,
+  };
 
   const hand = async () => {
     if (pending || !handOff) return;
@@ -194,11 +351,33 @@ function PrRow({ row, actions, touch, checks }: { row: PullRequestRowView; actio
     if (!result.ok) setError(result.message);
   };
 
+  const toggle = async () => {
+    if (watchPending || !toggleWatch) return;
+    const nextWatched = !effectiveWatchState.watched;
+    setWatchPending(true);
+    setError(null);
+    const result = await toggleWatch({
+      repo: row.repo,
+      number: row.number,
+      headRefName: row.headRefName,
+      watched: nextWatched,
+    });
+    setWatchPending(false);
+    if (result && !result.ok) {
+      setError(result.message);
+      return;
+    }
+    setLocalWatched(nextWatched);
+  };
+
   return (
     <li data-testid={`pr-row-${row.number}`} className="flex flex-col gap-1 rounded-lg px-2 py-1.5">
       <div className="flex min-w-0 items-start gap-2.5">
         <span className="min-w-0 flex-1">
-          <span className="block truncate font-medium text-foreground">{row.title}</span>
+          <span className="flex min-w-0 items-center gap-1.5">
+            <span className="min-w-0 truncate font-medium text-foreground">{row.title}</span>
+            <WatchBadge row={row} watchState={effectiveWatchState} touch={touch} />
+          </span>
           <span className="block truncate text-xs text-muted-foreground">
             {row.label} · {row.laneLabel}
             {row.draft ? ' · Draft' : ''}
@@ -206,6 +385,26 @@ function PrRow({ row, actions, touch, checks }: { row: PullRequestRowView; actio
           </span>
         </span>
         <CheckBadge row={row} touch={touch} />
+        {toggleWatch ? (
+          <button
+            type="button"
+            disabled={watchPending}
+            aria-pressed={effectiveWatchState.watched}
+            data-testid={`pr-watch-toggle-${row.number}`}
+            onClick={() => void toggle()}
+            className={cn(
+              'shrink-0 rounded-md border px-2 transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring disabled:opacity-50',
+              effectiveWatchState.watched
+                ? 'border-foreground/30 bg-accent/50 text-foreground hover:bg-accent/70'
+                : 'border-border text-foreground hover:bg-chat-row-hover',
+              touch ? 'min-h-11 text-sm' : 'min-h-8 text-xs',
+            )}
+          >
+            {effectiveWatchState.watched
+              ? tr('Unwatch PR', 'PR 감시 해제')
+              : tr('Watch PR', 'PR 감시')}
+          </button>
+        ) : null}
         {handOff ? (
           <button
             type="button"
@@ -238,7 +437,15 @@ function PrRow({ row, actions, touch, checks }: { row: PullRequestRowView; actio
  * could not be read (`tool_missing`, `unauthenticated`, `query_error`) draws its reason and no
  * rows, so it never reads as "No PR" or "Checks passing".
  */
-export function PrSection({ view, actions, touch, checks, status }: PrSectionProps) {
+export function PrSection({
+  view,
+  actions,
+  touch,
+  checks,
+  status,
+  watchedPrs,
+  onToggleWatchPr,
+}: PrSectionProps) {
   const statusText = status ? prLaneStatusText(status) : null;
   if (statusText && status) {
     return (
@@ -279,7 +486,15 @@ export function PrSection({ view, actions, touch, checks, status }: PrSectionPro
       {view.rows.length > 0 ? (
         <ul className="flex flex-col gap-1">
           {view.rows.map((row) => (
-            <PrRow key={row.url} row={row} actions={actions} touch={touch} checks={checks?.[row.number]} />
+            <PrRow
+              key={row.url}
+              row={row}
+              actions={actions}
+              touch={touch}
+              checks={checks?.[row.number]}
+              watchState={watchedPrs ? (resolvePrWatchState(row, watchedPrs) ?? { watched: false }) : undefined}
+              onToggleWatchPr={onToggleWatchPr}
+            />
           ))}
         </ul>
       ) : null}

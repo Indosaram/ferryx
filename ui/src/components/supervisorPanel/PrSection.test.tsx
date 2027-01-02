@@ -4,17 +4,19 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import type { PanelActions } from '../../lib/supervisorPanel/actions';
+import type { PanelActions, PrWatchTarget } from '../../lib/supervisorPanel/actions';
 import type { PrLane, PullRequest } from '../../lib/supervisorPanel/contract';
 import {
   buildPrLaneView,
   handOffCheckPrompt,
   handOffPrompt,
   noWorktreeMessage,
+  prWatchKey,
+  resolvePrWatchState,
   worktreeFor,
   type PrCheck,
 } from '../../lib/supervisorPanel/prLane';
-import { PrSection } from './PrSection';
+import { PR_WATCH_STORAGE_KEY, PrSection, usePrWatchState } from './PrSection';
 
 const opener = vi.hoisted(() => ({ openExternal: vi.fn(async (_url: string) => true) }));
 vi.mock('../../lib/externalLinks', () => opener);
@@ -50,7 +52,10 @@ const WORKTREES = [
   { path: '/repo/wt/other', branch: 'feat/other' },
 ];
 
-function actions(handOffPr?: PanelActions['handOffPr']): PanelActions {
+function actions(
+  handOffPr?: PanelActions['handOffPr'],
+  toggleWatchPr?: PanelActions['toggleWatchPr'],
+): PanelActions {
   return {
     answer: vi.fn(),
     setPaused: vi.fn(),
@@ -61,6 +66,7 @@ function actions(handOffPr?: PanelActions['handOffPr']): PanelActions {
     turnOn: vi.fn(),
     openSession: vi.fn(),
     handOffPr,
+    toggleWatchPr,
   } as unknown as PanelActions;
 }
 
@@ -283,5 +289,125 @@ describe('PrSection lane status', () => {
     render(<PrSection view={rowsView()} actions={actions(vi.fn())} status={{ kind: 'ok' }} />);
     expect(screen.queryByTestId('supervisor-prs-status')).toBeNull();
     expect(screen.getByTestId('pr-checks-1')).toHaveTextContent('Checks passing');
+  });
+});
+
+describe('PrSection Watch PR toggle & badge hook', () => {
+  afterEach(() => {
+    window.localStorage.removeItem(PR_WATCH_STORAGE_KEY);
+  });
+
+  it('toggles Watch PR via actions.toggleWatchPr and displays the Watching badge', async () => {
+    const toggleWatchPr = vi.fn(async (_target: PrWatchTarget) => ({ ok: true as const }));
+    render(
+      <PrSection
+        view={buildPrLaneView(lane([pr({ number: 42, repo: 'acme/ferryx', headRefName: 'feat/watch' })]), WORKTREES)}
+        actions={actions(vi.fn(), toggleWatchPr)}
+      />,
+    );
+
+    const toggle = screen.getByTestId('pr-watch-toggle-42');
+    expect(toggle).toHaveAttribute('aria-pressed', 'false');
+    expect(toggle).toHaveTextContent('Watch PR');
+    expect(screen.queryByTestId('pr-watch-badge-42')).toBeNull();
+
+    fireEvent.click(toggle);
+    await waitFor(() => expect(toggleWatchPr).toHaveBeenCalledTimes(1));
+    expect(toggleWatchPr).toHaveBeenCalledWith({
+      repo: 'acme/ferryx',
+      number: 42,
+      headRefName: 'feat/watch',
+      watched: true,
+    });
+    expect(toggle).toHaveAttribute('aria-pressed', 'true');
+    expect(toggle).toHaveTextContent('Unwatch PR');
+    expect(screen.getByTestId('pr-watch-badge-42')).toHaveTextContent('Watching');
+
+    // Clicking again unsubscribes and removes the badge.
+    fireEvent.click(toggle);
+    await waitFor(() => expect(toggleWatchPr).toHaveBeenCalledTimes(2));
+    expect(toggleWatchPr).toHaveBeenLastCalledWith({
+      repo: 'acme/ferryx',
+      number: 42,
+      headRefName: 'feat/watch',
+      watched: false,
+    });
+    expect(toggle).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.queryByTestId('pr-watch-badge-42')).toBeNull();
+  });
+
+  it('keeps watched state unchanged and shows ErrorNote when watch toggle is refused', async () => {
+    const toggleWatchPr = vi.fn(async () => ({
+      ok: false as const,
+      stale: false,
+      message: 'Hub offline',
+    }));
+    render(
+      <PrSection
+        view={buildPrLaneView(lane([pr({ number: 7, repo: 'acme/ferryx' })]), WORKTREES)}
+        actions={actions(vi.fn(), toggleWatchPr)}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId('pr-watch-toggle-7'));
+    expect(await screen.findByTestId('pr-error-7')).toHaveTextContent('Hub offline');
+    expect(screen.getByTestId('pr-watch-toggle-7')).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.queryByTestId('pr-watch-badge-7')).toBeNull();
+  });
+
+  it('renders controlled Watching badge with wake context even without toggle action', () => {
+    const rowPr = pr({ number: 42, repo: 'acme/ferryx' });
+    const watchedMap = {
+      [prWatchKey(rowPr)]: {
+        watched: true,
+        lastEventContext: 'PR #42 merged — ready to settle/clean up',
+      },
+    };
+    expect(resolvePrWatchState(rowPr, watchedMap)?.watched).toBe(true);
+    render(
+      <PrSection
+        view={buildPrLaneView(lane([rowPr]), WORKTREES)}
+        actions={actions(undefined, undefined)}
+        watchedPrs={watchedMap}
+      />,
+    );
+    const badge = screen.getByTestId('pr-watch-badge-42');
+    expect(badge).toHaveTextContent('Watching');
+    expect(badge).toHaveAttribute('title', 'PR #42 merged — ready to settle/clean up');
+    expect(screen.queryByTestId('pr-watch-toggle-42')).toBeNull();
+  });
+
+  it('usePrWatchState persists toggled PR watches under ferryx.prWatch.watched', async () => {
+    function Harness() {
+      const { watchedPrs, toggleWatchPr, recordWakeContext } = usePrWatchState({ persist: true });
+      return (
+        <div>
+          <PrSection
+            view={buildPrLaneView(lane([pr({ number: 12, repo: 'acme/ferryx' })]), WORKTREES)}
+            actions={actions(vi.fn())}
+            watchedPrs={watchedPrs}
+            onToggleWatchPr={toggleWatchPr}
+          />
+          <button
+            type="button"
+            onClick={() => recordWakeContext({ repo: 'acme/ferryx', number: 12 }, 'PR #12 CI check failed on abc1234')}
+          >
+            Record wake
+          </button>
+        </div>
+      );
+    }
+
+    render(<Harness />);
+    fireEvent.click(screen.getByTestId('pr-watch-toggle-12'));
+    expect(await screen.findByTestId('pr-watch-badge-12')).toHaveTextContent('Watching');
+    const stored = JSON.parse(window.localStorage.getItem(PR_WATCH_STORAGE_KEY) ?? '{}');
+    expect(stored['acme/ferryx#12']).toEqual({ watched: true, lastEventContext: null });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Record wake' }));
+    expect(screen.getByTestId('pr-watch-badge-12')).toHaveAttribute(
+      'title',
+      'PR #12 CI check failed on abc1234',
+    );
   });
 });

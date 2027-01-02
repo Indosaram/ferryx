@@ -1884,6 +1884,205 @@ fn stage_element_pick(
     snapshot
 }
 
+/// Arms the Design-Mode element picker (`Inspect for Agent`) with visual highlight overlay,
+/// floating selector/dimension badge, and Escape-to-cancel.
+pub async fn cmd_browser_pick_element_start<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: State<'_, Arc<BrowserManager>>,
+    browser_id: String,
+) -> Result<(), IpcError> {
+    let _ = manager.get_state(&browser_id)?;
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if crate::browser::agent::page::is_engine_tab(&browser_id) {
+        let token = manager.arm_pick_token(&browser_id);
+        if let Err(error) =
+            crate::browser::agent::cef_backend::arm_design_element_pick(&browser_id, &token).await
+        {
+            manager.clear_pick_tokens(&browser_id);
+            return Err(error.into());
+        }
+        #[cfg(target_os = "macos")]
+        if !crate::browser::cef_engine::is_offscreen(&browser_id) {
+            let host = EngineHoverHost {
+                app: app.clone(),
+                manager: Arc::clone(manager.inner()),
+                browser_id: browser_id.clone(),
+                token,
+            };
+            tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
+                let ticks = crate::browser::pick_hover::interval_ticks();
+                crate::browser::pick_hover::drive(&host, ticks).await;
+            }));
+        }
+        return Ok(());
+    }
+    let webview = browser_webview(&app, manager.inner(), &browser_id)?;
+    let token = manager.arm_pick_token(&browser_id);
+    if let Err(error) = crate::browser::bridge::eval_in_world(
+        webview,
+        crate::browser::agent::cdp::element_picker_arm_script(Some(&token)),
+    )
+    .await
+    {
+        manager.clear_pick_tokens(&browser_id);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+/// Cancels an active Design-Mode element pick, clearing armed tokens, overlay, and listeners.
+pub async fn cmd_browser_pick_element_cancel<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: State<'_, Arc<BrowserManager>>,
+    browser_id: String,
+) -> Result<(), IpcError> {
+    manager.clear_pick_tokens(&browser_id);
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if crate::browser::agent::page::is_engine_tab(&browser_id) {
+        crate::browser::agent::cef_backend::disarm_element_pick(&browser_id).await?;
+        return Ok(());
+    }
+    let webview = browser_webview(&app, manager.inner(), &browser_id)?;
+    crate::browser::bridge::eval_in_world(
+        webview,
+        crate::browser::agent::cdp::element_picker_cancel_script().to_string(),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Finishes an admitted Design-Mode element pick, returning a bounded
+/// [`crate::browser::agent::cdp::PickedElementPayload`] with a cropped PNG screenshot captured
+/// via CDP `Page.captureScreenshot` `clip`.
+pub async fn cmd_browser_pick_element_finish<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: State<'_, Arc<BrowserManager>>,
+    browser_id: String,
+) -> Result<crate::browser::agent::cdp::PickedElementPayload, IpcError> {
+    let state = manager.get_state(&browser_id)?;
+    require_consumed_pick(manager.inner(), &browser_id)?;
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if crate::browser::agent::page::is_engine_tab(&browser_id) {
+        return crate::browser::agent::cef_backend::finish_design_element_pick(&browser_id)
+            .await
+            .map_err(IpcError::from);
+    }
+    let webview = browser_webview(&app, manager.inner(), &browser_id)?;
+    let raw = crate::browser::bridge::eval_in_world(
+        webview.clone(),
+        crate::browser::bridge::PICKER_READ_SCRIPT.to_string(),
+    )
+    .await?;
+    let _ = crate::browser::bridge::eval_in_world(
+        webview,
+        crate::browser::agent::cdp::element_picker_cancel_script().to_string(),
+    )
+    .await;
+    let mut payload = crate::browser::agent::cdp::parse_picked_element_payload(&raw)?;
+    if payload.bounding_rect.width > 0.0 && payload.bounding_rect.height > 0.0 {
+        if let Ok(full) = crate::browser::capture_browser_snapshot(
+            &app,
+            &state.webview_label,
+            SnapshotOptions::png(),
+        )
+        .await
+        {
+            if let Ok(cropped) = crate::browser::picker::element_pick_report(&raw, &full.bytes) {
+                payload.screenshot_png_base64 = Some(cropped.screenshot_png_base64);
+            }
+        }
+    }
+    Ok(payload)
+}
+
+/// Inspects the element at viewport coordinates `(x, y)` directly and attaches a cropped PNG
+/// screenshot via CDP `Page.captureScreenshot` `clip`.
+pub async fn cmd_browser_pick_element_at_point<R: tauri::Runtime>(
+    app: AppHandle<R>,
+    manager: State<'_, Arc<BrowserManager>>,
+    browser_id: String,
+    x: f64,
+    y: f64,
+) -> Result<crate::browser::agent::cdp::PickedElementPayload, IpcError> {
+    let state = manager.get_state(&browser_id)?;
+    #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
+    if crate::browser::agent::page::is_engine_tab(&browser_id) {
+        return crate::browser::agent::cef_backend::pick_element_at_point(&browser_id, x, y)
+            .await
+            .map_err(IpcError::from);
+    }
+    let webview = browser_webview(&app, manager.inner(), &browser_id)?;
+    let script = crate::browser::agent::cdp::element_at_point_script(x, y)?;
+    let raw = crate::browser::bridge::eval_in_world(webview, script).await?;
+    let mut payload = crate::browser::agent::cdp::parse_picked_element_payload(&raw)?;
+    if payload.bounding_rect.width > 0.0 && payload.bounding_rect.height > 0.0 {
+        if let Ok(full) = crate::browser::capture_browser_snapshot(
+            &app,
+            &state.webview_label,
+            SnapshotOptions::png(),
+        )
+        .await
+        {
+            if let Ok(cropped) = crate::browser::picker::element_pick_report(&raw, &full.bytes) {
+                payload.screenshot_png_base64 = Some(cropped.screenshot_png_base64);
+            }
+        }
+    }
+    Ok(payload)
+}
+
+/// Lists attachable page targets from an opt-in local external Chrome instance on
+/// `http://127.0.0.1:<port>/json/list`. Refuses when `enabled == false`.
+pub async fn cmd_browser_external_chrome_list_targets(
+    enabled: bool,
+    port: Option<u16>,
+) -> Result<Vec<crate::browser::agent::external_chrome::ExternalChromeTarget>, IpcError> {
+    let config = crate::browser::agent::external_chrome::ExternalChromeConfig {
+        enabled,
+        port: port.unwrap_or(crate::browser::agent::external_chrome::DEFAULT_EXTERNAL_CHROME_PORT),
+    };
+    crate::browser::agent::external_chrome::discover_targets(&config)
+        .await
+        .map_err(IpcError::from)
+}
+
+/// Inspects an opt-in external Chrome target for an auth wall and returns a sign-in handoff
+/// signal reusing `login_handoff.rs` and `sign_in_handoff.rs`.
+pub async fn cmd_browser_external_chrome_check_auth_wall(
+    enabled: bool,
+    port: Option<u16>,
+    target_id: String,
+    initial_url: String,
+) -> Result<Option<crate::browser::agent::external_chrome::ExternalChromeAuthWallSignal>, IpcError>
+{
+    let config = crate::browser::agent::external_chrome::ExternalChromeConfig {
+        enabled,
+        port: port.unwrap_or(crate::browser::agent::external_chrome::DEFAULT_EXTERNAL_CHROME_PORT),
+    };
+    let targets = crate::browser::agent::external_chrome::discover_targets(&config)
+        .await
+        .map_err(IpcError::from)?;
+    let target = targets
+        .into_iter()
+        .find(|candidate| candidate.id == target_id)
+        .ok_or_else(|| {
+            IpcError::new(
+                IpcErrorCode::BrowserNotFound,
+                format!("external Chrome target '{target_id}' not found"),
+            )
+        })?;
+    let mut session =
+        crate::browser::agent::external_chrome::ExternalChromeSession::connect(&config, &target)
+            .await
+            .map_err(IpcError::from)?;
+    let result = session
+        .inspect_auth_wall(&initial_url, None)
+        .await
+        .map_err(IpcError::from);
+    session.close().await;
+    result
+}
+
 #[cfg(test)]
 mod trusted_dispatch_tests {
     use super::*;

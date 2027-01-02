@@ -1,15 +1,25 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { DesktopChatPane } from "./DesktopChatPane";
+import { MidThreadSwitchConfirmation, PaneExecutionModeControls } from "./PaneExecutionModeControls";
 import type { RenderChatPaneArgs } from "./TerminalSplitView";
 import type { DesktopChatIdentity } from "../lib/desktopChat";
 import { desktopChatIdentity, desktopChatFileStagingTransport, desktopChatIpcTransport } from "../lib/desktopChatIpc";
 import { DESKTOP_CHAT_FILE_CAPABILITY, type DesktopChatFileStaging } from "../lib/desktopChatLane";
 import { openMachineSettings } from "../lib/browserExtensions";
 import { openExternal } from "../lib/externalLinks";
+import {
+  buildDropToPtyDescriptor,
+  buildMidThreadHandoffSummary,
+  isStructuredExecutionMode,
+  resolvePaneExecutionMode,
+  type MidThreadSwitchRequest,
+  type PaneExecutionMode,
+} from "../lib/paneExecutionMode";
 import { usePaneChatPreferences } from "../lib/usePaneChatPreferences";
 import { toIpcError } from "../lib/tauri";
 import { plainError, type PlainError } from "../lib/userFacingError";
 import { ChatDensityProvider } from "../remote/chat/ChatDensityContext";
+import type { ComposerHarnessChoices } from "../remote/chat/composer/composerTypes";
 import { ErrorNote } from "./ui/ErrorNote";
 
 export function LocalChatPane({
@@ -31,6 +41,12 @@ export function LocalChatPane({
   onContinueInNewPane,
   continuationHeld,
   harnessChoices,
+  executionMode,
+  onExecutionModeChange,
+  onMidThreadSwitch,
+  onDropToRawTerminal,
+  structuredUsage = null,
+  structuredRecentTurns,
   headerActions,
 }: RenderChatPaneArgs & { headerActions?: ReactNode }) {
   const chatSession = useMemo(() => (session.agentType || !agentType ? session : { ...session, agentType }), [session, agentType]);
@@ -39,6 +55,149 @@ export function LocalChatPane({
   const [error, setError] = useState<PlainError | null>(null);
   const [attempt, setAttempt] = useState(0);
   const backendSessionId = chatSession.backendSessionId;
+
+  const propExecutionMode = useMemo(
+    () => resolvePaneExecutionMode(executionMode ?? chatSession.executionMode),
+    [chatSession.executionMode, executionMode],
+  );
+  const [localExecutionMode, setLocalExecutionMode] = useState<PaneExecutionMode>(propExecutionMode);
+  useEffect(() => {
+    setLocalExecutionMode(propExecutionMode);
+  }, [propExecutionMode]);
+  const activeExecutionMode = onExecutionModeChange ? propExecutionMode : localExecutionMode;
+  const isStructured = isStructuredExecutionMode(activeExecutionMode);
+  const currentHarness = isStructured
+    ? activeExecutionMode.harnessId
+    : (chatSession.agentType?.trim().toLowerCase() || "claude");
+
+  const [pendingSwitch, setPendingSwitch] = useState<MidThreadSwitchRequest | null>(null);
+  const [switchingHarness, setSwitchingHarness] = useState(false);
+
+  const handleExecutionModeChange = useCallback(
+    (nextMode: PaneExecutionMode) => {
+      const enriched: PaneExecutionMode =
+        nextMode.mode === "structured"
+          ? {
+              ...nextMode,
+              threadId: nextMode.threadId ?? chatSession.providerSession?.id ?? null,
+            }
+          : { mode: "pty" };
+      if (!onExecutionModeChange) {
+        setLocalExecutionMode(enriched);
+      }
+      onExecutionModeChange?.(enriched);
+      if (enriched.mode === "pty") {
+        setPendingSwitch(null);
+      }
+    },
+    [chatSession.providerSession?.id, onExecutionModeChange],
+  );
+
+  const handleRequestHarnessSwitch = useCallback(
+    (toHarness: string) => {
+      const target = toHarness.trim().toLowerCase();
+      if (!target) return;
+      const crossHarness = target !== currentHarness;
+      const handoffSummary = crossHarness
+        ? buildMidThreadHandoffSummary(structuredRecentTurns ?? [], {
+            fromHarness: currentHarness,
+            toHarness: target,
+            worktreePath: chatSession.cwd,
+          })
+        : "";
+      setPendingSwitch({
+        fromHarness: currentHarness,
+        toHarness: target,
+        toModel: null,
+        handoffSummary,
+      });
+    },
+    [chatSession.cwd, currentHarness, structuredRecentTurns],
+  );
+
+  const handleConfirmHarnessSwitch = useCallback(
+    async (confirmed: MidThreadSwitchRequest) => {
+      setSwitchingHarness(true);
+      try {
+        await onMidThreadSwitch?.(confirmed);
+        const crossHarness =
+          confirmed.fromHarness.trim().toLowerCase() !== confirmed.toHarness.trim().toLowerCase();
+        const nextMode: PaneExecutionMode = {
+          mode: "structured",
+          harnessId: confirmed.toHarness.trim().toLowerCase(),
+          modelId: confirmed.toModel ?? null,
+          effort: isStructured ? (activeExecutionMode.effort ?? null) : null,
+          threadId: crossHarness ? null : (isStructured ? (activeExecutionMode.threadId ?? null) : null),
+        };
+        if (!onExecutionModeChange) {
+          setLocalExecutionMode(nextMode);
+        }
+        onExecutionModeChange?.(nextMode);
+        setPendingSwitch(null);
+      } finally {
+        setSwitchingHarness(false);
+      }
+    },
+    [activeExecutionMode, isStructured, onExecutionModeChange, onMidThreadSwitch],
+  );
+
+  const handleDropToRawTerminal = useCallback(() => {
+    const descriptor = buildDropToPtyDescriptor(
+      { ...chatSession, executionMode: activeExecutionMode },
+      { recentTurns: structuredRecentTurns },
+    );
+    handleExecutionModeChange({ mode: "pty" });
+    onDropToRawTerminal?.(descriptor);
+    onShowTerminal();
+  }, [activeExecutionMode, chatSession, handleExecutionModeChange, onDropToRawTerminal, onShowTerminal, structuredRecentTurns]);
+
+  const effectiveHarnessChoices = useMemo<ComposerHarnessChoices | undefined>(() => {
+    if (!harnessChoices) return undefined;
+    if (!isStructured) return harnessChoices;
+    return {
+      others: harnessChoices.others,
+      onOpen: (id) => handleRequestHarnessSwitch(id),
+    };
+  }, [handleRequestHarnessSwitch, harnessChoices, isStructured]);
+
+  const dualModeHeaderActions = useMemo(
+    () => (
+      <>
+        <PaneExecutionModeControls
+          mode={activeExecutionMode}
+          currentHarness={currentHarness}
+          availableHarnesses={harnessChoices?.others}
+          usage={structuredUsage}
+          disabled={switchingHarness}
+          onModeChange={handleExecutionModeChange}
+          onRequestHarnessSwitch={handleRequestHarnessSwitch}
+          onDropToRawTerminal={handleDropToRawTerminal}
+        />
+        {headerActions}
+      </>
+    ),
+    [
+      activeExecutionMode,
+      currentHarness,
+      handleDropToRawTerminal,
+      handleExecutionModeChange,
+      handleRequestHarnessSwitch,
+      harnessChoices?.others,
+      headerActions,
+      structuredUsage,
+      switchingHarness,
+    ],
+  );
+
+  const switchBanner = pendingSwitch ? (
+    <MidThreadSwitchConfirmation
+      request={pendingSwitch}
+      worktreePath={chatSession.cwd}
+      busy={switchingHarness}
+      onCancel={() => setPendingSwitch(null)}
+      onConfirm={(confirmed) => void handleConfirmHarnessSwitch(confirmed)}
+    />
+  ) : undefined;
 
   useEffect(() => {
     let current = true;
@@ -133,12 +292,13 @@ export function LocalChatPane({
         continuationOffers={continuationOffers}
         onContinueInNewPane={onContinueInNewPane}
         continuationHeld={continuationHeld}
-        harnessChoices={harnessChoices}
+        harnessChoices={effectiveHarnessChoices}
         onOpenFile={handleOpenFile}
         onOpenExternal={handleOpenExternal}
         toolCallVisibility={toolCallVisibility}
         announceLevel={announceLevel}
-        headerActions={headerActions}
+        headerActions={dualModeHeaderActions}
+        banner={switchBanner}
       />
     </ChatDensityProvider>
   );

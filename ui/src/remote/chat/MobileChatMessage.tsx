@@ -468,6 +468,7 @@ const MobileChatMessageImpl: React.FC<MobileChatMessageProps> = ({
               className
             )}
           >
+            {headerSlot}
             <ReferenceTurnUsage meta={referenceMeta} />
             <div
               data-testid="user-message-bubble"

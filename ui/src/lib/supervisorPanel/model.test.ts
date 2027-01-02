@@ -580,6 +580,29 @@ describe("supervisor panel events", () => {
     expect(next.rules).toEqual([]);
     expect(buildPanelView(next, options).rulesLine).toBe("No standing rules.");
   });
+
+  it("ignores slim panel.session and malformed panel frames without throwing", () => {
+    expect(applyPanelEvent(panelSnapshotFixture, { type: "panel.session" })).toBe(panelSnapshotFixture);
+    expect(
+      applyPanelEvent(panelSnapshotFixture, {
+        type: "panel.decision",
+        sessionRef: "mac:relay",
+        decision: undefined,
+      } as unknown as PanelEvent),
+    ).toBe(panelSnapshotFixture);
+    expect(
+      applyPanelEvent(panelSnapshotFixture, {
+        type: "panel.action",
+        action: undefined,
+      } as unknown as PanelEvent),
+    ).toBe(panelSnapshotFixture);
+    expect(
+      applyPanelEvent(panelSnapshotFixture, {
+        type: "panel.rules",
+        rules: null,
+      } as unknown as PanelEvent),
+    ).toBe(panelSnapshotFixture);
+  });
 });
 
 describe("sessions the supervisor cannot act on", () => {

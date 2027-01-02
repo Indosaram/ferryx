@@ -2166,6 +2166,30 @@ impl AgentEventBus {
                 .any(|(mark, id, _)| *mark > after && id.as_deref() != Some(request_id))
     }
 
+    /// Highest input sequence mark recorded on `session_id` excluding `exclude_request_id`,
+    /// failing closed via `evicted_through` if older marks fell out of the bounded ledger.
+    /// Input on other sessions never advances this watermark.
+    pub fn latest_human_input_seq(
+        &self,
+        session_id: &str,
+        exclude_request_id: Option<&str>,
+    ) -> u64 {
+        let ledger = self.inputs.lock();
+        let Some(session) = ledger.sessions.get(session_id) else {
+            return 0;
+        };
+        let retained = session
+            .marks
+            .iter()
+            .rev()
+            .find(|(_, id, _)| match exclude_request_id {
+                Some(excluded) => id.as_deref() != Some(excluded),
+                None => true,
+            })
+            .map_or(0, |(mark, _, _)| *mark);
+        retained.max(session.evicted_through)
+    }
+
     /// Whether any input (a request's, raw keys) reached `session_id` after `from_ms` and up to
     /// `to_ms` (bus clock), or `None` when this bus cannot say: it began recording later, or a
     /// mark of that span fell out of the bounded ledger.
