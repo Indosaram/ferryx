@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   isRemoteSessionGoneCode,
   isTransientRemoteReconnectError,
+  notifyPairedNotSent,
   PAIRED_REMOTE_WATCHER_RETRY_INTERVAL_MS,
   startPairedRemoteWatcher,
   type PairedRemoteWatcherProject,
@@ -907,6 +908,388 @@ describe("paired panes whose owner restores them", () => {
       expect(b.pane("ended-0").lifecycle).toBe("exited");
       expect(b.pane("held-0").recoveryState).toMatchObject({ reason: "CONTROL_CONFLICT" });
       b.stop();
+    });
+  });
+
+  describe("doubtful connected verification against daemon status", () => {
+    const project: PairedRemoteWatcherProject = {
+      workspaceId: PAIRED_WORKSPACE_ID,
+      target: { kind: "pairedDaemon", hostId: HOST_ID },
+    };
+    const conflictFailure = {
+      kind: "disconnected" as const,
+      message: "CONTROL_CONFLICT",
+      holder: "Phone",
+      takeover: true,
+    };
+
+    const startTestWatcher = async (
+      initial: TerminalSession,
+      refreshPaired: (
+        workspaceId: string,
+        sessionId: string,
+        onResult: (result: LocalRecoveryAdmissionResult) => void,
+      ) => () => void = () => () => undefined,
+    ) => {
+      let state = makeState([initial]);
+      let emit!: (status: TerminalRemoteStatus) => void;
+      let notifySaved: () => void = () => {};
+      const stop = startPairedRemoteWatcher({
+        listProjects: () => [project],
+        getState: (id) => (id === PAIRED_WORKSPACE_ID ? state : null),
+        dispatch: (_id, action) => {
+          state = workspaceReducer(state, action);
+          notifySaved();
+        },
+        subscribeSnapshots: (listener) => {
+          notifySaved = listener;
+          return () => undefined;
+        },
+        refreshPaired,
+        subscribeStatus: async (handler) => {
+          emit = handler;
+          return () => undefined;
+        },
+        subscribeReachability: () => () => undefined,
+        getReachability: () => ({ supported: true, entry: null }),
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      return {
+        stop,
+        pane: () => state.sessions[initial.id]!,
+        restore: (snapshot: TerminalSession) => {
+          state = workspaceReducer(state, {
+            type: "RESTORE_WORKSPACE",
+            state: { ...state, sessions: { ...state.sessions, [initial.id]: snapshot } },
+          });
+          notifySaved();
+        },
+        push: (status: Partial<TerminalRemoteStatus>) =>
+          emit({
+            sessionId: "paired-proxy-1",
+            descriptor: matchingDescriptor(),
+            generation: 0,
+            failure: null,
+            replayGap: null,
+            ...status,
+          } as TerminalRemoteStatus),
+      };
+    };
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+      native.getTerminalRemoteStatus.mockReset();
+    });
+
+    it("(a) connects at generation 1 after owner handover from 38 when daemon confirms connected(1)", async () => {
+      native.getTerminalRemoteStatus.mockResolvedValue({
+        type: "remoteSessionDetailsOk",
+        details: null,
+        legacyDirectSsh: false,
+        paired: { state: "connected", generation: 1, failure: null },
+      });
+      const w = await startTestWatcher(pairedSession({ remoteConnectionState: "connected", remoteGeneration: 38 }));
+
+      w.push({ state: "reconnecting", generation: 0 });
+      expect(w.pane().remoteConnectionState).toBe("reconnecting");
+
+      w.push({ state: "connected", generation: 1 });
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(native.getTerminalRemoteStatus).toHaveBeenCalledTimes(1);
+      expect(w.pane()).toMatchObject({
+        remoteConnectionState: "connected",
+        remoteGeneration: 1,
+        recoveryState: null,
+      });
+
+      // High-water moved down to 1, so generation 2 connects directly without re-asking.
+      w.push({ state: "connected", generation: 2 });
+      expect(native.getTerminalRemoteStatus).toHaveBeenCalledTimes(1);
+      expect(w.pane().remoteGeneration).toBe(2);
+      w.stop();
+    });
+
+    it("(b) connects at generation 1 after CONTROL_CONFLICT and Use here, and drops a stale refusal when Use here connects at 42", async () => {
+      native.getTerminalRemoteStatus.mockResolvedValueOnce({
+        type: "remoteSessionDetailsOk",
+        details: null,
+        legacyDirectSsh: false,
+        paired: { state: "connected", generation: 1, failure: null },
+      });
+      const w = await startTestWatcher(pairedSession({ remoteConnectionState: "connected", remoteGeneration: 38 }));
+
+      w.push({ state: "disconnected", generation: 0, failure: conflictFailure });
+      expect(w.pane().recoveryState).toEqual({ phase: "blocked", reason: "CONTROL_CONFLICT" });
+
+      w.push({ state: "connected", generation: 1 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(w.pane()).toMatchObject({
+        remoteConnectionState: "connected",
+        remoteGeneration: 1,
+        recoveryState: null,
+      });
+
+      // Now connected at 38, PAIRED_NOT_SENT asks the daemon; before that old CONTROL_CONFLICT
+      // answer returns, "Use here" connects at 42. The stale answer must not overwrite 42.
+      w.push({ state: "connected", generation: 38 });
+      let resolveOldRead!: (value: unknown) => void;
+      native.getTerminalRemoteStatus
+        .mockImplementationOnce(() => new Promise((resolve) => { resolveOldRead = resolve; }))
+        .mockResolvedValueOnce({
+          type: "remoteSessionDetailsOk",
+          details: null,
+          legacyDirectSsh: false,
+          paired: { state: "connected", generation: 42, failure: null },
+        });
+      notifyPairedNotSent("paired-proxy-1");
+      w.push({ state: "connected", generation: 42 });
+      expect(w.pane()).toMatchObject({ remoteConnectionState: "connected", remoteGeneration: 42, recoveryState: null });
+
+      resolveOldRead({
+        type: "remoteSessionDetailsOk",
+        details: null,
+        legacyDirectSsh: false,
+        paired: { state: "disconnected", generation: 0, failure: conflictFailure },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(w.pane()).toMatchObject({
+        remoteConnectionState: "connected",
+        remoteGeneration: 42,
+        recoveryState: null,
+      });
+      w.stop();
+    });
+
+    it("(c) keeps the take-over card on late connected(38) push, refreshPaired ready, and stale RESTORE_WORKSPACE", async () => {
+      native.getTerminalRemoteStatus.mockResolvedValue({
+        type: "remoteSessionDetailsOk",
+        details: null,
+        legacyDirectSsh: false,
+        paired: { state: "disconnected", generation: 0, failure: conflictFailure },
+      });
+      let readyCallback: ((result: LocalRecoveryAdmissionResult) => void) | null = null;
+      const staleConnected = pairedSession({ remoteConnectionState: "connected", remoteGeneration: 38, recoveryState: null });
+      const w = await startTestWatcher(staleConnected, (_ws, _sid, onResult) => {
+        readyCallback = onResult;
+        return () => undefined;
+      });
+
+      // Start a refreshPaired in flight while reconnecting, then receive CONTROL_CONFLICT.
+      w.push({ state: "reconnecting", generation: 0 });
+      await vi.advanceTimersByTimeAsync(PAIRED_REMOTE_WATCHER_RETRY_INTERVAL_MS);
+      expect(readyCallback).not.toBeNull();
+
+      w.push({ state: "disconnected", generation: 0, failure: conflictFailure });
+      expect(w.pane().recoveryState).toEqual({ phase: "blocked", reason: "CONTROL_CONFLICT" });
+
+      // 1. Late connected(38) push: daemon says CONTROL_CONFLICT -> card stays.
+      w.push({ state: "connected", generation: 38 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(w.pane()).toMatchObject({
+        remoteConnectionState: "disconnected",
+        recoveryState: { phase: "blocked", reason: "CONTROL_CONFLICT" },
+      });
+
+      // 2. Late refreshPaired "ready" with connected(38): asks daemon -> card stays.
+      readyCallback!({ kind: "ready", session: staleConnected });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(w.pane()).toMatchObject({
+        remoteConnectionState: "disconnected",
+        recoveryState: { phase: "blocked", reason: "CONTROL_CONFLICT" },
+      });
+
+      // 3. Stale RESTORE_WORKSPACE snapshot with connected(38): asks daemon -> card restored.
+      w.restore(staleConnected);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(w.pane()).toMatchObject({
+        remoteConnectionState: "disconnected",
+        recoveryState: { phase: "blocked", reason: "CONTROL_CONFLICT" },
+      });
+      w.stop();
+    });
+
+    it("(d) re-asks boundedly when a push arrives while a status read is in flight so the push wins", async () => {
+      let resolveFirst!: (value: unknown) => void;
+      native.getTerminalRemoteStatus
+        .mockImplementationOnce(() => new Promise((resolve) => { resolveFirst = resolve; }))
+        .mockResolvedValueOnce({
+          type: "remoteSessionDetailsOk",
+          details: null,
+          legacyDirectSsh: false,
+          paired: { state: "disconnected", generation: 0, failure: conflictFailure },
+        });
+      const w = await startTestWatcher(pairedSession({ remoteConnectionState: "connected", remoteGeneration: 38 }));
+
+      w.push({ state: "disconnected", generation: 0, failure: conflictFailure });
+      w.push({ state: "connected", generation: 38 });
+      expect(native.getTerminalRemoteStatus).toHaveBeenCalledTimes(1);
+
+      // A newer refusal push arrives before the first read settles with a stale connected(38).
+      w.push({ state: "disconnected", generation: 0, failure: conflictFailure });
+      resolveFirst({
+        type: "remoteSessionDetailsOk",
+        details: null,
+        legacyDirectSsh: false,
+        paired: { state: "connected", generation: 38, failure: null },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(native.getTerminalRemoteStatus).toHaveBeenCalledTimes(2);
+      expect(w.pane()).toMatchObject({
+        remoteConnectionState: "disconnected",
+        recoveryState: { phase: "blocked", reason: "CONTROL_CONFLICT" },
+      });
+      w.stop();
+    });
+
+    it("(e) retries a failed status read on the 30 s timer so the pane does not stay dead", async () => {
+      native.getTerminalRemoteStatus
+        .mockRejectedValueOnce(new Error("daemon busy"))
+        .mockResolvedValueOnce({
+          type: "remoteSessionDetailsOk",
+          details: null,
+          legacyDirectSsh: false,
+          paired: { state: "connected", generation: 1, failure: null },
+        });
+      const w = await startTestWatcher(pairedSession({ remoteConnectionState: "connected", remoteGeneration: 38 }));
+
+      w.push({ state: "disconnected", generation: 0, failure: conflictFailure });
+      w.push({ state: "connected", generation: 1 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(native.getTerminalRemoteStatus).toHaveBeenCalledTimes(1);
+      expect(w.pane().recoveryState).toEqual({ phase: "blocked", reason: "CONTROL_CONFLICT" });
+
+      await vi.advanceTimersByTimeAsync(PAIRED_REMOTE_WATCHER_RETRY_INTERVAL_MS);
+      expect(native.getTerminalRemoteStatus).toHaveBeenCalledTimes(2);
+      expect(w.pane()).toMatchObject({
+        remoteConnectionState: "connected",
+        remoteGeneration: 1,
+        recoveryState: null,
+      });
+      w.stop();
+    });
+
+    it("marks the pane for the next 30 s retry after three overtaken verify answers", async () => {
+      const resolvers: Array<(value: unknown) => void> = [];
+      native.getTerminalRemoteStatus
+        .mockImplementationOnce(() => new Promise((resolve) => { resolvers.push(resolve); }))
+        .mockImplementationOnce(() => new Promise((resolve) => { resolvers.push(resolve); }))
+        .mockImplementationOnce(() => new Promise((resolve) => { resolvers.push(resolve); }))
+        .mockResolvedValueOnce({
+          type: "remoteSessionDetailsOk",
+          details: null,
+          legacyDirectSsh: false,
+          paired: { state: "connected", generation: 1, failure: null },
+        });
+      const w = await startTestWatcher(pairedSession({ remoteConnectionState: "connected", remoteGeneration: 38 }));
+
+      w.push({ state: "disconnected", generation: 0, failure: conflictFailure });
+      w.push({ state: "connected", generation: 1 });
+      expect(native.getTerminalRemoteStatus).toHaveBeenCalledTimes(1);
+
+      // Three answers are overtaken by pushes while each read is in flight; the third
+      // swallows a connected(1) push and exhausts the inline retry cap.
+      w.push({ state: "disconnected", generation: 0, failure: conflictFailure });
+      resolvers[0]!({
+        type: "remoteSessionDetailsOk",
+        details: null,
+        legacyDirectSsh: false,
+        paired: { state: "disconnected", generation: 0, failure: conflictFailure },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(native.getTerminalRemoteStatus).toHaveBeenCalledTimes(2);
+
+      w.push({ state: "disconnected", generation: 0, failure: conflictFailure });
+      resolvers[1]!({
+        type: "remoteSessionDetailsOk",
+        details: null,
+        legacyDirectSsh: false,
+        paired: { state: "disconnected", generation: 0, failure: conflictFailure },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(native.getTerminalRemoteStatus).toHaveBeenCalledTimes(3);
+
+      w.push({ state: "connected", generation: 1 });
+      resolvers[2]!({
+        type: "remoteSessionDetailsOk",
+        details: null,
+        legacyDirectSsh: false,
+        paired: { state: "disconnected", generation: 0, failure: conflictFailure },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(native.getTerminalRemoteStatus).toHaveBeenCalledTimes(3);
+      expect(w.pane().recoveryState).toEqual({ phase: "blocked", reason: "CONTROL_CONFLICT" });
+
+      // The next 30 s tick retries the marked pane and heals it.
+      await vi.advanceTimersByTimeAsync(PAIRED_REMOTE_WATCHER_RETRY_INTERVAL_MS);
+      expect(native.getTerminalRemoteStatus).toHaveBeenCalledTimes(4);
+      expect(w.pane()).toMatchObject({
+        remoteConnectionState: "connected",
+        remoteGeneration: 1,
+        recoveryState: null,
+      });
+      w.stop();
+    });
+
+    it("reads at most once per pane across store changes for a legacy daemon or failing reads until 30 s or a new push", async () => {
+      const staleConnected = pairedSession({ remoteConnectionState: "connected", remoteGeneration: 38, recoveryState: null });
+
+      // 1. Older local daemon (no `paired` field -> legacy decision).
+      native.getTerminalRemoteStatus.mockResolvedValue({
+        type: "remoteSessionDetailsOk",
+        details: null,
+        legacyDirectSsh: false,
+      });
+      const legacyWatcher = await startTestWatcher(staleConnected);
+      legacyWatcher.push({ state: "disconnected", generation: 0, failure: conflictFailure });
+
+      legacyWatcher.restore(staleConnected);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(native.getTerminalRemoteStatus).toHaveBeenCalledTimes(1);
+
+      legacyWatcher.restore(staleConnected);
+      legacyWatcher.restore(staleConnected);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(native.getTerminalRemoteStatus).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(PAIRED_REMOTE_WATCHER_RETRY_INTERVAL_MS);
+      expect(native.getTerminalRemoteStatus).toHaveBeenCalledTimes(2);
+
+      legacyWatcher.restore(staleConnected);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(native.getTerminalRemoteStatus).toHaveBeenCalledTimes(2);
+
+      // A new push clears the throttle so a subsequent stale restore reads once again.
+      legacyWatcher.push({ state: "disconnected", generation: 0, failure: conflictFailure });
+      legacyWatcher.restore(staleConnected);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(native.getTerminalRemoteStatus).toHaveBeenCalledTimes(3);
+      legacyWatcher.stop();
+
+      // 2. Reads that keep failing do not flood on store changes either.
+      native.getTerminalRemoteStatus.mockReset();
+      native.getTerminalRemoteStatus.mockRejectedValue(new Error("daemon busy"));
+      const failingWatcher = await startTestWatcher(staleConnected);
+      failingWatcher.push({ state: "disconnected", generation: 0, failure: conflictFailure });
+
+      failingWatcher.restore(staleConnected);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(native.getTerminalRemoteStatus).toHaveBeenCalledTimes(1);
+
+      failingWatcher.restore(staleConnected);
+      failingWatcher.restore(staleConnected);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(native.getTerminalRemoteStatus).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(PAIRED_REMOTE_WATCHER_RETRY_INTERVAL_MS);
+      expect(native.getTerminalRemoteStatus).toHaveBeenCalledTimes(2);
+      failingWatcher.stop();
     });
   });
 

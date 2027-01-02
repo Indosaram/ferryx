@@ -28,6 +28,7 @@ pub const NATIVE_TERMINAL_PRESENTATION_WAIT: std::time::Duration =
 /// until the previous one's receipt arrived. Emitting it lets the command return as soon as the
 /// PTY write lands, while the anchor still updates a moment later.
 pub const NATIVE_TERMINAL_INPUT_RECEIPT_EVENT: &str = "native_terminal_input_receipt";
+pub const PAIRED_SESSION_NOT_SENT_EVENT: &str = "paired_session_not_sent";
 use crate::composition::{CellMetrics, LogicalBounds, SurfaceCompositionLayout};
 use crate::input::NativeTerminalInput;
 use crate::snapshot_slot::{PresentedFrame, SnapshotSlot};
@@ -1076,7 +1077,19 @@ async fn dispatch_pty_resizes<F, Fut>(
     }
 }
 
-fn install_pty_resize_dispatcher<L: DaemonLifecycle>(
+fn is_paired_not_sent(error: &IpcError) -> bool {
+    error.code.to_string() == "PAIRED_NOT_SENT"
+        || error
+            .details
+            .as_ref()
+            .and_then(|details| details.get("message"))
+            .and_then(|value| value.as_str())
+            == Some("PAIRED_NOT_SENT")
+        || error.message.trim() == "PAIRED_NOT_SENT"
+}
+
+fn install_pty_resize_dispatcher<R: Runtime, L: DaemonLifecycle>(
+    app: AppHandle<R>,
     state: &NativeTerminalSurfaceHostState,
     daemon_client: Arc<DaemonClient<L>>,
 ) {
@@ -1115,10 +1128,39 @@ fn install_pty_resize_dispatcher<L: DaemonLifecycle>(
             tracing::warn!(session_id, %error, "Failed to queue native terminal PTY redraw");
         }
     }));
+    let notified = Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new()));
     tauri::async_runtime::spawn(ferryx_foundation::task::boxed(async move {
         dispatch_pty_resizes(receiver, |session_id, cols, rows| {
             let daemon_client = Arc::clone(&daemon_client);
-            async move { daemon_client.resize_terminal(&session_id, cols, rows).await }
+            let app = app.clone();
+            let notified = Arc::clone(&notified);
+            async move {
+                let result = daemon_client.resize_terminal(&session_id, cols, rows).await;
+                match &result {
+                    Ok(()) => {
+                        notified.lock().remove(&session_id);
+                    }
+                    Err(error) if is_paired_not_sent(error) => {
+                        let first = {
+                            let mut guard = notified.lock();
+                            if guard.len() > 256 {
+                                guard.clear();
+                            }
+                            guard.insert(session_id.clone())
+                        };
+                        if first {
+                            let _ = crate::window_router::emit_to_session_owner(
+                                &app,
+                                &session_id,
+                                PAIRED_SESSION_NOT_SENT_EVENT,
+                                serde_json::json!({ "sessionId": session_id }),
+                            );
+                        }
+                    }
+                    Err(_) => {}
+                }
+                result
+            }
         })
         .await;
     }));
@@ -1287,7 +1329,7 @@ where
         deadline,
     } = params;
     let rollback_app = app.clone();
-    install_pty_resize_dispatcher(state, Arc::clone(daemon_client));
+    install_pty_resize_dispatcher(app.clone(), state, Arc::clone(daemon_client));
     let logical_bounds = match (bounds, scale_factor) {
         (Some(rect), Some(scale)) if scale.is_finite() && scale > 0.0 => Some(LogicalBounds {
             x: rect.x,
