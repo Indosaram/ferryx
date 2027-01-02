@@ -485,6 +485,7 @@ export async function scenario({ cluster, plan, options, report }) {
       let tookOver = false;
       const row = { step, client: client.name };
       (report.lines ??= []).push(row);
+      const fail = (what) => (client.old ? inform(client, step, what) : report.failures.push(`${step}: ${client.name} ${what}`));
       const numbers = () => [...text.matchAll(new RegExp(`^${label}-(\\d+)-`, 'gm'))].map((match) => Number(match[1]));
       try {
         if (client instanceof Phone) await client.openSession(sessionId);
@@ -497,8 +498,8 @@ export async function scenario({ cluster, plan, options, report }) {
         row.ms = Date.now() - started;
         if (client instanceof Desktop) ({ text, rereads: row.rereads } = await client.paneHistory(leafId));
       } catch (error) {
-        report.failures.push(`${step}: ${client.name}: ${error.message}; it ends with ${JSON.stringify(text.trimEnd().slice(-300))}`);
-        log(`FAIL ${report.failures.at(-1)}`);
+        fail(`${error.message}; it ends with ${JSON.stringify(text.trimEnd().slice(-300))}`);
+        log(`FAIL ${step}: ${client.name}: ${error.message}`);
       }
       writeFileSync(path.join(evidence, `lines-${label}-${client.name}.txt`), text);
       await client.screenshot(`lines-${label}`);
@@ -511,9 +512,9 @@ export async function scenario({ cluster, plan, options, report }) {
       const notices = text.split(MISSED_OUTPUT).length - 1;
       Object.assign(row, { tookOver, first: printed[0] ?? null, last: printed.at(-1) ?? null, shown: printed.length, twice: shown.length - printed.length, holes: holes.slice(0, 5), notices });
       log(`${step}: ${JSON.stringify(row)}`);
-      if (holes.length > 0 && notices === 0) report.failures.push(`${step}: ${client.name} lacks lines ${JSON.stringify(holes.slice(0, 5))} and does not say so`);
-      if (client instanceof Desktop && holes.length === 0 && notices > 0) report.failures.push(`${step}: ${client.name} has every line and says that some are missing`);
-      if (row.twice > 0) report.failures.push(`${step}: ${client.name} shows ${row.twice} lines twice`);
+      if (holes.length > 0 && notices === 0) fail(`lacks lines ${JSON.stringify(holes.slice(0, 5))} and does not say so`);
+      if (client instanceof Desktop && holes.length === 0 && notices > 0) fail(`has every line and says that some are missing`);
+      if (row.twice > 0) fail(`shows ${row.twice} lines twice`);
     }
   };
   /** Notes, with its time, what a machine's daemon sends whoever shows a session; changes nothing. */
@@ -710,16 +711,16 @@ export async function scenario({ cluster, plan, options, report }) {
       // The daemon hands over while the session prints, each time to another successor.
       const sessionsOf = async () => (await a.daemonRpc({ type: 'listSessions' })).sessions.toSorted();
       const before = await sessionsOf();
-      // An old daemon starts a shell of no project for the first phone that reads it. Its directory
-      // is moved into the project: that must not make it one of the project's.
+      // An old daemon starts a shell of no project for the first phone that reads it. After the first
+      // update its directory is moved into the project: that must not make it one of the project's.
+      // (Moved before, the old daemon itself files it under the project and hands it over like that.)
       const described = await Promise.all(before.map((id) => a.daemonRpc({ type: 'describeSession', sessionId: id })));
       const ownerless = described.map(({ session }) => session).filter((session) => !session.workspaceId).map((session) => session.sessionId);
       if (options['old-machine'] === 'a' && ownerless.length === 0) report.failures.push('the old daemon started no shell of no project: this run does not cover one');
-      for (const id of ownerless) await print(`cd '${a.project}'`, id);
       const checkOwnerless = async (round) => {
         for (const id of ownerless) {
           // The word is not in the command, which the shell shows as well.
-          await print(`echo "alive-$((${round} + 1000))-${'${PWD##*/}'}"`, id);
+          await print(`cd '${a.project}' && echo "alive-$((${round} + 1000))-${'${PWD##*/}'}"`, id);
           await ownerHas(`alive-${round + 1000}-${path.basename(a.project)}`, id);
           const { session } = await a.daemonRpc({ type: 'describeSession', sessionId: id });
           if (session.workspaceId) report.failures.push(`handover ${round}: the shell ${id} of no project now belongs to ${session.workspaceId}`);
