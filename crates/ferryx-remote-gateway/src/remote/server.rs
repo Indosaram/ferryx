@@ -768,7 +768,15 @@ pub fn create_remote_router(state: Arc<RemoteGatewayState>) -> Router {
     // a Machine grant with Control.
     #[cfg(feature = "remote-desktop")]
     {
-        router = router.merge(super::remote_desktop::router(Arc::clone(&state)));
+        // Remote desktop drives the whole host, so a device the owner has scoped gets none of it.
+        router = router.merge(
+            super::remote_desktop::router(Arc::clone(&state)).route_layer(
+                axum::middleware::from_fn_with_state(
+                    Arc::clone(&state),
+                    grant_scope::scoped_device_middleware,
+                ),
+            ),
+        );
     }
 
     if cfg!(not(any(test, feature = "test-support"))) {
