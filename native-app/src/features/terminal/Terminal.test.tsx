@@ -594,4 +594,35 @@ describe("options", () => {
     await t.say(GRID);
     screen.getByText(say.find.none);
   });
+
+  it("a daemon that restores its terminals is waited for", async () => {
+    const t = await opened();
+    t.studio.has.sessions = [agent("one", { continuity: { state: "restoring", owned: true } }), agent("two")];
+    await t.does(() => t.studio.subscribed("restart"));
+    screen.getByLabelText(strings.sessions.restoring);
+    t.studio.has.sessions = [agent("one", { continuity: { state: "restored", owned: true } }), agent("two")];
+    await t.does(() => t.studio.subscribed("restart"));
+    screen.getByTestId("restored");
+  });
+
+  it("the list of terminals opens the one that is chosen", async () => {
+    const t = await opened();
+    await fireEvent.press(screen.getByTestId("session-switcher"));
+    await openRow("open:two");
+    await t.phone.settled();
+    screen.getByText(strings.sessions.position(2, 2));
+    expect(t.socket().path).toContain("/api/v1/terminal/two?");
+  });
+
+  it("a new terminal is made from the list and opened", async () => {
+    const sessions = [agent("one"), agent("two")];
+    const t = await opened({ sessions, routes: { "POST /api/v1/sessions": () => {
+      t.studio.has.sessions = [...sessions, session("three", "app", "login")];
+      return answer(session("three", "app", "login"), 201);
+    } } });
+    await fireEvent.press(screen.getByTestId("session-switcher"));
+    await openRow("new-terminal");
+    await t.phone.settled();
+    expect(t.phone.navigation.getCurrentRoute()?.params).toMatchObject({ sessionId: "three" });
+  });
 });
