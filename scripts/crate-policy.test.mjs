@@ -1,8 +1,8 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FORBIDDEN, forbiddenEdges, outsideSources, testedCrates, treeFiles } from "./crate-policy.mjs";
+import { FORBIDDEN, forbiddenEdges, outsideSources, testedCrates, treeFiles, unvendored } from "./crate-policy.mjs";
 
 const tree = crates => {
   const root = mkdtempSync(join(tmpdir(), "crate-policy-"));
@@ -80,4 +80,17 @@ test("src-tauri forbids normal dependencies on server crates while allowing dev-
     expect.stringContaining("src-tauri must not depend on ferryx-account:"),
     expect.stringContaining("src-tauri must not depend on ferryx-relay:"),
   ]);
+});
+
+test("tauri-runtime-wry must resolve to the vendored copy only", () => {
+  const entry = extra => `[[package]]\nname = "tauri-runtime-wry"\nversion = "2.11.4"\n${extra}`;
+  const registry = entry('source = "registry+https://github.com/rust-lang/crates.io-index"\n');
+  expect(unvendored(entry(""))).toEqual([]);
+  for (const lock of [registry, entry("") + registry, ""]) {
+    expect(unvendored(lock)).toEqual([expect.stringContaining("src-tauri/vendor/tauri-runtime-wry only")]);
+  }
+});
+
+test("the repository resolves tauri-runtime-wry to the vendored copy", () => {
+  expect(unvendored(readFileSync(join(import.meta.dir, "..", "Cargo.lock"), "utf8"))).toEqual([]);
 });

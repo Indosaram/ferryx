@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 // Which crates the fleet tests, derived from the tree, and the dependency edges that must not exist.
-//   bun scripts/crate-policy.mjs      fails on an untested crate or a forbidden edge
+//   bun scripts/crate-policy.mjs      fails on an untested crate, a forbidden edge or a dropped patch
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 
@@ -86,6 +86,16 @@ export function outsideSources(root, files) {
     });
 }
 
+// [patch.crates-io] replaces tauri-runtime-wry with src-tauri/vendor: published versions clone tao's
+// Rc across threads and corrupt the heap. A version the patch does not match only makes cargo warn.
+// A path package has no source line in the lockfile.
+export function unvendored(lock) {
+  const found = (Bun.TOML.parse(lock).package ?? []).filter(p => p.name === "tauri-runtime-wry");
+  if (found.length === 1 && !found[0].source) return [];
+  const versions = found.map(p => `${p.version} from ${p.source ?? "a path"}`).join(", ") || "nothing";
+  return [`Cargo.lock must resolve tauri-runtime-wry to src-tauri/vendor/tauri-runtime-wry only, not ${versions}: the copy holds tao's window target in an Arc, without which Linux and Windows desktops corrupt their heap. Carry that change to the new version (see [patch.crates-io] in Cargo.toml)`];
+}
+
 export function treeFiles(root) {
   const p = Bun.spawnSync(["git", "ls-files", "crates"], { cwd: root });
   if (p.exitCode) throw new Error(p.stderr.toString());
@@ -102,6 +112,7 @@ if (import.meta.main) {
     ...crates.filter(m => !NOT_ON_LINUX[m] && !run.includes(`--manifest-path ${relative(".", m)} `)).map(m => `${m} has tests and no fleet job`),
     ...forbiddenEdges(root),
     ...outsideSources(root, files),
+    ...unvendored(readFileSync(join(root, "Cargo.lock"), "utf8")),
   ];
   for (const p of problems) console.log(`crate-policy: ${p}`);
   console.log(`crate-policy: ${crates.length} crates with tests, ${problems.length} problem(s)`);
