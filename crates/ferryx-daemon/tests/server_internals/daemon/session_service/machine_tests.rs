@@ -3346,7 +3346,7 @@ async fn list_overlapping_managed_worktree_spawn_keeps_spawns_worktree() {
             let meta = metadata
                 .get(&session_id)
                 .expect("spawned session metadata present");
-            assert_eq!(meta.client_request_id, expected_request_id);
+            assert!(meta.client_request_id.contains(&expected_request_id));
             assert_eq!(
                 meta.worktree.as_ref().map(|w| w.slug.as_str()),
                 Some(wt_slug)

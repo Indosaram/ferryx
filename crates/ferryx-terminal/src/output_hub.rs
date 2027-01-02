@@ -7154,8 +7154,9 @@ mod tests {
 
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let hub = &hub;
         let (published, mut attachment, ranges) = std::thread::scope(|scope| {
-            let publisher = scope.spawn(|| {
+            let publisher = scope.spawn(move || {
                 ready_tx.send(()).expect("signal publisher ready");
                 go_rx.recv().expect("wait for attach hook");
                 hub.publish("mirror-lock", b"CONCURRENT_AFTER_SUBSCRIBE\r\n".to_vec())
@@ -7164,7 +7165,7 @@ mod tests {
             ready_rx.recv().expect("wait for publisher thread");
 
             let (attachment, ranges, _ownership) = hub
-                .subscribe_with_screen_mirror_for_owner_inner("mirror-lock", None, false, || {
+                .subscribe_with_screen_mirror_for_owner_inner("mirror-lock", None, false, move || {
                     // If the write lock were released between subscribing and reading the screen
                     // seed, a concurrent publish could slip in here and land in both.
                     assert!(
