@@ -238,9 +238,9 @@ public final class TerminalView: ExpoView, UITextInput {
   }
 
   private func abandon(upTo number: Int) {
-    let scrolledOff = undrawn.filter { $0.number <= number }
+    let hidden = undrawn.filter { $0.number <= number }
     undrawn.removeAll { $0.number <= number }
-    scrolledOff.forEach { $0.promise.resolve(nil as Double?) }
+    hidden.forEach { $0.promise.resolve(nil as Double?) }
   }
 
   @objc private func enteredBackground() {
@@ -337,7 +337,7 @@ public final class TerminalView: ExpoView, UITextInput {
     blink = Timer.scheduledTimer(withTimeInterval: blinkSeconds, repeats: true) { [weak self] _ in
       guard let self, let screen = self.screen else { return }
       self.cursorShown.toggle()
-      self.setNeedsDisplay(self.rect(ofRow: screen.cursor.row, scrolledOff: self.hidden))
+      self.setNeedsDisplay(self.rect(ofRow: screen.cursor.row, scrolledOff: self.scrolledOff))
     }
   }
 
@@ -485,7 +485,7 @@ public final class TerminalView: ExpoView, UITextInput {
     recognizer.setTranslation(.zero, in: self)
   }
 
-  /// Moves what is scrolledOff into view first, then asks the host for other rows.
+  /// Moves what is hidden into view first, then asks the host for other rows.
   private func scroll(_ distance: CGFloat) {
     guard let screen else { return }
     let rest = viewport.dragDown(distance, screen, height: bounds.height, cellHeight: renderer.cellHeight)
