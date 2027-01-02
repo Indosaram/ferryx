@@ -1,5 +1,5 @@
 // Deterministic fake clock, network status, and deferred helper for Jest tests (no sleeps).
-import type { Clock, NetworkStatus } from "../ports";
+import type { Clock, NetworkStatus } from "../sendPorts";
 
 interface ScheduledTask {
   readonly id: number;
@@ -49,6 +49,33 @@ export function createFakeClock(initialNowMs = 1_700_000_000_000): FakeClock {
       tasks.push(task);
       return () => {
         task.cancelled = true;
+      };
+    },
+    every(ms, callback) {
+      const interval = Math.max(1, ms);
+      let cancelled = false;
+      let cancelCurrent: (() => void) | null = null;
+      const schedule = () => {
+        if (cancelled) return;
+        const task: ScheduledTask = {
+          id: nextId++,
+          runAt: currentMs + interval,
+          callback: () => {
+            if (cancelled) return;
+            callback();
+            schedule();
+          },
+          cancelled: false,
+        };
+        tasks.push(task);
+        cancelCurrent = () => {
+          task.cancelled = true;
+        };
+      };
+      schedule();
+      return () => {
+        cancelled = true;
+        cancelCurrent?.();
       };
     },
     advance(ms) {
@@ -102,8 +129,8 @@ export function createDeferred<T>(): Deferred<T> {
   return { promise, resolve, reject };
 }
 
-export const flushMicrotasks = async (): Promise<void> => {
-  await Promise.resolve();
-  await Promise.resolve();
-  await Promise.resolve();
+export const flushMicrotasks = async (turns = 10): Promise<void> => {
+  for (let i = 0; i < turns; i += 1) {
+    await Promise.resolve();
+  }
 };

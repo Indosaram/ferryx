@@ -1,5 +1,5 @@
 import { MailError } from "../../data/errors";
-import type { SendTransport } from "../ports";
+import type { SendTransport } from "../sendPorts";
 import { createIdempotentSendQueue, createUndoSendController } from "../undoSend";
 import { createDeferred, createFakeClock, createFakeNetwork, flushMicrotasks } from "./testHelpers";
 

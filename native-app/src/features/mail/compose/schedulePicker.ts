@@ -1,5 +1,5 @@
 // Schedule Picker presets, custom date/time validation & controller (Contract §6a + §8 fixes).
-import type { Clock } from "./ports";
+import type { Clock } from "./sendPorts";
 
 export type SchedulePresetId =
   | "in1Hour"

@@ -6,7 +6,7 @@ import type {
   HandoffTarget,
   ScheduledSendTransport,
   SendLaterItem,
-} from "../ports";
+} from "../sendPorts";
 import {
   computeSchedulePresets,
   createSchedulePickerController,

@@ -219,13 +219,13 @@ describe("RecipientAutocomplete", () => {
       { wrapper: TestProviders },
     );
 
-    fireEvent.changeText(getByTestId("recipient-input"), "mi");
-    act(() => {
+    await fireEvent.changeText(getByTestId("recipient-input"), "mi");
+    await act(async () => {
       jest.advanceTimersByTime(RECIPIENT_SEARCH_DEBOUNCE_MS);
     });
 
-    fireEvent.changeText(getByTestId("recipient-input"), "min");
-    act(() => {
+    await fireEvent.changeText(getByTestId("recipient-input"), "min");
+    await act(async () => {
       jest.advanceTimersByTime(RECIPIENT_SEARCH_DEBOUNCE_MS);
     });
 
@@ -242,7 +242,7 @@ describe("RecipientAutocomplete", () => {
     expect(() => getByText("Stale User")).toThrow();
 
     // Selecting group appends all members.
-    fireEvent.press(getByTestId("recipient-suggestion-0"));
+    await fireEvent.press(getByTestId("recipient-suggestion-0"));
     expect(onChange).toHaveBeenCalledWith("a@example.com, b@example.com");
   });
 
@@ -268,31 +268,31 @@ describe("RecipientAutocomplete", () => {
     );
 
     const input = getByTestId("recipient-input");
-    fireEvent(input, "keyPress", { nativeEvent: { key: "Backspace" } });
+    await fireEvent(input, "keyPress", { nativeEvent: { key: "Backspace" } });
     expect(onChange).toHaveBeenCalledWith("");
 
-    fireEvent.changeText(input, "min");
-    act(() => {
+    await fireEvent.changeText(input, "min");
+    await act(async () => {
       jest.advanceTimersByTime(RECIPIENT_SEARCH_DEBOUNCE_MS);
     });
     await waitFor(() => {
       expect(getByTestId("recipient-suggestion-0")).toBeTruthy();
     });
 
-    fireEvent(input, "keyPress", { nativeEvent: { key: "ArrowDown" } });
-    fireEvent(input, "keyPress", { nativeEvent: { key: "Tab" } });
+    await fireEvent(input, "keyPress", { nativeEvent: { key: "ArrowDown" } });
+    await fireEvent(input, "keyPress", { nativeEvent: { key: "Tab" } });
     expect(onChange).toHaveBeenLastCalledWith("first@example.com, Minji <minji@example.com>");
 
-    fireEvent.changeText(input, "min");
-    act(() => {
+    await fireEvent.changeText(input, "min");
+    await act(async () => {
       jest.advanceTimersByTime(RECIPIENT_SEARCH_DEBOUNCE_MS);
     });
     await waitFor(() => {
       expect(getByTestId("recipient-suggestion-0")).toBeTruthy();
     });
 
-    fireEvent(input, "keyPress", { nativeEvent: { key: "ArrowDown" } });
-    fireEvent(input, "submitEditing");
+    await fireEvent(input, "keyPress", { nativeEvent: { key: "ArrowDown" } });
+    await fireEvent(input, "submitEditing");
     expect(onChange).toHaveBeenLastCalledWith("first@example.com, Minji <minji@example.com>");
   });
 
@@ -315,8 +315,8 @@ describe("RecipientAutocomplete", () => {
       { wrapper: TestProviders },
     );
 
-    fireEvent.changeText(getByTestId("recipient-input"), "alice");
-    act(() => {
+    await fireEvent.changeText(getByTestId("recipient-input"), "alice");
+    await act(async () => {
       jest.advanceTimersByTime(RECIPIENT_SEARCH_DEBOUNCE_MS);
     });
 
@@ -357,14 +357,15 @@ describe("RichTextComposer", () => {
       { wrapper: TestProviders },
     );
 
-    fireEvent.press(getByTestId("toolbar-link"));
-    fireEvent.changeText(getByTestId("link-url-input"), "javascript:alert(1)");
-    fireEvent.press(getByTestId("link-save"));
+    await fireEvent.press(getByTestId("toolbar-link"));
+    expect(getByTestId("link-url-input").props.placeholder).toBe("[https://example.com](https://example.com)");
+    await fireEvent.changeText(getByTestId("link-url-input"), "javascript:alert(1)");
+    await fireEvent.press(getByTestId("link-save"));
     expect(controls.setLinkSpy).not.toHaveBeenCalled();
     expect(getByText("Only https://, http://, and mailto: links are allowed.")).toBeTruthy();
 
-    fireEvent.changeText(getByTestId("link-url-input"), "[https://safe.example](https://safe.example)");
-    fireEvent.press(getByTestId("link-save"));
+    await fireEvent.changeText(getByTestId("link-url-input"), "[https://safe.example](https://safe.example)");
+    await fireEvent.press(getByTestId("link-save"));
     expect(controls.setLinkSpy).toHaveBeenCalledWith("[https://safe.example](https://safe.example)");
   });
 
@@ -389,16 +390,15 @@ describe("RichTextComposer", () => {
       { wrapper: TestProviders },
     );
 
-    fireEvent.press(getByTestId("toolbar-undo"));
-    fireEvent.press(getByTestId("toolbar-redo"));
+    await fireEvent.press(getByTestId("toolbar-undo"));
+    await fireEvent.press(getByTestId("toolbar-redo"));
     expect(controls.undoSpy).toHaveBeenCalledTimes(1);
     expect(controls.redoSpy).toHaveBeenCalledTimes(1);
 
-    await act(async () => {
-      fireEvent.press(getByTestId("toolbar-image"));
+    await fireEvent.press(getByTestId("toolbar-image"));
+    await waitFor(() => {
+      expect(onImageTooLarge).toHaveBeenCalledTimes(1);
     });
-
-    expect(onImageTooLarge).toHaveBeenCalledTimes(1);
     expect(controls.insertImageSpy).not.toHaveBeenCalled();
     expect(getByText("Image is too large. Choose an image under 2 MB.")).toBeTruthy();
   });
@@ -421,7 +421,7 @@ describe("RichTextComposer", () => {
       { wrapper: TestProviders },
     );
 
-    fireEvent.changeText(getByTestId("rich-text-surface"), "<p>Typed locally</p>");
+    await fireEvent.changeText(getByTestId("rich-text-surface"), "<p>Typed locally</p>");
     expect(onPendingEdit).toHaveBeenCalledTimes(1);
 
     // External prop update arrives before 150ms debounce fires.
@@ -438,7 +438,7 @@ describe("RichTextComposer", () => {
 
     expect(controls.setHtmlSpy).not.toHaveBeenCalledWith("<p>Stale external</p>");
 
-    act(() => {
+    await act(async () => {
       jest.advanceTimersByTime(RICH_TEXT_DEBOUNCE_MS);
     });
     expect(onChange).toHaveBeenCalledWith("<p>Typed locally</p>");
@@ -492,7 +492,7 @@ describe("MailComposeScreen", () => {
       { wrapper: TestProviders },
     );
     expect(errorView.getByText("Draft failed to load.")).toBeTruthy();
-    fireEvent.press(errorView.getByText("Try again"));
+    await fireEvent.press(errorView.getByText("Try again"));
     expect(onRetry).toHaveBeenCalledTimes(1);
 
     const emptyView = await render(
@@ -564,8 +564,8 @@ describe("SignaturesScreen", () => {
     });
 
     // Double-tap Delete: confirmDelete should only be invoked once while delete is in flight.
-    fireEvent.press(getByTestId("delete-signature-sig-1"));
-    fireEvent.press(getByTestId("delete-signature-sig-1"));
+    await fireEvent.press(getByTestId("delete-signature-sig-1"));
+    await fireEvent.press(getByTestId("delete-signature-sig-1"));
     await waitFor(() => {
       expect(deleteSignature).toHaveBeenCalledTimes(1);
     });
@@ -576,17 +576,18 @@ describe("SignaturesScreen", () => {
     });
 
     // Create new signature: Save enables immediately on first pending body edit (before 150ms debounce).
-    fireEvent.press(getByTestId("add-signature-button"));
-    fireEvent.changeText(getByTestId("signature-name-input"), "Personal");
-    fireEvent.changeText(getByTestId("rich-text-surface"), "<p>Cheers</p>");
+    await fireEvent.press(getByTestId("add-signature-button"));
+    await fireEvent.changeText(getByTestId("signature-name-input"), "Personal");
+    await fireEvent.changeText(getByTestId("rich-text-surface"), "<p>Cheers</p>");
 
     const saveButton = getByTestId("signature-save-button");
     expect(saveButton.props.accessibilityState.disabled).toBe(false);
 
-    await act(async () => {
-      fireEvent.press(saveButton);
-    });
+    await fireEvent.press(saveButton);
 
+    await waitFor(() => {
+      expect(upsertSignature).toHaveBeenCalledTimes(1);
+    });
     expect(upsertSignature).toHaveBeenCalledWith(
       expect.objectContaining({
         name: "Personal",

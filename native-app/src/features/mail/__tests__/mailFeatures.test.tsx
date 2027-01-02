@@ -1,6 +1,9 @@
 import { act, fireEvent, render, waitFor } from "@testing-library/react-native";
+import { type ReactElement, type ReactNode, useRef } from "react";
 import * as ReactNative from "react-native";
+import { SafeAreaProvider } from "react-native-safe-area-context";
 
+import { createMemoryThemeStorage, ThemeProvider } from "../../../ui";
 import { AgentSendDelayScreen } from "../AgentSendDelayScreen";
 import { AttachmentsSheet } from "../AttachmentsSheet";
 import { estimateBase64Bytes, isDangerousAttachment, parseAgentSendDelay } from "../attachmentSafety";
@@ -15,6 +18,22 @@ import type {
   SendLaterItem,
 } from "../types";
 import { UndoSendToast } from "../UndoSendToast";
+
+const TEST_METRICS = {
+  frame: { x: 0, y: 0, width: 390, height: 844 },
+  insets: { top: 0, left: 0, right: 0, bottom: 0 },
+};
+
+function TestProviders({ children }: { readonly children: ReactNode }) {
+  const storageRef = useRef(createMemoryThemeStorage());
+  return (
+    <SafeAreaProvider initialMetrics={TEST_METRICS}>
+      <ThemeProvider storage={storageRef.current}>{children}</ThemeProvider>
+    </SafeAreaProvider>
+  );
+}
+
+const renderWithProviders = (ui: ReactElement) => render(ui, { wrapper: TestProviders });
 
 const baseDeps = (nowValue = Date.UTC(2027, 0, 2, 12, 0, 0)): BaseExternalDeps => ({
   colors: {
@@ -88,38 +107,44 @@ describe("attachmentSafety", () => {
 });
 
 describe("AttachmentsSheet", () => {
-  it("renders loading, empty, error, offline, and largest-text states", () => {
-    jest.spyOn(ReactNative, "useWindowDimensions").mockReturnValue({
+  it("renders loading, empty, error, offline, and largest-text states", async () => {
+    const dimSpy = jest.spyOn(ReactNative, "useWindowDimensions").mockReturnValue({
       width: 390,
       height: 844,
       scale: 3,
       fontScale: 2.0,
     });
 
-    const onNotify = jest.fn();
-    const commonProps = {
-      isOpen: true,
-      attachments: [] as readonly ComposeAttachment[],
-      offline: true,
-      onPickFiles: jest.fn(async () => []),
-      onAddAttachments: jest.fn(),
-      onRemoveAttachment: jest.fn(),
-      onClearAttachments: jest.fn(),
-      onOpenAttachment: jest.fn(),
-      onClose: jest.fn(),
-      onNotify,
-      deps: attachmentDeps(),
-    };
+    try {
+      const onNotify = jest.fn();
+      const commonProps = {
+        isOpen: true,
+        attachments: [] as readonly ComposeAttachment[],
+        offline: true,
+        onPickFiles: jest.fn(async () => []),
+        onAddAttachments: jest.fn(),
+        onRemoveAttachment: jest.fn(),
+        onClearAttachments: jest.fn(),
+        onOpenAttachment: jest.fn(),
+        onClose: jest.fn(),
+        onNotify,
+        deps: attachmentDeps(),
+      };
 
-    const loadingView = render(<AttachmentsSheet {...commonProps} loading={true} error={null} />);
-    expect(loadingView.getByLabelText("Loading attachments")).toBeTruthy();
-    expect(loadingView.getByText(/Offline/)).toBeTruthy();
+      const loadingView = await renderWithProviders(
+        <AttachmentsSheet {...commonProps} loading={true} error={null} />,
+      );
+      expect(loadingView.getByLabelText("Loading attachments")).toBeTruthy();
+      expect(loadingView.getByText(/Offline/)).toBeTruthy();
 
-    const emptyErrorView = render(
-      <AttachmentsSheet {...commonProps} loading={false} error="Could not load attachments." />,
-    );
-    expect(emptyErrorView.getByText("Could not load attachments.")).toBeTruthy();
-    expect(emptyErrorView.getByText("No attachments")).toBeTruthy();
+      const emptyErrorView = await renderWithProviders(
+        <AttachmentsSheet {...commonProps} loading={false} error="Could not load attachments." />,
+      );
+      expect(emptyErrorView.getByText("Could not load attachments.")).toBeTruthy();
+      expect(emptyErrorView.getByText("No attachments")).toBeTruthy();
+    } finally {
+      dimSpy.mockRestore();
+    }
   });
 
   it("requires confirmation before opening a dangerous attachment", async () => {
@@ -130,7 +155,7 @@ describe("AttachmentsSheet", () => {
       data: "PGgxPkhlbGxvPC9oMT4=",
     };
 
-    const view = render(
+    const view = await renderWithProviders(
       <AttachmentsSheet
         isOpen={true}
         attachments={[dangerousItem]}
@@ -147,11 +172,11 @@ describe("AttachmentsSheet", () => {
       />,
     );
 
-    fireEvent.press(view.getByTestId("attachment-row-0"));
+    await fireEvent.press(view.getByTestId("attachment-row-0"));
     expect(onOpenAttachment).not.toHaveBeenCalled();
     expect(view.getByTestId("dangerous-attachment-confirm")).toBeTruthy();
 
-    fireEvent.press(view.getByTestId("confirm-open-dangerous"));
+    await fireEvent.press(view.getByTestId("confirm-open-dangerous"));
     await waitFor(() => expect(onOpenAttachment).toHaveBeenCalledWith(dangerousItem));
   });
 
@@ -159,7 +184,7 @@ describe("AttachmentsSheet", () => {
     const onAddAttachments = jest.fn();
     const onNotify = jest.fn();
 
-    const view = render(
+    const view = await renderWithProviders(
       <AttachmentsSheet
         isOpen={true}
         attachments={[]}
@@ -186,7 +211,7 @@ describe("AttachmentsSheet", () => {
       />,
     );
 
-    fireEvent.press(view.getByText("Add files"));
+    await fireEvent.press(view.getByText("Add files"));
     await waitFor(() => expect(onAddAttachments).toHaveBeenCalledTimes(1));
     expect(onAddAttachments).toHaveBeenCalledWith([
       { filename: "good.txt", mime_type: "text/plain", data: "Z29vZA==" },
@@ -204,10 +229,10 @@ describe("UndoSendToast", () => {
     jest.useRealTimers();
   });
 
-  it("prevents double-tap from invoking onUndo twice", () => {
+  it("prevents double-tap from invoking onUndo twice", async () => {
     const onUndo = jest.fn();
     const onComplete = jest.fn();
-    const view = render(
+    const view = await renderWithProviders(
       <UndoSendToast
         delaySeconds={5}
         offline={false}
@@ -218,16 +243,16 @@ describe("UndoSendToast", () => {
     );
 
     const btn = view.getByTestId("undo-send-button");
-    fireEvent.press(btn);
-    fireEvent.press(btn);
+    await fireEvent.press(btn);
+    await fireEvent.press(btn);
 
     expect(onUndo).toHaveBeenCalledTimes(1);
     expect(onComplete).not.toHaveBeenCalled();
   });
 
-  it("completes based on wall-clock deadline and handles delaySeconds <= 0", () => {
+  it("completes based on wall-clock deadline and handles delaySeconds <= 0", async () => {
     const onCompleteImmediate = jest.fn();
-    render(
+    await renderWithProviders(
       <UndoSendToast
         delaySeconds={0}
         offline={false}
@@ -240,7 +265,7 @@ describe("UndoSendToast", () => {
 
     let clock = Date.UTC(2027, 0, 2, 12, 0, 0);
     const onComplete = jest.fn();
-    render(
+    await renderWithProviders(
       <UndoSendToast
         delaySeconds={3}
         offline={true}
@@ -251,7 +276,7 @@ describe("UndoSendToast", () => {
     );
 
     clock += 3100;
-    act(() => {
+    await act(async () => {
       jest.advanceTimersByTime(300);
     });
     expect(onComplete).toHaveBeenCalledTimes(1);
@@ -261,7 +286,7 @@ describe("UndoSendToast", () => {
 describe("AgentSendDelayScreen", () => {
   it("reverts selection and shows ErrorNote when save fails", async () => {
     const onSaveDelay = jest.fn(async () => ({ ok: false, error: "Save failed." }));
-    const view = render(
+    const view = await renderWithProviders(
       <AgentSendDelayScreen
         storedValue="30"
         loading={false}
@@ -271,15 +296,15 @@ describe("AgentSendDelayScreen", () => {
       />,
     );
 
-    fireEvent.press(view.getByTestId("delay-option-60"));
+    await fireEvent.press(view.getByTestId("delay-option-60"));
     await waitFor(() => expect(view.getByText("Save failed.")).toBeTruthy());
     expect(view.getByTestId("delay-option-30").props.accessibilityState).toMatchObject({
       checked: true,
     });
   });
 
-  it("disables options while offline and shows loading state", () => {
-    const loadingView = render(
+  it("disables options while offline and shows loading state", async () => {
+    const loadingView = await renderWithProviders(
       <AgentSendDelayScreen
         storedValue="30"
         loading={true}
@@ -291,7 +316,7 @@ describe("AgentSendDelayScreen", () => {
     expect(loadingView.getByLabelText("Loading send delay setting")).toBeTruthy();
 
     const onSaveDelay = jest.fn(async () => ({ ok: true }));
-    const offlineView = render(
+    const offlineView = await renderWithProviders(
       <AgentSendDelayScreen
         storedValue="30"
         loading={false}
@@ -300,16 +325,16 @@ describe("AgentSendDelayScreen", () => {
         deps={baseDeps()}
       />,
     );
-    fireEvent.press(offlineView.getByTestId("delay-option-10"));
+    await fireEvent.press(offlineView.getByTestId("delay-option-10"));
     expect(onSaveDelay).not.toHaveBeenCalled();
   });
 });
 
 describe("SchedulePickerSheet", () => {
-  it("rejects malformed time without throwing RangeError and blocks past times", () => {
+  it("rejects malformed time without throwing RangeError and blocks past times", async () => {
     const onSelectTime = jest.fn();
     const onNotify = jest.fn();
-    const view = render(
+    const view = await renderWithProviders(
       <SchedulePickerSheet
         offline={false}
         onSelectTime={onSelectTime}
@@ -319,15 +344,15 @@ describe("SchedulePickerSheet", () => {
       />,
     );
 
-    fireEvent.changeText(view.getByTestId("schedule-custom-date"), "2027-01-03");
-    fireEvent.changeText(view.getByTestId("schedule-custom-time"), "99:99");
-    fireEvent.press(view.getByTestId("schedule-custom-submit"));
+    await fireEvent.changeText(view.getByTestId("schedule-custom-date"), "2027-01-03");
+    await fireEvent.changeText(view.getByTestId("schedule-custom-time"), "99:99");
+    await fireEvent.press(view.getByTestId("schedule-custom-submit"));
     expect(onSelectTime).not.toHaveBeenCalled();
     expect(view.getByText(/Enter a valid date/)).toBeTruthy();
 
-    fireEvent.changeText(view.getByTestId("schedule-custom-date"), "2026-01-01");
-    fireEvent.changeText(view.getByTestId("schedule-custom-time"), "09:00");
-    fireEvent.press(view.getByTestId("schedule-custom-submit"));
+    await fireEvent.changeText(view.getByTestId("schedule-custom-date"), "2026-01-01");
+    await fireEvent.changeText(view.getByTestId("schedule-custom-time"), "09:00");
+    await fireEvent.press(view.getByTestId("schedule-custom-submit"));
     expect(onNotify).toHaveBeenCalledWith("error", "Please choose a time in the future.");
   });
 });
@@ -348,7 +373,7 @@ describe("ScheduledSendPromptSheet", () => {
       subject: "Tapped message",
     };
 
-    const view = render(
+    const view = await renderWithProviders(
       <ScheduledSendPromptSheet
         items={[sampleDueItem, secondItem]}
         tappedId="sched-2"
@@ -370,8 +395,8 @@ describe("ScheduledSendPromptSheet", () => {
     expect(view.getByText("Tapped message")).toBeTruthy();
 
     const sendBtn = view.getByTestId("scheduled-send-now");
-    fireEvent.press(sendBtn);
-    fireEvent.press(sendBtn);
+    await fireEvent.press(sendBtn);
+    await fireEvent.press(sendBtn);
     expect(onSendNow).toHaveBeenCalledTimes(1);
 
     await act(async () => {
@@ -383,7 +408,7 @@ describe("ScheduledSendPromptSheet", () => {
 describe("ScheduleHandoffScreen", () => {
   it("shows eligibility retry, empty state, and requires confirmation before copying to draft", async () => {
     const onRetryEligibility = jest.fn();
-    const emptyView = render(
+    const emptyView = await renderWithProviders(
       <ScheduleHandoffScreen
         items={[]}
         computer={{ key: "comp-1", label: "Work Mac" }}
@@ -404,7 +429,7 @@ describe("ScheduleHandoffScreen", () => {
     );
 
     expect(emptyView.getByText("No scheduled handoffs")).toBeTruthy();
-    fireEvent.press(emptyView.getByText("Retry check"));
+    await fireEvent.press(emptyView.getByText("Retry check"));
     expect(onRetryEligibility).toHaveBeenCalledTimes(1);
 
     const onCopyToDraft = jest.fn(async () => "copied" as const);
@@ -417,7 +442,7 @@ describe("ScheduleHandoffScreen", () => {
       handoff_label: "Work Mac",
     };
 
-    const handedView = render(
+    const handedView = await renderWithProviders(
       <ScheduleHandoffScreen
         items={[handedItem]}
         computer={{ key: "comp-1", label: "Work Mac" }}
@@ -435,11 +460,11 @@ describe("ScheduleHandoffScreen", () => {
       />,
     );
 
-    fireEvent.press(handedView.getByTestId("handoff-copy-handed-1"));
+    await fireEvent.press(handedView.getByTestId("handoff-copy-handed-1"));
     expect(onCopyToDraft).not.toHaveBeenCalled();
     expect(handedView.getByTestId("handoff-copy-confirm")).toBeTruthy();
 
-    fireEvent.press(handedView.getByTestId("confirm-copy-draft"));
+    await fireEvent.press(handedView.getByTestId("confirm-copy-draft"));
     await waitFor(() => expect(onCopyToDraft).toHaveBeenCalledWith("handed-1"));
     expect(onNotify).toHaveBeenCalledWith("success", "Copied to a local draft.");
   });

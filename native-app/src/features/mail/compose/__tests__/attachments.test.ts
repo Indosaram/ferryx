@@ -12,7 +12,7 @@ import {
   MAX_TOTAL_SIZE,
   resolveAttachmentLimits,
 } from "../attachments";
-import type { AttachmentFileReader, AttachmentSanitizer, SelectedFile } from "../ports";
+import type { AttachmentFileReader, AttachmentSanitizer, SelectedFile } from "../sendPorts";
 import { createDeferred } from "./testHelpers";
 
 const identitySanitizer: AttachmentSanitizer = {

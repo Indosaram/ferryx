@@ -4,7 +4,7 @@ import {
   createAgentSendDelayController,
   parseAgentSendDelay,
 } from "../agentSendDelay";
-import type { SettingsTransport } from "../ports";
+import type { SettingsTransport } from "../sendPorts";
 import { createDeferred, flushMicrotasks } from "./testHelpers";
 
 describe("parseAgentSendDelay", () => {
