@@ -4,6 +4,7 @@
 //   bun scripts/qa/all-device-sync/run.mjs --evidence DIR [--old-machine a|b] [--new-app]
 //     [--until gate|paired] [--rounds N] [--pace MS] [--successors new|old,...] [--cut b] [--lose tab|session] [--build DIR]
 // --old-machine  that machine runs the build of the commit before the change (OLD_COMMIT)
+// --old-commit   the commit of the old build in place of OLD_COMMIT, for example that of a release
 // --new-app      only the daemon of the old machine is old, as after an update its app restarted for
 // --until        stop after an earlier stage; takeovers hands every terminal of two worktrees round
 //                all four clients --rounds times instead of the steps; contention lets three clients
@@ -27,13 +28,13 @@ import { assertOwnDirectory } from './compare.mjs';
 import { endProcesses, processesOf } from './processes.mjs';
 import { scenario } from './scenario.mjs';
 
-const OLD_COMMIT = '16bd078158ef772178d6bd7d3c86848b57886a27';
 const here = import.meta.dir;
 const repoRoot = path.resolve(here, '../../..');
 const { values: options } = parseArgs({ options: {
   evidence: { type: 'string' },
   'old-machine': { type: 'string' },
   'new-app': { type: 'boolean', default: false },
+    'old-commit': { type: 'string' },
   until: { type: 'string', default: 'steps' },
   rounds: { type: 'string', default: '10' },
   pace: { type: 'string', default: '1500' },
@@ -50,6 +51,8 @@ if (!(Number(options.pace) >= 0)) fail('--pace takes milliseconds');
 if (!(Number(options.rounds) > 0)) fail('--rounds takes a number');
 if (![undefined, 'a', 'b'].includes(options['old-machine'])) fail('--old-machine takes a or b');
 if (options['new-app'] && !options['old-machine']) fail('--new-app needs --old-machine');
+if (options['old-commit'] && !/^[0-9a-f]{40}$/.test(options['old-commit'])) fail('--old-commit takes a full commit id');
+const OLD_COMMIT = options['old-commit'] ?? '16bd078158ef772178d6bd7d3c86848b57886a27';
 const successors = options.successors?.split(',') ?? [options['old-machine'] === 'a' ? 'old' : 'new'];
 if (!successors.every((name) => ['new', 'old'].includes(name))) fail('--successors takes new and old, separated by commas');
 if (![undefined, 'b'].includes(options.cut)) fail('--cut takes b');

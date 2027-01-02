@@ -401,7 +401,7 @@ export class Desktop extends Session {
   async newTab(kind) {
     const before = new Set((await this.tabs()).map((tab) => tab.id));
     // A worktree without a tab has no tab bar, but a button for the first terminal.
-    const first = kind === 'terminal' && before.size === 0 ? await this.find('button[data-shortcut="tab.newTerminal"]', 'New Terminal') : null;
+    const first = kind === 'terminal' && before.size === 0 ? await this.find('button[data-shortcut="tab.newTerminal"]') : null;
     if (first) {
       await this.call('POST', `/element/${first}/click`, {});
       this.tappedAt = Date.now();
