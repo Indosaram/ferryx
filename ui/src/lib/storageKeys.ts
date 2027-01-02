@@ -23,6 +23,10 @@ export const APPEARANCE_SETTINGS_LEGACY_BACKUP_KEY = "ferryx.settings.appearance
 export const BROWSER_SETTINGS_STORAGE_KEY = "ferryx.settings.browser";
 export const BROWSER_HISTORY_STORAGE_KEY = "ferryx.browser.history";
 export const BROWSER_HISTORY_ENABLED_STORAGE_KEY = "ferryx.browser.history.enabled";
+/** Opt-in external Chrome CDP bridge (127.0.0.1 loopback only): "true" or "false"; default false. */
+export const BROWSER_EXTERNAL_CHROME_ENABLED_STORAGE_KEY = "ferryx.browser.externalChromeEnabled";
+/** Configurable loopback TCP port for the opt-in external Chrome CDP bridge (default 9222). */
+export const BROWSER_EXTERNAL_CHROME_PORT_STORAGE_KEY = "ferryx.browser.externalChromePort";
 /** URL-keyed scroll positions restored on revisit; cleared together with browsing history. */
 export const BROWSER_SCROLL_STORAGE_KEY = "ferryx.browser.scroll-positions";
 /** Per-tab back/forward stacks (browser id -> entries), restored with the tab; never private tabs. */

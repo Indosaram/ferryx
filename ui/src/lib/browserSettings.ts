@@ -1,6 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
 
-import { BROWSER_HISTORY_ENABLED_STORAGE_KEY, BROWSER_SETTINGS_STORAGE_KEY } from "./storageKeys";
+import {
+  BROWSER_EXTERNAL_CHROME_ENABLED_STORAGE_KEY,
+  BROWSER_EXTERNAL_CHROME_PORT_STORAGE_KEY,
+  BROWSER_HISTORY_ENABLED_STORAGE_KEY,
+  BROWSER_SETTINGS_STORAGE_KEY,
+} from "./storageKeys";
 
 export type BrowserSearchEngine = "duckduckgo" | "google" | "bing" | "brave";
 
@@ -28,7 +33,39 @@ export type BrowserSettingsState = {
   /** Opt-in: ask the search engine for suggestions as the user types (sends typed text). */
   searchSuggestions: boolean;
   showBookmarkBar: boolean;
+  /** Opt-in: attach to a local external Chrome instance over loopback CDP (127.0.0.1 only). */
+  externalChromeEnabled: boolean;
+  /** Loopback port for the opt-in external Chrome CDP bridge (default 9222). */
+  externalChromePort: number;
 };
+
+export const DEFAULT_EXTERNAL_CHROME_PORT = 9222;
+
+export function normalizeExternalChromePort(value: unknown): number {
+  const numeric = typeof value === "number"
+    ? value
+    : typeof value === "string" && /^\d+$/.test(value.trim())
+      ? Number(value.trim())
+      : NaN;
+  if (!Number.isInteger(numeric) || numeric < 1 || numeric > 65535) {
+    return DEFAULT_EXTERNAL_CHROME_PORT;
+  }
+  return numeric;
+}
+
+/** Strict 127.0.0.1 loopback validation mirroring Rust's external_chrome bridge. */
+export function isLoopbackChromeEndpoint(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "ws:") return false;
+    if (parsed.username || parsed.password) return false;
+    if (parsed.hostname !== "127.0.0.1") return false;
+    const port = Number(parsed.port);
+    return Number.isInteger(port) && port >= 1 && port <= 65535;
+  } catch {
+    return false;
+  }
+}
 
 export const DEFAULT_BROWSER_PROFILE: BrowserProfile = { id: "default", name: "Default" };
 export const PRIVATE_BROWSER_PROFILE: BrowserProfile = { id: "private", name: "Private" };
@@ -51,6 +88,8 @@ export const DEFAULT_BROWSER_SETTINGS: BrowserSettingsState = {
   defaultProfileId: DEFAULT_BROWSER_PROFILE.id,
   searchSuggestions: false,
   showBookmarkBar: true,
+  externalChromeEnabled: false,
+  externalChromePort: DEFAULT_EXTERNAL_CHROME_PORT,
 };
 
 export const BROWSER_SETTINGS_EVENT = "ferryx:browser-settings";
@@ -300,12 +339,21 @@ export function normalizeBrowserSettings(value: unknown): BrowserSettingsState {
     showBookmarkBar: typeof source.showBookmarkBar === "boolean"
       ? source.showBookmarkBar
       : DEFAULT_BROWSER_SETTINGS.showBookmarkBar,
+    externalChromeEnabled: typeof source.externalChromeEnabled === "boolean"
+      ? source.externalChromeEnabled
+      : DEFAULT_BROWSER_SETTINGS.externalChromeEnabled,
+    externalChromePort: normalizeExternalChromePort(source.externalChromePort),
   };
 }
 
 function settingsForPersistence(settings: BrowserSettingsState): Partial<BrowserSettingsState> {
   const persisted: Partial<BrowserSettingsState> = {};
-  const scalarKeys: Array<Exclude<keyof BrowserSettingsState, "profiles" | "rememberBrowsingHistory">> = [
+  const scalarKeys: Array<
+    Exclude<
+      keyof BrowserSettingsState,
+      "profiles" | "rememberBrowsingHistory" | "externalChromeEnabled" | "externalChromePort"
+    >
+  > = [
     "homePage",
     "searchEngine",
     "defaultZoom",
@@ -347,11 +395,20 @@ function applyRegistryProfilesOverride(settings: BrowserSettingsState): BrowserS
 }
 
 function applyHistorySettingOverride(settings: BrowserSettingsState, storage: Storage): BrowserSettingsState {
+  let next = settings;
   const raw = storage.getItem(BROWSER_HISTORY_ENABLED_STORAGE_KEY);
   if (raw === "true" || raw === "false") {
-    return { ...settings, rememberBrowsingHistory: raw === "true" };
+    next = { ...next, rememberBrowsingHistory: raw === "true" };
   }
-  return settings;
+  const rawExternalEnabled = storage.getItem(BROWSER_EXTERNAL_CHROME_ENABLED_STORAGE_KEY);
+  if (rawExternalEnabled === "true" || rawExternalEnabled === "false") {
+    next = { ...next, externalChromeEnabled: rawExternalEnabled === "true" };
+  }
+  const rawExternalPort = storage.getItem(BROWSER_EXTERNAL_CHROME_PORT_STORAGE_KEY);
+  if (rawExternalPort !== null) {
+    next = { ...next, externalChromePort: normalizeExternalChromePort(rawExternalPort) };
+  }
+  return next;
 }
 
 export function loadBrowserSettings(storage: Storage | null = browserStorage()): BrowserSettingsState {
@@ -389,6 +446,16 @@ export function saveBrowserSettings(
       } else {
         storage.setItem(BROWSER_HISTORY_ENABLED_STORAGE_KEY, String(next.rememberBrowsingHistory));
       }
+      if (next.externalChromeEnabled === DEFAULT_BROWSER_SETTINGS.externalChromeEnabled) {
+        storage.removeItem(BROWSER_EXTERNAL_CHROME_ENABLED_STORAGE_KEY);
+      } else {
+        storage.setItem(BROWSER_EXTERNAL_CHROME_ENABLED_STORAGE_KEY, String(next.externalChromeEnabled));
+      }
+      if (next.externalChromePort === DEFAULT_BROWSER_SETTINGS.externalChromePort) {
+        storage.removeItem(BROWSER_EXTERNAL_CHROME_PORT_STORAGE_KEY);
+      } else {
+        storage.setItem(BROWSER_EXTERNAL_CHROME_PORT_STORAGE_KEY, String(next.externalChromePort));
+      }
     }
   } catch {
     // ignore storage failures
@@ -403,6 +470,8 @@ export function resetBrowserSettings(storage: Storage | null = browserStorage())
   try {
     storage?.removeItem(BROWSER_SETTINGS_STORAGE_KEY);
     storage?.removeItem(BROWSER_HISTORY_ENABLED_STORAGE_KEY);
+    storage?.removeItem(BROWSER_EXTERNAL_CHROME_ENABLED_STORAGE_KEY);
+    storage?.removeItem(BROWSER_EXTERNAL_CHROME_PORT_STORAGE_KEY);
   } catch {
     // ignore
   }
@@ -574,7 +643,12 @@ export function useBrowserSettings() {
       setSettings(detail ? normalizeBrowserSettings(detail) : loadBrowserSettings());
     };
     const storage = (event: StorageEvent) => {
-      if (event.key === BROWSER_SETTINGS_STORAGE_KEY || event.key === BROWSER_HISTORY_ENABLED_STORAGE_KEY) {
+      if (
+        event.key === BROWSER_SETTINGS_STORAGE_KEY ||
+        event.key === BROWSER_HISTORY_ENABLED_STORAGE_KEY ||
+        event.key === BROWSER_EXTERNAL_CHROME_ENABLED_STORAGE_KEY ||
+        event.key === BROWSER_EXTERNAL_CHROME_PORT_STORAGE_KEY
+      ) {
         setSettings(loadBrowserSettings());
       }
     };

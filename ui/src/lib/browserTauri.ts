@@ -687,6 +687,98 @@ export async function finishBrowserElementPick(browserId: string): Promise<Brows
   return invoke<BrowserDesignSnapshot>("cmd_browser_finish_element_pick", { browserId });
 }
 
+export type PickedBoundingRect = {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+};
+
+export type PickedElementPayload = {
+  selector: string;
+  tagName: string;
+  outerHtml: string;
+  outerHtmlTruncated?: boolean;
+  computedStyles: Record<string, string>;
+  boundingRect: PickedBoundingRect;
+  pageUrl: string;
+  pageTitle: string;
+  devicePixelRatio?: number;
+  elementRef?: string;
+  screenshotPngBase64?: string;
+};
+
+export async function startBrowserElementPick(browserId: string): Promise<void> {
+  return invoke<void>("cmd_browser_pick_element_start", { browserId });
+}
+
+export async function cancelBrowserElementPick(browserId: string): Promise<void> {
+  return invoke<void>("cmd_browser_pick_element_cancel", { browserId });
+}
+
+export async function finishBrowserDesignElementPick(browserId: string): Promise<PickedElementPayload> {
+  return invoke<PickedElementPayload>("cmd_browser_pick_element_finish", { browserId });
+}
+
+export async function pickBrowserElementAtPoint(
+  browserId: string,
+  x: number,
+  y: number,
+): Promise<PickedElementPayload> {
+  return invoke<PickedElementPayload>("cmd_browser_pick_element_at_point", { browserId, x, y });
+}
+
+export type ExternalChromeTarget = {
+  id: string;
+  title: string;
+  url: string;
+  targetType: string;
+  webSocketDebuggerUrl: string;
+  description?: string | null;
+  faviconUrl?: string | null;
+};
+
+export type ExternalChromeAuthWallSignal = {
+  targetId: string;
+  initialUrl: string;
+  currentUrl: string;
+  pageTitle: string;
+  registrableDomain?: string | null;
+  hasPasswordField: boolean;
+  statusCode?: number | null;
+  handoffOutcome: "works" | "refused" | "unknown";
+  signInBlock: SignInBlock;
+  reason: string;
+};
+
+export async function listExternalChromeTargets(
+  options?: { enabled?: boolean; port?: number },
+): Promise<ExternalChromeTarget[]> {
+  const settings = loadBrowserSettings();
+  const enabled = options?.enabled ?? settings.externalChromeEnabled;
+  const port = options?.port ?? settings.externalChromePort;
+  return invoke<ExternalChromeTarget[]>("cmd_browser_external_chrome_list_targets", {
+    enabled,
+    port,
+  });
+}
+
+export async function inspectExternalChromeAuthWall(
+  targetId: string,
+  initialUrl: string,
+  options?: { enabled?: boolean; port?: number },
+): Promise<ExternalChromeAuthWallSignal | null> {
+  const settings = loadBrowserSettings();
+  const enabled = options?.enabled ?? settings.externalChromeEnabled;
+  const port = options?.port ?? settings.externalChromePort;
+  return invoke<ExternalChromeAuthWallSignal | null>("cmd_browser_external_chrome_check_auth_wall", {
+    enabled,
+    port,
+    targetId,
+    initialUrl,
+  });
+}
+
 /** Reports whether this build can capture native webview snapshots (macOS today) and which
  * encodings it supports, so platform-limited affordances can be gated instead of offered dead. */
 export async function getBrowserSnapshotCapability(browserId?: string): Promise<BrowserSnapshotCapability> {

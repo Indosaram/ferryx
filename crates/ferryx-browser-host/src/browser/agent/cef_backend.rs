@@ -141,11 +141,72 @@ pub async fn arm_element_pick(browser_id: &str, token: &str) -> Result<(), Brows
     eval_isolated(browser_id, &script).await.map(|_| ())
 }
 
-/// Removes the picker's listeners and outline and drops its pick.
+/// Arms the rich Design-Mode element picker (`cdp::element_picker_arm_script`) in the tab's
+/// isolated world with visual highlight overlay, selector/dimension badge, Escape-to-cancel,
+/// and bounded HTML/computedStyles extraction.
+pub async fn arm_design_element_pick(browser_id: &str, token: &str) -> Result<(), BrowserError> {
+    call(
+        browser_id,
+        "Runtime.addBinding",
+        json!({ "name": ELEMENT_PICK_BINDING, "executionContextName": WORLD_NAME }),
+    )
+    .await?;
+    let script = format!(
+        "{}\n{}",
+        pick_channel_script(),
+        cdp::element_picker_arm_script(Some(token))
+    );
+    eval_isolated(browser_id, &script).await.map(|_| ())
+}
+
+/// Removes the picker's listeners, highlight overlay, and badge, and drops its pick.
 pub async fn disarm_element_pick(browser_id: &str) -> Result<(), BrowserError> {
-    eval_isolated(browser_id, crate::browser::bridge::PICKER_DISARM_SCRIPT)
+    eval_isolated(browser_id, cdp::element_picker_cancel_script())
         .await
         .map(|_| ())
+}
+
+/// Reads the armed design-mode picker's structured [`cdp::PickedElementPayload`], attaches the
+/// picked element's observe ref when available, disarms the overlay, and captures a cropped PNG
+/// via CDP `Page.captureScreenshot` `clip`.
+pub async fn finish_design_element_pick(
+    browser_id: &str,
+) -> Result<cdp::PickedElementPayload, BrowserError> {
+    let raw = eval_isolated(browser_id, crate::browser::bridge::PICKER_READ_SCRIPT).await?;
+    let element_ref = eval_isolated(browser_id, &observe::pick_ref_script())
+        .await
+        .ok()
+        .and_then(|raw_ref| observe::parse_pick_ref(&raw_ref).ok());
+    let _ = disarm_element_pick(browser_id).await;
+    let mut payload = cdp::parse_picked_element_payload(&raw)?;
+    payload.element_ref = element_ref;
+    if payload.bounding_rect.width > 0.0 && payload.bounding_rect.height > 0.0 {
+        if let Ok(snapshot) = capture_clipped(browser_id, &payload.bounding_rect).await {
+            use base64::Engine as _;
+            payload.screenshot_png_base64 =
+                Some(base64::engine::general_purpose::STANDARD.encode(&snapshot.bytes));
+        }
+    }
+    Ok(payload)
+}
+
+/// Directly inspects the DOM element at viewport coordinates `(x, y)` in the isolated world and
+/// attaches a cropped PNG screenshot captured via CDP `Page.captureScreenshot` `clip`.
+pub async fn pick_element_at_point(
+    browser_id: &str,
+    x: f64,
+    y: f64,
+) -> Result<cdp::PickedElementPayload, BrowserError> {
+    let script = cdp::element_at_point_script(x, y)?;
+    let raw = eval_isolated(browser_id, &script).await?;
+    let mut payload = cdp::parse_picked_element_payload(&raw)?;
+    if payload.bounding_rect.width > 0.0 && payload.bounding_rect.height > 0.0 {
+        let snapshot = capture_clipped(browser_id, &payload.bounding_rect).await?;
+        use base64::Engine as _;
+        payload.screenshot_png_base64 =
+            Some(base64::engine::general_purpose::STANDARD.encode(&snapshot.bytes));
+    }
+    Ok(payload)
 }
 
 /// The armed picker's pick (the JSON `PICKER_READ_SCRIPT` reads) and the picked element's ref.
@@ -738,6 +799,34 @@ pub async fn capture(browser_id: &str) -> Result<BrowserSnapshot, BrowserError> 
         browser_id,
         "Page.captureScreenshot",
         cdp::screenshot_params(),
+        CAPTURE_TIMEOUT,
+    )
+    .await?;
+    let (bytes, width, height) = cdp::screenshot_png(&result)?;
+    Ok(BrowserSnapshot::new(
+        bytes,
+        SnapshotFormat::Png,
+        width,
+        height,
+    ))
+}
+
+/// A cropped PNG of the viewport region `rect`, captured directly via CDP `Page.captureScreenshot`
+/// `clip` so no oversized full-page decode/crop is needed for design-mode element picks.
+pub async fn capture_clipped(
+    browser_id: &str,
+    rect: &cdp::PickedBoundingRect,
+) -> Result<BrowserSnapshot, BrowserError> {
+    if !on_screen(browser_id).await {
+        return Err(BrowserError::AutomationUnsupported(
+            super::limits::AutomationLimit::TabHidden,
+        ));
+    }
+    let params = cdp::clip_screenshot_params(rect)?;
+    let result = cef_engine::devtools(
+        browser_id,
+        "Page.captureScreenshot",
+        params,
         CAPTURE_TIMEOUT,
     )
     .await?;
@@ -2500,6 +2589,56 @@ mod tests {
         assert!(CONSOLE_CAPTURE_SCRIPT.contains("MAX_ARRAY_ITEMS = 20"));
         assert!(CONSOLE_CAPTURE_SCRIPT.contains("[Circular]"));
         assert!(CONSOLE_CAPTURE_SCRIPT.contains("...[truncated]"));
+    }
+
+    #[tokio::test]
+    async fn design_element_pick_at_point_uses_cdp_clip_screenshot() {
+        use base64::Engine as _;
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        png.extend_from_slice(&80u32.to_be_bytes());
+        png.extend_from_slice(&32u32.to_be_bytes());
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        let png_b64_reply = png_b64.clone();
+
+        let cdp = FakeCdp::start("design-pick-at-point", move |method, params| match method {
+            "Page.getFrameTree" => Reply::Ok(json!({ "frameTree": { "frame": { "id": "F1" } } })),
+            "Page.createIsolatedWorld" => Reply::Ok(json!({ "executionContextId": 7 })),
+            "Runtime.evaluate" => {
+                let picked = json!({
+                    "selector": "button.cta",
+                    "tagName": "button",
+                    "outerHtml": "<button class=\"cta\">Ship</button>",
+                    "computedStyles": { "display": "inline-flex", "color": "rgb(255, 255, 255)" },
+                    "boundingRect": { "x": 12.0, "y": 24.0, "width": 80.0, "height": 32.0 },
+                    "pageUrl": "https://app.example.com/",
+                    "pageTitle": "Example App"
+                })
+                .to_string();
+                Reply::Ok(json!({ "result": { "type": "string", "value": picked } }))
+            }
+            "Page.captureScreenshot" => {
+                assert_eq!(params["clip"]["x"], 12.0);
+                assert_eq!(params["clip"]["y"], 24.0);
+                assert_eq!(params["clip"]["width"], 80.0);
+                assert_eq!(params["clip"]["height"], 32.0);
+                Reply::Ok(json!({ "data": png_b64_reply }))
+            }
+            _ => Reply::Ok(json!({})),
+        });
+        assert!(cef_engine::set_visible(&cdp.tab, true));
+
+        let payload = pick_element_at_point(&cdp.tab, 20.0, 30.0)
+            .await
+            .expect("pick at point succeeds");
+        assert_eq!(payload.selector, "button.cta");
+        assert_eq!(payload.tag_name, "button");
+        assert_eq!(
+            payload.screenshot_png_base64.as_deref(),
+            Some(png_b64.as_str())
+        );
+        assert!(cdp
+            .methods()
+            .contains(&"Page.captureScreenshot".to_string()));
     }
 
     #[tokio::test]

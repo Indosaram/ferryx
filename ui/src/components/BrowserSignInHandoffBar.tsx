@@ -8,11 +8,13 @@ import {
   openExternalUrl,
   parseBrowserEngineFailure,
   runSignInAuthSession,
+  type ExternalChromeAuthWallSignal,
   type HandoffAction,
   type HandoffPlan,
   type SignInHandoffDetail,
   type SignInProvider,
 } from "../lib/browserTauri";
+import { subscribeExternalChromeAuthWall } from "../lib/designModeContext";
 import { BROWSER_ENGINE_CHANGED_EVENT } from "../lib/browserExtensions";
 import { plainBrowserError } from "../lib/browserErrorText";
 import { errorDetail, type PlainError } from "../lib/userFacingError";
@@ -104,7 +106,17 @@ function progressText(progress: InstallProgress | null): string {
  * sign in through the macOS authentication session. Opening the default browser is only offered
  * after "Not now", unless no in-app action exists.
  */
-export function BrowserSignInHandoffBar({ tab }: { tab: BrowserTab }) {
+export function BrowserSignInHandoffBar({
+  tab,
+  externalAuthWall = null,
+}: {
+  tab: BrowserTab;
+  externalAuthWall?: ExternalChromeAuthWallSignal | null;
+}) {
+  const [liveExternalAuthWall, setLiveExternalAuthWall] = useState<ExternalChromeAuthWallSignal | null>(
+    externalAuthWall,
+  );
+  const [dismissedExternalTarget, setDismissedExternalTarget] = useState<string | null>(null);
   const [plan, setPlan] = useState<HandoffPlan | null>(null);
   // The primary action first, then the alternatives still worth trying.
   const [offered, setOffered] = useState<HandoffAction[]>([]);
@@ -121,6 +133,18 @@ export function BrowserSignInHandoffBar({ tab }: { tab: BrowserTab }) {
   currentUrl.current = tab.url;
   const systemEngine = tab.engine === "system";
   const idpHost = systemEngine ? idpHostOf(tab.url) : null;
+
+  useEffect(() => {
+    setLiveExternalAuthWall(externalAuthWall);
+    setDismissedExternalTarget(null);
+  }, [externalAuthWall]);
+
+  useEffect(() => {
+    return subscribeExternalChromeAuthWall((signal) => {
+      setLiveExternalAuthWall(signal);
+      setDismissedExternalTarget(null);
+    });
+  }, []);
 
   useEffect(() => {
     generation.current += 1;
@@ -164,6 +188,64 @@ export function BrowserSignInHandoffBar({ tab }: { tab: BrowserTab }) {
       unlisten?.();
     };
   }, [busy]);
+
+  const activeExternalWall =
+    liveExternalAuthWall &&
+    dismissedExternalTarget !== `${liveExternalAuthWall.targetId}:${liveExternalAuthWall.currentUrl}`
+      ? liveExternalAuthWall
+      : null;
+
+  if ((!idpHost || !plan || dismissedUrl === tab.url) && !activeExternalWall) return null;
+
+  if (activeExternalWall && (!idpHost || !plan || dismissedUrl === tab.url)) {
+    const dismissKey = `${activeExternalWall.targetId}:${activeExternalWall.currentUrl}`;
+    const targetUrl = activeExternalWall.currentUrl || activeExternalWall.initialUrl;
+    const domainLabel = activeExternalWall.registrableDomain || targetUrl;
+    return (
+      <div
+        role="status"
+        className="flex flex-wrap items-center gap-2 border-b border-border bg-popover px-3 py-1.5 text-[11px]"
+        data-testid="external-chrome-auth-wall-bar"
+      >
+        <span className="flex-1">
+          External Chrome tab hit a sign-in wall on <span className="font-medium">{domainLabel}</span>: {activeExternalWall.reason}.
+        </span>
+        <button
+          type="button"
+          onClick={() => {
+            const detail: SignInHandoffDetail = {
+              url: targetUrl,
+              profileId: tab.profileId,
+              browserId: `signin:${crypto.randomUUID()}`,
+              idpHost: activeExternalWall.registrableDomain ?? undefined,
+            };
+            window.dispatchEvent(new CustomEvent<SignInHandoffDetail>(SIGN_IN_HANDOFF_EVENT, { detail }));
+            setDismissedExternalTarget(dismissKey);
+          }}
+          className="rounded border border-border bg-accent px-2 py-0.5 font-medium hover:bg-accent/80"
+        >
+          Sign in with Chromium engine
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            void openExternalUrl(targetUrl).catch(() => undefined);
+            setDismissedExternalTarget(dismissKey);
+          }}
+          className="rounded border border-border px-2 py-0.5 hover:bg-accent"
+        >
+          Open in default browser
+        </button>
+        <button
+          type="button"
+          onClick={() => setDismissedExternalTarget(dismissKey)}
+          className="rounded px-2 py-0.5 hover:bg-accent"
+        >
+          Dismiss
+        </button>
+      </div>
+    );
+  }
 
   if (!idpHost || !plan || dismissedUrl === tab.url) return null;
 

@@ -1,9 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { X } from "lucide-react";
 import {
   MobileChatWorkspace,
   type MobileChatWorkspaceProps,
   type ToolCallVisibility,
 } from "../remote/chat/MobileChatWorkspace";
+import {
+  formatElementChipLabel,
+  formatElementContextPrompt,
+  formatElementDimensions,
+  subscribeDesignElementContext,
+  type DesignElementContextChip,
+} from "../lib/designModeContext";
 import type { MobileChatComposerHandle } from "../remote/chat/MobileChatComposer";
 import type { ComposerHarnessChoices } from "../remote/chat/composer/composerTypes";
 import { ReferencePromptCard } from "../remote/chat/ReferencePromptCard";
@@ -163,7 +171,76 @@ export function DesktopChatPane({
   // anchor download the lightbox falls back to, and the copy is the async clipboard.
   const imageActions = useMemo(() => imageActionHandlers(), []);
   const composerRef = useRef<MobileChatComposerHandle | null>(null);
+  const [designElementChips, setDesignElementChips] = useState<readonly DesignElementContextChip[]>([]);
   const [defaultVoicePort] = useState(() => (ownVoicePort === undefined ? desktopVoicePort() : null));
+
+  useEffect(() => {
+    if (!paneActive || readOnly || lane.exited) return;
+    return subscribeDesignElementContext((chip) => {
+      setDesignElementChips((prev) => {
+        const deduped = prev.filter((item) => item.id !== chip.id);
+        return [...deduped, chip].slice(-5);
+      });
+      composerRef.current?.focus();
+    });
+  }, [lane.exited, paneActive, readOnly]);
+
+  const handleSendWithDesignContext = useCallback(
+    (text: string): boolean | void => {
+      if (designElementChips.length === 0) {
+        return lane.send(text);
+      }
+      const blocks = designElementChips.map((chip) => formatElementContextPrompt(chip.payload)).join("\n\n");
+      const trimmed = text.trim();
+      const combined = trimmed ? `${blocks}\n\n${trimmed}` : blocks;
+      const result = lane.send(combined);
+      if (result !== false) {
+        setDesignElementChips([]);
+      }
+      return result;
+    },
+    [designElementChips, lane],
+  );
+
+  const designChipsHeader = designElementChips.length > 0 ? (
+    <div
+      data-testid="chat-design-element-chips"
+      aria-label="Inspected browser elements"
+      className="flex flex-wrap items-center gap-1.5 border-b border-border/60 px-2.5 py-1.5"
+    >
+      {designElementChips.map((chip) => (
+        <span
+          key={chip.id}
+          data-testid="chat-design-element-chip"
+          className="inline-flex max-w-full items-center gap-1.5 rounded-md border border-primary/30 bg-primary/10 px-2 py-0.5 text-[11px] text-foreground"
+        >
+          {chip.payload.screenshotPngBase64 ? (
+            <img
+              alt={`${chip.payload.tagName} preview`}
+              src={`data:image/png;base64,${chip.payload.screenshotPngBase64}`}
+              className="size-4 shrink-0 rounded-sm border border-border object-cover"
+            />
+          ) : null}
+          <span className="truncate font-mono text-[11px]" title={chip.payload.selector}>
+            {formatElementChipLabel(chip.payload)}
+          </span>
+          <span className="shrink-0 text-[10px] text-muted-foreground">
+            {formatElementDimensions(chip.payload)}
+          </span>
+          <button
+            type="button"
+            aria-label={`Remove ${formatElementChipLabel(chip.payload)}`}
+            onClick={() =>
+              setDesignElementChips((prev) => prev.filter((item) => item.id !== chip.id))
+            }
+            className="shrink-0 rounded p-0.5 text-muted-foreground hover:bg-background/60 hover:text-foreground"
+          >
+            <X className="size-3" aria-hidden="true" />
+          </button>
+        </span>
+      ))}
+    </div>
+  ) : undefined;
   const voicePort = ownVoicePort === undefined ? defaultVoicePort : ownVoicePort;
   const voiceConversation = useVoiceConversation({ port: voicePort, send: lane.send, messages: lane.messages });
   const worktreeLabel = session.worktree?.slug ?? undefined;
@@ -372,7 +449,8 @@ export function DesktopChatPane({
             warnings={warnings}
             isRunning={lane.isRunning}
             activityState={lane.isRunning && lane.prompt === null ? "thinking" : "idle"}
-            onSendMessage={lane.send}
+            onSendMessage={handleSendWithDesignContext}
+            composerCardHeader={designChipsHeader}
             voiceConversation={voiceConversation}
             onStopExecution={() => void lane.stop()}
             queuedMessages={lane.queuedMessages}
