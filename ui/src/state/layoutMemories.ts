@@ -1,4 +1,4 @@
-import type { PersistedWorkspaceSession } from "../lib/types";
+import type { PersistedWorkspaceSession, TerminalSession } from "../lib/types";
 import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
 import {
   applySharedLayoutToState,
@@ -437,18 +437,71 @@ export function recallLayoutRecords(saved: PersistedWorkspaceSession): void {
   for (const workspaceId of Object.keys(saved.workspaces ?? {})) recallLayoutMemories(saved, workspaceId);
 }
 
+export type ClosedWindowMergeOptions = {
+  /** Prepared sessions from the closed window's saved file, used to populate newly added panes. */
+  closedSessions?: Readonly<Record<string, TerminalSession>>;
+  /** Activity records (including title) from the closed window's saved file, keyed by closed session id. */
+  closedActivity?: WorkspaceState["activityBySessionId"];
+};
+
+export type ClosedWindowMergeResult = {
+  state: WorkspaceState;
+  /** Session ids minted by `applySharedLayoutToState` for panes added from the closed window. */
+  mintedSessionIds: string[];
+  /** Notifies running sync loops after the caller has dispatched the merged state. */
+  notifyLoops: () => void;
+};
+
 /**
  * Merges unsent layout edits from a closed window's saved session into this window's own state and
  * memories for `workspaceId`, using the existing `mergeLayouts` rules so neither window's edits are
- * dropped. Returns the updated state, or `null` when nothing changed.
+ * dropped. Returns the updated state, minted session ids and a callback to notify running loops
+ * after the caller dispatches the merged state, or `null` when nothing changed.
  */
 export function mergeClosedWindowEdits(
   closed: PersistedWorkspaceSession,
   workspaceId: string,
   state: WorkspaceState,
-): WorkspaceState | null {
+  options?: ClosedWindowMergeOptions,
+): ClosedWindowMergeResult | null {
   let nextState = state;
   let changed = false;
+  const mintedSessionIds: string[] = [];
+  const loopsToNotify: DocumentLoop[] = [];
+  const closedSessionList = options?.closedSessions ? Object.values(options.closedSessions) : [];
+  const findClosedSession = (minted: TerminalSession): TerminalSession | undefined =>
+    closedSessionList.find((candidate) =>
+      (Boolean(minted.backendSessionId) && candidate.backendSessionId === minted.backendSessionId)
+      || (Boolean(minted.ownerSessionId) && candidate.ownerSessionId === minted.ownerSessionId));
+  const enrichMinted = (
+    appliedSessions: Record<string, TerminalSession>,
+    appliedActivity: WorkspaceState["activityBySessionId"],
+    mintedSessions: readonly TerminalSession[],
+  ): { sessions: Record<string, TerminalSession>; activityBySessionId: WorkspaceState["activityBySessionId"] } => {
+    if (mintedSessions.length === 0) return { sessions: appliedSessions, activityBySessionId: appliedActivity };
+    const sessions = { ...appliedSessions };
+    let activity = appliedActivity;
+    for (const minted of mintedSessions) {
+      mintedSessionIds.push(minted.id);
+      const source = findClosedSession(minted);
+      if (!source) continue;
+      sessions[minted.id] = {
+        ...source,
+        id: minted.id,
+        ...(minted.agentType && !source.agentType ? { agentType: minted.agentType } : {}),
+        ...(minted.providerSession && !source.providerSession ? { providerSession: minted.providerSession } : {}),
+        ...(source.attachTuple
+          ? { attachTuple: { ...source.attachTuple, frontendSessionId: minted.id, paneIdentity: minted.id, bindingKey: "" } }
+          : {}),
+      };
+      const sourceActivity = options?.closedActivity?.[source.id];
+      if (sourceActivity) {
+        activity = { ...(activity ?? {}), [minted.id]: sourceActivity };
+      }
+    }
+    return { sessions, activityBySessionId: activity };
+  };
+
   for (const { document, memory: closedMemory, worktreePath } of savedMemories(closed, workspaceId)) {
     if (!hasUnsentEdit(closedMemory)) continue;
     const entry = entryOf(document);
@@ -462,7 +515,10 @@ export function mergeClosedWindowEdits(
         targetPath === null ? false : isSameWorktreePath(path, targetPath));
     const targetLayout = isActive ? nextState.layout : parkedEntry?.[1];
     const hereMemory = entry ? currentOf(entry) : null;
-    const baseTabs = hereMemory?.seen ?? closedMemory.seen;
+    // Start from what the closed window's edits were made against; when this window has a layout
+    // but no sync memory of the document, use an empty base so tabs missing here are added rather
+    // than treated as closed.
+    const baseTabs = hereMemory ? (closedMemory.known?.tabs ?? closedMemory.seen) : [];
     const localTabs = hereMemory?.mine ?? (targetLayout ? toSharedLayout(targetLayout, nextState.sessions) : []);
     if (!targetLayout && !hereMemory) continue;
     const merged = mergeLayouts({
@@ -484,19 +540,27 @@ export function mergeClosedWindowEdits(
       const revision = hereMemory?.known?.revision ?? closedMemory.known?.revision ?? 0;
       const doc: SharedLayout = { workspaceId, revision, tabs: merged.tabs };
       if (isActive) {
-        nextState = applySharedLayoutToState(nextState, doc).state;
+        const applied = applySharedLayoutToState(nextState, doc);
+        const enriched = enrichMinted(applied.state.sessions, applied.state.activityBySessionId, applied.mintedSessions);
+        nextState = {
+          ...applied.state,
+          sessions: enriched.sessions,
+          ...(enriched.activityBySessionId !== undefined ? { activityBySessionId: enriched.activityBySessionId } : {}),
+        };
       } else if (parkedEntry) {
         const applied = applySharedLayoutToState({ ...nextState, layout: parkedEntry[1] }, doc);
+        const enriched = enrichMinted(applied.state.sessions, nextState.activityBySessionId, applied.mintedSessions);
         nextState = {
           ...nextState,
-          sessions: applied.state.sessions,
+          sessions: enriched.sessions,
+          ...(enriched.activityBySessionId !== undefined ? { activityBySessionId: enriched.activityBySessionId } : {}),
           worktreeLayouts: { ...nextState.worktreeLayouts, [parkedEntry[0]]: applied.state.layout },
         };
       }
     }
     if (entry?.loop) {
       entry.edited = { read: entry.loop.memory().mine, mine: merged.tabs };
-      entry.loop.localChanged();
+      loopsToNotify.push(entry.loop);
     } else if (entry && hereMemory) {
       entry.memory = withMine(hereMemory, merged.tabs);
     } else {
@@ -511,5 +575,13 @@ export function mergeClosedWindowEdits(
     }
     changed = true;
   }
-  return changed ? nextState : null;
+  return changed
+    ? {
+      state: nextState,
+      mintedSessionIds,
+      notifyLoops: () => {
+        for (const loop of loopsToNotify) loop.localChanged();
+      },
+    }
+    : null;
 }

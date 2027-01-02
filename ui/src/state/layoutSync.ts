@@ -2096,7 +2096,9 @@ export function mergeLayouts({
       || (leaf.paneKind ? !theirLeafIds.has(leaf.leafId)
         : sessionOf(leaf) === sessionOf(known) && !theirSessions.has(sessionOf(leaf))))) continue;
     if (nameless(leaf)) held.add(key);
-    else if (leaf.paneKind) added.add(key);
+    else if (leaf.paneKind) {
+      if (!stayingLeafIds.has(leaf.leafId)) added.add(key);
+    }
     else {
       const session = sessionOf(leaf);
       if (placedByWindow.has(session) || (baseSessions.has(session) && !theirSessions.has(session))) continue;

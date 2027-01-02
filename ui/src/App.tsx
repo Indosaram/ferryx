@@ -357,14 +357,15 @@ import {
   type WorkspaceTab,
   type Worktree,
 } from "./lib/types";
-import { registerWindowCloseGuard, startUpdatePolling } from "./lib/updater";
+import { startUpdatePolling } from "./lib/updater";
+import { useWindowCloseGuard } from "./lib/useWindowCloseGuard";
 import { maybeShowWindowsStoreMigrationNotice } from "./lib/windowsStoreMigration";
 import { collectLeafIds, findLeaf, type PaneDirection, type PaneView } from "./state/paneTree";
 import { usePendingWorktree } from "./state/pendingWorktree";
 import { openCreatedWorktree, type WorktreeSetupIo } from "./lib/worktreeSetup";
 import { findDirectionalLeafId, type PaneFocusDirection } from "./state/paneGeometry";
 import { clearDeletedSessions } from "./state/deletedWorktrees";
-import { moveClosedWindowPanes } from "./state/closedWindow";
+import { moveClosedWindowPanes, type MovedProject } from "./state/closedWindow";
 import { ensureBrowserSessionOnShow, useBrowserSessionHydration } from "./state/browserSessionHydration";
 import { markBrowserSessionFailure } from "./state/browserSessionFailures";
 import { getWorkspaceRestoreStatus, isWorkspaceUnread, preloadWorkspaceSnapshots, useWorkspaceRestore } from "./state/workspaceRestore";
@@ -4230,18 +4231,15 @@ function WorkspaceApp({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [registeredProjectId, activeProject.workspaceId, workspaceRestoreStatus]);
 
-  useEffect(() => {
-    const unregister = registerWindowCloseGuard(async () => {
-      const snapshot = stateRef.current;
-      const target = activeProjectRef.current;
-      const isSwitching = snapshot.workspaceId !== undefined && snapshot.workspaceId !== target.workspaceId;
-      await Promise.all([
-        isSwitching ? undefined : persistSession(target.workspaceId, target.repoRoot, snapshot),
-        ...saveParkedNowRef.current(),
-      ]);
-    });
-    return unregister;
-  }, [persistSession]);
+  useWindowCloseGuard(async () => {
+    const snapshot = stateRef.current;
+    const target = activeProjectRef.current;
+    const isSwitching = snapshot.workspaceId !== undefined && snapshot.workspaceId !== target.workspaceId;
+    await Promise.all([
+      isSwitching ? undefined : persistSession(target.workspaceId, target.repoRoot, snapshot),
+      ...saveParkedNowRef.current(),
+    ]);
+  });
 
   // Saves are scheduled off this key, so it has to carry the agent resume identity too: `/new`
   // rotates providerSession without touching the backend id or the lifecycle, and a rotation that
@@ -6418,8 +6416,8 @@ function WorkspaceApp({
   const takenRequestRef = useRef(0);
   const takingOverRef = useRef(false);
   const takeoverWaitingRef = useRef(false);
-  /** Projects of a waiting file (`label/workspaceId`) whose panes were added here already. */
-  const takenProjectsRef = useRef(new Set<string>());
+  /** Projects of a waiting file (`label/workspaceId`) whose panes/edits were taken over already. */
+  const takenProjectsRef = useRef(new Map<string, MovedProject>());
   /** The open project whose own tabs a waiting file needs restored first. */
   const waitsForRestoreRef = useRef<string | null>(null);
   const orphanedSessionIdsRef = useRef<string[]>([]);
@@ -6500,6 +6498,8 @@ function WorkspaceApp({
             // Also at a later start: the file then holds only projects that were not settled. A file
             // without the mark is an older version's, which left them behind for good.
             keepAsleep: (closedNow || saved.closedByUser === true) && !takenProjectsRef.current.has(key),
+            taken: takenProjectsRef.current,
+            takenKey: key,
           },
         );
         if (moved.unknown) {
@@ -6507,7 +6507,7 @@ function WorkspaceApp({
           wait(label);
           return false;
         }
-        takenProjectsRef.current.add(key);
+        takenProjectsRef.current.set(key, moved);
         moved.named.forEach((sessionId) => named.add(sessionId));
         if (moved.changed) {
           const owner = registered.find((candidate) => candidate.workspaceId === workspaceId) ?? moved.folded!;

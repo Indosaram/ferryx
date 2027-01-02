@@ -136,8 +136,11 @@ function ensureWindowCloseFlush(): void {
     void flushCloseGuards(CLOSE_GUARD_FLUSH_TIMEOUT_MS).finally(() => {
       allowClose = true;
       flushing = false;
-      void currentWindow.destroy().catch(() => {
-        void currentWindow.close().catch(() => undefined);
+      void currentWindow.destroy().catch((error: unknown) => {
+        allowClose = false;
+        flushing = false;
+        if (generation === closeFlushGeneration) stopWindowCloseFlush();
+        console.error("Window destroy failed after flushing close guards:", error);
       });
     });
   }).then((unlisten) => {
