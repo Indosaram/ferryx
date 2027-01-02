@@ -38,10 +38,12 @@ export function usePrompt(lane: ChatLane, current: () => ChatLane, clock: Clock,
     if (sending.current) return "busy";
     sending.current = true;
     setBusy(true);
-    const result = await work();
-    sending.current = false;
-    setBusy(false);
-    return result;
+    try {
+      return await work();
+    } finally {
+      sending.current = false;
+      setBusy(false);
+    }
   }, []);
 
   const answer = useCallback(async (to: Asked, given: Answer): Promise<Answered> => {

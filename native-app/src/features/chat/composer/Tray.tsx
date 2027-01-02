@@ -19,8 +19,13 @@ export function Unconfirmed({ message, onCheck, onAgain, onEdit, onDiscard }: Un
   const [found, setFound] = useState<CheckResult | null>(null);
   const check = async () => {
     setChecking(true);
-    setFound(await onCheck());
-    setChecking(false);
+    try {
+      setFound(await onCheck());
+    } catch {
+      return;
+    } finally {
+      setChecking(false);
+    }
   };
   const askAgain = () =>
     Alert.alert(say.unknown.againQuestion, say.unknown.againDetail, [
@@ -125,8 +130,15 @@ function Edit({ row, onSave, onDone }: { row: QueuedRow; onSave: (text: string) 
   const save = async () => {
     setSaving(true);
     // A change that was refused stays in the field.
-    if (await onSave(text.trim())) return onDone();
-    setSaving(false);
+    let saved = false;
+    try {
+      saved = await onSave(text.trim());
+    } catch {
+      return;
+    } finally {
+      if (!saved) setSaving(false);
+    }
+    if (saved) onDone();
   };
   return (
     <View style={styles.edit}>

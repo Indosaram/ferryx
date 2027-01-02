@@ -24,21 +24,36 @@ function slowStore() {
   return { kept, writes, texts };
 }
 
-it("a text that was refused counts as unsaved until it is stored, also when another one was", async () => {
+it("a text that was refused counts as unsaved until a later write stores it", async () => {
   const { kept, writes, texts } = slowStore();
   const first = texts.together(() => texts.storage.setItem("a", "precious"));
   const second = texts.together(() => texts.storage.setItem("b", "other"));
+  expect(writes).toHaveLength(1);
   writes[0]!.reject(new Error("full"));
   await expect(first).rejects.toThrow("full");
-  writes[1]!.resolve();
-  await second;
   expect(texts.unsaved()).toBe(true);
   expect(texts.storage.getItem("a")).toBe("precious");
-  const third = texts.together(() => undefined);
-  writes[2]!.resolve();
-  await third;
+  await Promise.resolve();
+  expect(writes).toHaveLength(2);
+  writes[1]!.resolve();
+  await second;
   expect(texts.unsaved()).toBe(false);
   expect([...kept]).toEqual([["b", "other"], ["a", "precious"]]);
+});
+
+it("writes to the same key run in order so an older write cannot overwrite a newer one", async () => {
+  const { kept, writes, texts } = slowStore();
+  const first = texts.together(() => texts.storage.setItem("k", "old"));
+  const second = texts.together(() => texts.storage.setItem("k", "new"));
+  expect(writes).toHaveLength(1);
+  writes[0]!.resolve();
+  await first;
+  await Promise.resolve();
+  expect(writes).toHaveLength(2);
+  writes[1]!.resolve();
+  await second;
+  expect(kept.get("k")).toBe("new");
+  expect(texts.storage.getItem("k")).toBe("new");
 });
 
 it("a text that was refused after the person signed out is not written again", async () => {
@@ -47,7 +62,21 @@ it("a text that was refused after the person signed out is not written again", a
   texts.forget();
   writes[0]!.reject(new Error("full"));
   await expect(first).rejects.toThrow("full");
+  expect(texts.unsaved()).toBe(false);
   await texts.together(() => undefined);
   expect(writes).toHaveLength(1);
   expect(kept.size).toBe(0);
+});
+
+it("a queued write does not run after sign-out", async () => {
+  const { kept, writes, texts } = slowStore();
+  const first = texts.together(() => texts.storage.setItem("a", "one"));
+  const second = texts.together(() => texts.storage.setItem("b", "two"));
+  expect(writes).toHaveLength(1);
+  texts.forget();
+  writes[0]!.resolve();
+  await first;
+  await second;
+  expect(writes).toHaveLength(1);
+  expect(kept.has("b")).toBe(false);
 });

@@ -7,9 +7,26 @@ import type { Clock } from "../../../connection/types";
 import type { ReferenceTargetRef } from "../transcript/contract";
 import { createOutbox } from "./outbox";
 import { type FileReceipt, ReferenceDraftStore, referenceDraftKey, ReferenceQueueStore } from "./shared";
-import { createTexts } from "./texts";
+import { createTexts, type Texts } from "./texts";
 
 export type Stores = ReturnType<typeof createStores>;
+
+const flushes = new Set<WeakRef<Texts>>();
+let watchingAppState = false;
+
+function watchAppState(texts: Texts): void {
+  flushes.add(new WeakRef(texts));
+  if (watchingAppState) return;
+  watchingAppState = true;
+  AppState.addEventListener("change", (state) => {
+    if (state === "active") return;
+    for (const ref of flushes) {
+      const live = ref.deref();
+      if (live) live.flush();
+      else flushes.delete(ref);
+    }
+  });
+}
 
 function createStores(data: PhoneData, clock: Clock) {
   const texts = createTexts(data.chatTexts, clock);
@@ -45,9 +62,7 @@ function createStores(data: PhoneData, clock: Clock) {
     }
     signedIn = now;
   });
-  AppState.addEventListener("change", (state) => {
-    if (state !== "active") texts.flush();
-  });
+  watchAppState(texts);
   return {
     texts,
     drafts,

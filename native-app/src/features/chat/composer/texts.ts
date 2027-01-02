@@ -22,6 +22,9 @@ export function createTexts(store: ChatTexts, clock: Clock) {
   let collecting = false;
   let failed = false;
   let cancelTimer: (() => void) | null = null;
+  let generation = 0;
+  let inFlight: Promise<void> | null = null;
+  let inFlightRun = 0;
 
   const setFailed = (next: boolean) => {
     if (failed === next) return;
@@ -32,19 +35,39 @@ export function createTexts(store: ChatTexts, clock: Clock) {
   async function flush(): Promise<void> {
     cancelTimer?.();
     cancelTimer = null;
+    const run = generation;
+    while (inFlight) {
+      if (waiting.size === 0) return inFlightRun === run ? inFlight : undefined;
+      await inFlight.catch(() => undefined);
+      if (run !== generation) return;
+    }
+    cancelTimer?.();
+    cancelTimer = null;
     if (waiting.size === 0) return;
     const changes: Changes = Object.fromEntries([...waiting].map((key) => [key, ahead.get(key) ?? null]));
     waiting.clear();
+    const step = (async () => {
+      try {
+        await store.set(changes);
+      } catch (error) {
+        if (run === generation) {
+          // The next write tries them again.
+          for (const key of Object.keys(changes)) if (ahead.has(key)) waiting.add(key);
+          setFailed(true);
+        }
+        throw error;
+      }
+      if (run !== generation) return;
+      for (const [key, value] of Object.entries(changes)) if (ahead.get(key) === value && !waiting.has(key)) ahead.delete(key);
+      if (waiting.size === 0) setFailed(false);
+    })();
+    inFlight = step;
+    inFlightRun = run;
     try {
-      await store.set(changes);
-    } catch (error) {
-      // The next write tries them again.
-      for (const key of Object.keys(changes)) if (ahead.has(key)) waiting.add(key);
-      setFailed(true);
-      throw error;
+      await step;
+    } finally {
+      if (inFlight === step) inFlight = null;
     }
-    for (const [key, value] of Object.entries(changes)) if (ahead.get(key) === value && !waiting.has(key)) ahead.delete(key);
-    if (waiting.size === 0) setFailed(false);
   }
 
   const quietly = () => void flush().catch(() => console.warn("An unsent text could not be stored"));
@@ -97,6 +120,7 @@ export function createTexts(store: ChatTexts, clock: Clock) {
     },
     /** The person signed out: nothing of theirs may be written again. */
     forget(): void {
+      generation += 1;
       cancelTimer?.();
       cancelTimer = null;
       ahead.clear();

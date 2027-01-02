@@ -56,41 +56,45 @@ export async function uploadFiles(lane: ChatLane, picked: readonly PickedFile[],
   const skipped: string[] = [];
   const reasons = new Set<string>();
   const { target } = lane;
-  for (const [index, file] of picked.entries()) {
-    try {
-      if (!target) throw new FileRefusal("NO_TARGET");
-      const used = [...before, ...files];
-      files.push(await stageReferenceChatFile(
-        {
-          transport: {
-            async stage(_target, params) {
-              const reply = await post(lane, "files", { requestId: randomUUID(), params, timeoutMs: UPLOAD_MS });
-              if (!reply.ok) throw new FileRefusal(isUnknown(reply) ? "FAILED" : reply.code, reply.details);
-              return reply.data;
+  try {
+    for (const [index, file] of picked.entries()) {
+      try {
+        if (!target) throw new FileRefusal("NO_TARGET");
+        const used = [...before, ...files];
+        files.push(await stageReferenceChatFile(
+          {
+            transport: {
+              async stage(_target, params) {
+                const reply = await post(lane, "files", { requestId: randomUUID(), params, timeoutMs: UPLOAD_MS });
+                if (!reply.ok) throw new FileRefusal(isUnknown(reply) ? "FAILED" : reply.code, reply.details);
+                return reply.data;
+              },
+              cancel: (_target, id) => removeById(lane, id),
+              remove: (_target, id) => removeById(lane, id),
             },
-            cancel: (_target, id) => removeById(lane, id),
-            remove: (_target, id) => removeById(lane, id),
+            digest: async (bytes) => hex(await digest(CryptoDigestAlgorithm.SHA256, new Uint8Array(bytes))),
           },
-          digest: async (bytes) => hex(await digest(CryptoDigestAlgorithm.SHA256, new Uint8Array(bytes))),
-        },
-        target,
-        {
-          name: file.name, type: file.type, size: file.size,
-          arrayBuffer: async () => {
-            const bytes = await file.bytes();
-            return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+          target,
+          {
+            name: file.name, type: file.type, size: file.size,
+            arrayBuffer: async () => {
+              const bytes = await file.bytes();
+              return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+            },
           },
-        },
-        signal(),
-        { fileCount: used.length, turnBytes: used.reduce((sum, { receipt }) => sum + receipt.sizeBytes, 0) },
-      ));
-    } catch (error) {
-      const reason = reasonOf(error);
-      reasons.add(reason.text);
-      const left = reason.all ? picked.slice(index) : [file];
-      skipped.push(...left.map(({ name }) => name));
-      if (reason.all) break;
+          signal(),
+          { fileCount: used.length, turnBytes: used.reduce((sum, { receipt }) => sum + receipt.sizeBytes, 0) },
+        ));
+      } catch (error) {
+        const reason = reasonOf(error);
+        reasons.add(reason.text);
+        const left = reason.all ? picked.slice(index) : [file];
+        skipped.push(...left.map(({ name }) => name));
+        if (reason.all) break;
+      }
     }
+  } finally {
+    for (const file of picked) file.discard();
   }
   return { files, problem: problemOf(picked.length, skipped, [...reasons]) };
 }
