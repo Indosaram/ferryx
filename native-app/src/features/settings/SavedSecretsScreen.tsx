@@ -52,7 +52,12 @@ const DEFAULT_STRINGS: SavedSecretsStrings = {
   },
 };
 
-type ErrorState = { readonly code: NativeSecretErrorCode; readonly message: string } | null;
+type RetryAction = "refresh" | "save" | { readonly kind: "delete"; readonly name: string };
+type ErrorState = {
+  readonly code: NativeSecretErrorCode;
+  readonly message: string;
+  readonly retry?: RetryAction;
+} | null;
 
 const KNOWN_CODES: ReadonlySet<string> = new Set<NativeSecretErrorCode>([
   "USER_CANCELLED",
@@ -112,11 +117,13 @@ export function SavedSecretsScreen({
   const valueTextRef = useRef<string>("");
   const inFlightRef = useRef<boolean>(false);
   const mountedRef = useRef<boolean>(true);
+  const listRequestIdRef = useRef<number>(0);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      listRequestIdRef.current += 1;
       valueTextRef.current = "";
     };
   }, []);
@@ -128,16 +135,17 @@ export function SavedSecretsScreen({
   }, []);
 
   const refresh = useCallback(async () => {
+    const requestId = ++listRequestIdRef.current;
     try {
       const listed = await store.listNames();
-      if (!mountedRef.current) return;
+      if (!mountedRef.current || listRequestIdRef.current !== requestId) return;
       setNames(listed);
       setError(null);
     } catch (err: unknown) {
-      if (!mountedRef.current) return;
-      setError(mapSecretError(err, copy.errors));
+      if (!mountedRef.current || listRequestIdRef.current !== requestId) return;
+      setError({ ...mapSecretError(err, copy.errors), retry: "refresh" });
     } finally {
-      if (mountedRef.current) {
+      if (mountedRef.current && listRequestIdRef.current === requestId) {
         setInitialLoading(false);
       }
     }
@@ -153,7 +161,7 @@ export function SavedSecretsScreen({
   }, [isNativeCompanion, refresh]);
 
   const handleSave = async () => {
-    if (inFlightRef.current) return;
+    if (inFlightRef.current || initialLoading) return;
     const trimmedName = draftName.trim();
     const secretValue = valueTextRef.current;
 
@@ -181,7 +189,7 @@ export function SavedSecretsScreen({
     } catch (err: unknown) {
       if (!mountedRef.current) return;
       haptic("error");
-      setError(mapSecretError(err, copy.errors));
+      setError({ ...mapSecretError(err, copy.errors), retry: "save" });
     } finally {
       inFlightRef.current = false;
       if (mountedRef.current) {
@@ -204,7 +212,7 @@ export function SavedSecretsScreen({
     } catch (err: unknown) {
       if (!mountedRef.current) return;
       haptic("error");
-      setError(mapSecretError(err, copy.errors));
+      setError({ ...mapSecretError(err, copy.errors), retry: { kind: "delete", name } });
     } finally {
       inFlightRef.current = false;
       if (mountedRef.current) {
@@ -249,10 +257,25 @@ export function SavedSecretsScreen({
         </View>
 
         {error ? (
-          <View testID="mobile-secrets-error" accessibilityLabel={`${error.code}: ${error.message}`}>
+          <View testID="mobile-secrets-error">
             <ErrorNote
               message={error.message}
-              action={initialLoading ? undefined : { label: copy.retryAction, onPress: () => void refresh() }}
+              action={
+                initialLoading || !error.retry
+                  ? undefined
+                  : {
+                      label: copy.retryAction,
+                      onPress: () => {
+                        if (error.retry === "refresh") {
+                          void refresh();
+                        } else if (error.retry === "save") {
+                          void handleSave();
+                        } else if (error.retry) {
+                          void handleConfirmDelete(error.retry.name);
+                        }
+                      },
+                    }
+              }
             />
           </View>
         ) : null}
@@ -333,7 +356,7 @@ export function SavedSecretsScreen({
               setDraftName(text);
               if (error) setError(null);
             }}
-            disabled={busy}
+            disabled={busy || initialLoading}
             code
             autoCapitalize="none"
             autoCorrect={false}
@@ -346,7 +369,7 @@ export function SavedSecretsScreen({
             label={copy.valueLabel}
             placeholder={copy.valuePlaceholder}
             secureTextEntry
-            disabled={busy}
+            disabled={busy || initialLoading}
             autoCapitalize="none"
             autoCorrect={false}
             spellCheck={false}
@@ -364,7 +387,7 @@ export function SavedSecretsScreen({
               wide
               label={copy.saveButton}
               busy={busy}
-              disabled={busy || draftName.trim() === "" || !hasValue}
+              disabled={busy || initialLoading || draftName.trim() === "" || !hasValue}
               onPress={() => void handleSave()}
             />
           </View>

@@ -61,13 +61,13 @@ function isValidAttachment(item: unknown): item is DraftAttachment {
   );
 }
 
-function decodeDraftHost(key: string): string | null {
+function decodeDraftKey(key: string): { host: string; scope: string | null } | null {
   if (!key.startsWith(DRAFT_KEY_PREFIX)) return null;
   const encoded = key.slice(DRAFT_KEY_PREFIX.length).replace(/\.sent$/, "");
   try {
     const parsed: unknown = JSON.parse(decodeURIComponent(encoded));
     if (Array.isArray(parsed) && typeof parsed[0] === "string") {
-      return parsed[0];
+      return { host: parsed[0], scope: typeof parsed[1] === "string" ? parsed[1] : null };
     }
     return null;
   } catch {
@@ -86,16 +86,41 @@ async function safeAllKeys(storage: DraftKeyValueStore): Promise<readonly string
 export function createDraftStorageController(storage: DraftKeyValueStore): DraftStorageController {
   let fullRevocations = 0;
   const hostRevocations = new Map<string, number>();
+  const botRevocations = new Map<string, number>();
+  const activeRevocations = new Set<DraftRevocationPredicate>();
   const revocationListeners = new Set<DraftRevocationListener>();
+
+  const targetRevocation = (target: DraftTarget): number => {
+    const base = fullRevocations + (hostRevocations.get(target.hostId) ?? 0);
+    if (!isLegacyTargetRef(target) && target.supervisorId != null) {
+      return base + (botRevocations.get(`supervisor:${target.supervisorId}`) ?? 0);
+    }
+    return base;
+  };
+
+  const isHostActivelyRevoked = (hostId: string): boolean =>
+    Array.from(activeRevocations).some((pred) => pred(hostId));
 
   const saveDraft = async (target: DraftTarget, draft: StoredChatDraft): Promise<SaveDraftResult> => {
     const key = draftKey(target);
+    const rev = targetRevocation(target);
     try {
       if (draft.text === "" && draft.attachments.length === 0) {
         await storage.removeItem(key);
         return { ok: true, quotaExceeded: false };
       }
+      if (isHostActivelyRevoked(target.hostId)) {
+        return { ok: false, quotaExceeded: false };
+      }
       await storage.setItem(key, JSON.stringify({ text: draft.text, attachments: draft.attachments }));
+      if (targetRevocation(target) !== rev || isHostActivelyRevoked(target.hostId)) {
+        try {
+          await storage.removeItem(key);
+        } catch {
+          // Best-effort cleanup of a draft written concurrently with revocation.
+        }
+        return { ok: false, quotaExceeded: false };
+      }
       return { ok: true, quotaExceeded: false };
     } catch (err: unknown) {
       return { ok: false, quotaExceeded: isQuotaExceededError(err) };
@@ -142,34 +167,44 @@ export function createDraftStorageController(storage: DraftKeyValueStore): Draft
       }
     }
 
-    const bots = new Set<string>();
-    const supervisorKeys = await safeAllKeys(storage);
-    for (const key of supervisorKeys) {
-      if (!key.startsWith(SUPERVISOR_SERVED_BY)) continue;
-      try {
-        const servedHost = await storage.getItem(key);
-        if (servedHost !== null && revokes(servedHost)) {
-          const bot = key.slice(SUPERVISOR_SERVED_BY.length);
-          bots.add(`supervisor:${bot}`);
-          await storage.removeItem(`${SUPERVISOR_HELD}${bot}`);
-          await storage.removeItem(key);
-        }
-      } catch {
-        // Continue clearing remaining keys and notifying listeners.
-      }
-    }
-
-    const draftKeys = await safeAllKeys(storage);
-    for (const key of draftKeys) {
-      if (!key.startsWith(DRAFT_KEY_PREFIX)) continue;
-      const host = decodeDraftHost(key);
-      if (host !== null && (revokes(host) || bots.has(host))) {
+    activeRevocations.add(revokes);
+    try {
+      const bots = new Set<string>();
+      const supervisorKeys = await safeAllKeys(storage);
+      for (const key of supervisorKeys) {
+        if (!key.startsWith(SUPERVISOR_SERVED_BY)) continue;
         try {
-          await storage.removeItem(key);
+          const servedHost = await storage.getItem(key);
+          if (servedHost !== null && revokes(servedHost)) {
+            const bot = key.slice(SUPERVISOR_SERVED_BY.length);
+            const scope = `supervisor:${bot}`;
+            bots.add(scope);
+            botRevocations.set(scope, (botRevocations.get(scope) ?? 0) + 1);
+            await storage.removeItem(`${SUPERVISOR_HELD}${bot}`);
+            await storage.removeItem(key);
+          }
         } catch {
-          // Continue clearing remaining keys.
+          // Continue clearing remaining keys and notifying listeners.
         }
       }
+
+      const draftKeys = await safeAllKeys(storage);
+      for (const key of draftKeys) {
+        if (!key.startsWith(DRAFT_KEY_PREFIX)) continue;
+        const decoded = decodeDraftKey(key);
+        if (
+          decoded !== null &&
+          (revokes(decoded.host) || bots.has(decoded.host) || (decoded.scope !== null && bots.has(decoded.scope)))
+        ) {
+          try {
+            await storage.removeItem(key);
+          } catch {
+            // Continue clearing remaining keys.
+          }
+        }
+      }
+    } finally {
+      activeRevocations.delete(revokes);
     }
 
     for (const listener of Array.from(revocationListeners)) {

@@ -168,6 +168,88 @@ describe("ComposerSettingPillsScreen", () => {
     );
     expect(StyleSheet.flatten(atThreshold.getByTestId("composer-pills-row").props.style).flexDirection).toBe("column");
   });
+
+  it("closes the model modal when model.onSelect invokes its close callback", async () => {
+    const pickerClose = jest.fn();
+    const onSelect = jest.fn((_harnessId: string, _modelId: string, close: () => void) => {
+      close();
+    });
+    const { getByTestId, queryByTestId } = await renderWithTheme(
+      <ComposerSettingPillsScreen
+        model={{ modelId: null, onSelect }}
+        renderModelPicker={({ onSelect: select }) => (
+          <Text testID="pick-model" onPress={() => select("h1", "m1", pickerClose)}>
+            Pick
+          </Text>
+        )}
+      />,
+    );
+
+    await fireEvent.press(getByTestId("composer-model-pill"));
+    expect(getByTestId("pick-model")).toBeTruthy();
+
+    await fireEvent.press(getByTestId("pick-model"));
+    expect(onSelect).toHaveBeenCalledTimes(1);
+    expect(pickerClose).toHaveBeenCalledTimes(1);
+    expect(queryByTestId("pick-model")).toBeNull();
+    expect(getByTestId("composer-model-pill").props.accessibilityState?.expanded).toBe(false);
+  });
+
+  it("hides the modal when the active model sheet becomes unavailable", async () => {
+    const storage = createMemoryThemeStorage();
+    storage.write({ mode: "light", document: null });
+    const wrap = (ui: ReactElement) => (
+      <SafeAreaProvider initialMetrics={{ frame: { x: 0, y: 0, width: 390, height: 844 }, insets: { top: 47, left: 0, right: 0, bottom: 34 } }}>
+        <ThemeProvider storage={storage}>{ui}</ThemeProvider>
+      </SafeAreaProvider>
+    );
+    const access = { current: "supervised" as const, modes: ["supervised" as const], onChange: jest.fn() };
+    const view = await render(
+      wrap(<ComposerSettingPillsScreen access={access} model={{ modelId: null, onSelect: jest.fn() }} />),
+    );
+
+    await fireEvent.press(view.getByTestId("composer-model-pill"));
+    expect(view.UNSAFE_getByType(ReactNative.Modal).props.visible).toBe(true);
+
+    await view.rerender(wrap(<ComposerSettingPillsScreen access={access} />));
+    expect(view.UNSAFE_getByType(ReactNative.Modal).props.visible).toBe(false);
+  });
+
+  it("merges uncontrolled favorite toggles made before async favoritesStore.read resolves", async () => {
+    let resolveRead: ((value: readonly string[]) => void) | undefined;
+    const write = jest.fn();
+    const read = jest.fn(
+      () =>
+        new Promise<readonly string[]>((resolve) => {
+          resolveRead = resolve;
+        }),
+    );
+    const { getByTestId } = await renderWithTheme(
+      <ComposerSettingPillsScreen
+        favoritesStore={{ read, write }}
+        model={{ modelId: null, onSelect: jest.fn() }}
+        renderModelPicker={({ favorites, onToggleFavorite }) => (
+          <View>
+            <Text testID="fav-list">{favorites.join(",")}</Text>
+            <Text testID="toggle-b" onPress={() => onToggleFavorite("b")}>
+              Toggle B
+            </Text>
+          </View>
+        )}
+      />,
+    );
+
+    await fireEvent.press(getByTestId("composer-model-pill"));
+    await fireEvent.press(getByTestId("toggle-b"));
+    expect(write).not.toHaveBeenCalled();
+
+    resolveRead?.(["a"]);
+    await waitFor(() => {
+      expect(getByTestId("fav-list").props.children).toBe("a,b");
+    });
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledWith(["a", "b"]);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -225,6 +307,49 @@ describe("draftStorage", () => {
     expect(store.map.has(`${SUPERVISOR_HELD}bot1`)).toBe(false);
     expect(store.map.has(otherKey)).toBe(true);
     expect(goodListener).toHaveBeenCalledTimes(1);
+  });
+
+  it("revokes supervisor drafts created with draftKey({ hostId, supervisorId })", async () => {
+    const supDraftKey = draftKey({ hostId: "other-host", supervisorId: "bot1", threadId: "t1" });
+    const keepKey = draftKey({ hostId: "other-host", supervisorId: "bot2", threadId: "t1" });
+    const store = createMemoryStore({
+      [supDraftKey]: JSON.stringify({ text: "secret bot draft", attachments: [] }),
+      [keepKey]: JSON.stringify({ text: "keep bot draft", attachments: [] }),
+      [`${SUPERVISOR_SERVED_BY}bot1`]: "h1",
+      [`${SUPERVISOR_SERVED_BY}bot2`]: "h2",
+    });
+
+    const controller = createDraftStorageController(store);
+    await controller.revokeDrafts("h1");
+
+    expect(store.map.has(supDraftKey)).toBe(false);
+    expect(store.map.has(keepKey)).toBe(true);
+  });
+
+  it("removes a draft written concurrently with revokeDrafts instead of resurrecting it", async () => {
+    let releaseSet: (() => void) | undefined;
+    const base = createMemoryStore();
+    const store: DraftKeyValueStore & { map: Map<string, string> } = {
+      ...base,
+      setItem: (key, value) =>
+        new Promise<void>((resolve) => {
+          releaseSet = () => {
+            base.map.set(key, value);
+            resolve();
+          };
+        }),
+    };
+
+    const controller = createDraftStorageController(store);
+    const target = { hostId: "h1", sessionId: "s1" };
+    const savePromise = controller.saveDraft(target, { text: "in-flight", attachments: [] });
+
+    await controller.revokeDrafts("h1");
+    releaseSet?.();
+
+    const result = await savePromise;
+    expect(result).toEqual({ ok: false, quotaExceeded: false });
+    expect(store.map.has(draftKey(target))).toBe(false);
   });
 });
 
@@ -343,6 +468,99 @@ describe("SavedSecretsScreen", () => {
       expect(getByTestId("mobile-secrets-empty")).toBeTruthy();
     });
     expect(haptic).toHaveBeenCalledWith("commit");
+  });
+
+  it("omits retry on validation errors and retries the failed save or delete instead of listing", async () => {
+    const listNames = jest
+      .fn<Promise<readonly string[]>, []>()
+      .mockResolvedValueOnce(["API_KEY"])
+      .mockResolvedValueOnce(["API_KEY", "NEW_KEY"])
+      .mockResolvedValueOnce(["NEW_KEY"]);
+    const save = jest
+      .fn<Promise<void>, [string, string]>()
+      .mockRejectedValueOnce({ code: "BIOMETRY_LOCKED" })
+      .mockResolvedValueOnce(undefined);
+    const remove = jest
+      .fn<Promise<void>, [string]>()
+      .mockRejectedValueOnce({ code: "USER_CANCELLED" })
+      .mockResolvedValueOnce(undefined);
+
+    const { getByLabelText, getByTestId, queryByLabelText } = await renderWithTheme(
+      <SavedSecretsScreen store={makeStore({ listNames, save, remove })} />,
+    );
+    await waitFor(() => expect(getByLabelText("Delete API_KEY")).toBeTruthy());
+
+    await fireEvent.changeText(getByLabelText("Secret name"), "bad name!");
+    await fireEvent.changeText(getByLabelText("Secret value"), "val");
+    await fireEvent.press(getByTestId("save-secret-button"));
+    expect(queryByLabelText("Try again")).toBeNull();
+
+    await fireEvent.changeText(getByLabelText("Secret name"), "NEW_KEY");
+    await fireEvent.press(getByTestId("save-secret-button"));
+    await waitFor(() => expect(getByLabelText("Try again")).toBeTruthy());
+    expect(save).toHaveBeenCalledTimes(1);
+
+    await fireEvent.press(getByLabelText("Try again"));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
+
+    await fireEvent.press(getByLabelText("Delete API_KEY"));
+    await fireEvent.press(getByTestId("confirm-delete-yes-API_KEY"));
+    await waitFor(() => expect(getByLabelText("Try again")).toBeTruthy());
+    expect(remove).toHaveBeenCalledTimes(1);
+
+    await fireEvent.press(getByLabelText("Try again"));
+    await waitFor(() => expect(remove).toHaveBeenCalledTimes(2));
+  });
+
+  it("disables the form during initial load and ignores stale listNames responses", async () => {
+    let resolveFirst: ((names: readonly string[]) => void) | undefined;
+    let resolveSecond: ((names: readonly string[]) => void) | undefined;
+    const listNames = jest
+      .fn<Promise<readonly string[]>, []>()
+      .mockImplementationOnce(
+        () =>
+          new Promise<readonly string[]>((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<readonly string[]>((resolve) => {
+            resolveSecond = resolve;
+          }),
+      );
+
+    const storage = createMemoryThemeStorage();
+    storage.write({ mode: "light", document: null });
+    const wrap = (ui: ReactElement) => (
+      <SafeAreaProvider initialMetrics={{ frame: { x: 0, y: 0, width: 390, height: 844 }, insets: { top: 47, left: 0, right: 0, bottom: 34 } }}>
+        <ThemeProvider storage={storage}>{ui}</ThemeProvider>
+      </SafeAreaProvider>
+    );
+    const view = await render(wrap(<SavedSecretsScreen store={makeStore({ listNames })} />));
+
+    await fireEvent.changeText(view.getByLabelText("Secret name"), "TOK");
+    await fireEvent.changeText(view.getByLabelText("Secret value"), "val");
+    expect(view.getByTestId("save-secret-button").props.accessibilityState?.disabled).toBe(true);
+
+    await view.rerender(wrap(<SavedSecretsScreen store={makeStore({ listNames })} />));
+    resolveSecond?.(["FRESH_SECRET"]);
+    await waitFor(() => expect(view.getByText("FRESH_SECRET")).toBeTruthy());
+
+    resolveFirst?.([]);
+    await waitFor(() => expect(view.getByText("FRESH_SECRET")).toBeTruthy());
+    expect(view.queryByTestId("mobile-secrets-empty")).toBeNull();
+  });
+
+  it("does not expose raw error codes in the error container accessibilityLabel", async () => {
+    const { getByLabelText, getByTestId } = await renderWithTheme(<SavedSecretsScreen store={makeStore()} />);
+    await waitFor(() => expect(getByTestId("mobile-secrets-empty")).toBeTruthy());
+
+    await fireEvent.changeText(getByLabelText("Secret name"), "bad name!");
+    await fireEvent.changeText(getByLabelText("Secret value"), "val");
+    await fireEvent.press(getByTestId("save-secret-button"));
+
+    expect(getByTestId("mobile-secrets-error").props.accessibilityLabel).toBeUndefined();
   });
 });
 
@@ -471,5 +689,97 @@ describe("SupervisorSettingsScreen", () => {
       },
     );
     await expect(badClient.request("POST", "/jobs")).rejects.toThrow("Invalid hub cron response for POST /jobs");
+  });
+
+  it("ignores stale project memory responses when actions change", async () => {
+    let resolveFirst: ((res: { status: number; body: string }) => void) | undefined;
+    let resolveSecond: ((res: { status: number; body: string }) => void) | undefined;
+    let memoryCalls = 0;
+    const fetchLike: SupervisorFetch = jest.fn((path) => {
+      if (path === CAPABILITIES_PATH) {
+        return Promise.resolve({ status: 200, body: JSON.stringify({ capabilities: [SUPERVISOR_SETTINGS_CAPABILITY] }) });
+      }
+      memoryCalls += 1;
+      if (memoryCalls === 1) {
+        return new Promise((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      return new Promise((resolve) => {
+        resolveSecond = resolve;
+      });
+    });
+
+    const storage = createMemoryThemeStorage();
+    storage.write({ mode: "light", document: null });
+    const wrap = (ui: ReactElement) => (
+      <SafeAreaProvider initialMetrics={{ frame: { x: 0, y: 0, width: 390, height: 844 }, insets: { top: 47, left: 0, right: 0, bottom: 34 } }}>
+        <ThemeProvider storage={storage}>{ui}</ThemeProvider>
+      </SafeAreaProvider>
+    );
+    const parseA = (decoded: unknown) =>
+      Array.isArray(decoded) ? (decoded as { repoIdentity: string; enabled: boolean }[]) : [];
+    const parseB = (decoded: unknown) =>
+      Array.isArray(decoded) ? (decoded as { repoIdentity: string; enabled: boolean }[]) : [];
+
+    const view = await render(wrap(<SupervisorSettingsScreen fetchLike={fetchLike} parseProjectMemory={parseA} />));
+    await waitFor(() => expect(resolveFirst).toBeDefined());
+
+    await view.rerender(wrap(<SupervisorSettingsScreen fetchLike={fetchLike} parseProjectMemory={parseB} />));
+    await waitFor(() => expect(resolveSecond).toBeDefined());
+
+    resolveSecond?.({ status: 200, body: JSON.stringify([{ repoIdentity: "repo-b", enabled: true }]) });
+    await waitFor(() => expect(view.getByText("repo-b")).toBeTruthy());
+
+    resolveFirst?.({ status: 200, body: JSON.stringify([{ repoIdentity: "repo-a", enabled: false }]) });
+    await waitFor(() => expect(view.getByText("repo-b")).toBeTruthy());
+    expect(view.queryByText("repo-a")).toBeNull();
+  });
+
+  it("blocks concurrent project memory toggles before React re-renders", async () => {
+    let resolveSet: ((res: { status: number; body: string }) => void) | undefined;
+    let setCalls = 0;
+    const fetchLike: SupervisorFetch = jest.fn((path, init) => {
+      if (path === CAPABILITIES_PATH) {
+        return Promise.resolve({ status: 200, body: JSON.stringify({ capabilities: [SUPERVISOR_SETTINGS_CAPABILITY] }) });
+      }
+      if (path === PROJECT_MEMORY_PATH && init?.method === "POST") {
+        setCalls += 1;
+        return new Promise((resolve) => {
+          resolveSet = resolve;
+        });
+      }
+      return Promise.resolve({
+        status: 200,
+        body: JSON.stringify([
+          { repoIdentity: "repo-1", enabled: false },
+          { repoIdentity: "repo-2", enabled: false },
+        ]),
+      });
+    });
+
+    const { getByTestId, UNSAFE_queryAllByType } = await renderWithTheme(
+      <SupervisorSettingsScreen fetchLike={fetchLike} />,
+    );
+    await waitFor(() => expect(getByTestId("project-memory-repo-1")).toBeTruthy());
+
+    const switches = UNSAFE_queryAllByType(ReactNative.Switch);
+    if (switches.length === 2) {
+      fireEvent(switches[0], "valueChange", true);
+      fireEvent(switches[1], "valueChange", true);
+    } else {
+      fireEvent.press(getByTestId("project-memory-repo-1"));
+      fireEvent.press(getByTestId("project-memory-repo-2"));
+    }
+    expect(setCalls).toBe(1);
+
+    resolveSet?.({
+      status: 200,
+      body: JSON.stringify([
+        { repoIdentity: "repo-1", enabled: true },
+        { repoIdentity: "repo-2", enabled: false },
+      ]),
+    });
+    await waitFor(() => expect(getByTestId("project-memory-repo-1")).toBeTruthy());
   });
 });

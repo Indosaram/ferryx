@@ -313,15 +313,19 @@ function DefaultProjectMemoryList({
   const [rows, setRows] = useState<readonly ProjectMemoryRow[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busyRepo, setBusyRepo] = useState<string | null>(null);
-  const mountedRef = useRef(true);
+  const runIdRef = useRef<number>(0);
+  const inFlightRef = useRef<boolean>(false);
 
   const load = useCallback(async () => {
+    const currentRun = ++runIdRef.current;
+    inFlightRef.current = false;
+    setBusyRepo(null);
     setError(null);
     try {
       const next = await actions.list();
-      if (mountedRef.current) setRows(next);
+      if (runIdRef.current === currentRun) setRows(next);
     } catch (err: unknown) {
-      if (!mountedRef.current) return;
+      if (runIdRef.current !== currentRun) return;
       const msg =
         typeof err === "object" && err !== null && "message" in err && typeof (err as { message?: unknown }).message === "string"
           ? (err as { message: string }).message
@@ -332,29 +336,35 @@ function DefaultProjectMemoryList({
   }, [actions, copy]);
 
   useEffect(() => {
-    mountedRef.current = true;
+    setRows(null);
     void load();
     return () => {
-      mountedRef.current = false;
+      runIdRef.current += 1;
+      inFlightRef.current = false;
     };
   }, [load]);
 
   const toggle = async (repoIdentity: string, enabled: boolean) => {
-    if (busyRepo !== null) return;
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
+    const currentRun = ++runIdRef.current;
     setBusyRepo(repoIdentity);
     setError(null);
     try {
       const next = await actions.set(repoIdentity, enabled);
-      if (mountedRef.current) setRows(next);
+      if (runIdRef.current === currentRun) setRows(next);
     } catch (err: unknown) {
-      if (!mountedRef.current) return;
+      if (runIdRef.current !== currentRun) return;
       const msg =
         typeof err === "object" && err !== null && "message" in err && typeof (err as { message?: unknown }).message === "string"
           ? (err as { message: string }).message
           : copy.requestFailed(500);
       setError(msg);
     } finally {
-      if (mountedRef.current) setBusyRepo(null);
+      if (runIdRef.current === currentRun) {
+        inFlightRef.current = false;
+        setBusyRepo(null);
+      }
     }
   };
 

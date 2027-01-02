@@ -84,16 +84,41 @@ export function ComposerSettingPillsScreen({
   const [localFavorites, setLocalFavorites] = useState<readonly string[]>([]);
   const favoritesRef = useRef<readonly string[]>(controlledFavorites ?? localFavorites);
   favoritesRef.current = controlledFavorites ?? localFavorites;
+  const favoritesLoadedRef = useRef<boolean>(controlledFavorites !== undefined || !favoritesStore);
+  const pendingFavoriteTogglesRef = useRef<string[]>([]);
+  const onFavoritesChangeRef = useRef(onFavoritesChange);
+  onFavoritesChangeRef.current = onFavoritesChange;
 
   useEffect(() => {
-    if (controlledFavorites !== undefined || !favoritesStore) return;
+    if (controlledFavorites !== undefined || !favoritesStore) {
+      favoritesLoadedRef.current = true;
+      pendingFavoriteTogglesRef.current = [];
+      return;
+    }
     let mounted = true;
+    favoritesLoadedRef.current = false;
+    pendingFavoriteTogglesRef.current = [];
+    const applyLoaded = (base: readonly string[]) => {
+      let merged: readonly string[] = base;
+      const pending = pendingFavoriteTogglesRef.current;
+      for (const key of pending) {
+        merged = merged.includes(key) ? merged.filter((entry) => entry !== key) : [...merged, key];
+      }
+      pendingFavoriteTogglesRef.current = [];
+      favoritesLoadedRef.current = true;
+      favoritesRef.current = merged;
+      setLocalFavorites(merged);
+      if (pending.length > 0) {
+        void Promise.resolve(favoritesStore.write(merged)).catch(() => undefined);
+        onFavoritesChangeRef.current?.(merged);
+      }
+    };
     const load = async () => {
       try {
         const stored = await favoritesStore.read();
-        if (mounted) setLocalFavorites(stored);
+        if (mounted) applyLoaded(stored);
       } catch {
-        // Leave favorites empty if storage read fails.
+        if (mounted) applyLoaded([]);
       }
     };
     void load();
@@ -110,6 +135,10 @@ export function ComposerSettingPillsScreen({
     favoritesRef.current = next;
     if (controlledFavorites === undefined) {
       setLocalFavorites(next);
+      if (favoritesStore && !favoritesLoadedRef.current) {
+        pendingFavoriteTogglesRef.current.push(key);
+        return;
+      }
     }
     if (favoritesStore) {
       void Promise.resolve(favoritesStore.write(next)).catch(() => undefined);
@@ -163,6 +192,16 @@ export function ComposerSettingPillsScreen({
   const showsAccess = only !== "model" && accessSections.length > 0;
   const showsModel = only !== "access" && model !== undefined;
   const showsTune = only !== "access" && levelSections.length > 0;
+  const isSheetAvailable =
+    (activeSheet === "access" && showsAccess) ||
+    (activeSheet === "model" && showsModel && model !== undefined) ||
+    (activeSheet === "tune" && showsTune);
+
+  useEffect(() => {
+    if (activeSheet !== null && !isSheetAvailable) {
+      setActiveSheet(null);
+    }
+  }, [activeSheet, isSheetAvailable]);
 
   if (loading) {
     return (
@@ -283,7 +322,7 @@ export function ComposerSettingPillsScreen({
         ) : null}
       </View>
 
-      <Modal visible={activeSheet !== null} animationType="slide" transparent={false} onRequestClose={closeSheet}>
+      <Modal visible={isSheetAvailable} animationType="slide" transparent={false} onRequestClose={closeSheet}>
         <View style={[styles.modalSurface, { backgroundColor: colors.surface }]}>
           {activeSheet === "access" ? (
             <Sheet title={copy.accessPillLabel} onClose={closeSheet}>
@@ -307,7 +346,11 @@ export function ComposerSettingPillsScreen({
                   onToggleFavorite: toggleFavorite,
                   notice: model.notice,
                   mobile: true,
-                  onSelect: (harnessId, modelId, close) => model.onSelect(harnessId, modelId, close),
+                  onSelect: (harnessId, modelId, close) =>
+                    model.onSelect(harnessId, modelId, () => {
+                      close();
+                      closeSheet();
+                    }),
                 })
               ) : (
                 <View style={styles.fallbackModelBody}>
