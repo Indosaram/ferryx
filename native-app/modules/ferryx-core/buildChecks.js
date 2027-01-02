@@ -94,18 +94,34 @@ function checkPermissions(names) {
   if (wrong.length > 0) throw new Error(`ferryx-core: app permissions: ${wrong.join(", ")}`);
 }
 
+/** Google's libraries create their registrars by name, which R8 does not see. Reads the map of what it kept. */
+function checkRegistrars(mapping) {
+  let registrar = null;
+  const constructors = new Map();
+  for (const line of mapping.split("\n")) {
+    if (/^\S.* -> .*:$/.test(line)) {
+      const name = line.slice(0, line.indexOf(" -> "));
+      registrar = /^com\.google\.mlkit\..*Registrar$/.test(name) ? name : null;
+      if (registrar) constructors.set(registrar, false);
+    } else if (registrar && /\bvoid <init>\(\).* -> <init>$/.test(line)) constructors.set(registrar, true);
+  }
+  if (constructors.size === 0) throw new Error("no registrar of ML Kit in the map");
+  for (const [name, kept] of constructors) if (!kept) throw new Error(`${name} lost its constructor`);
+}
+
 const webrtcRoot = () => require("node:path").dirname(require.resolve("react-native-webrtc/package.json"));
 
-module.exports = { checkWebrtcPatch, checkPermissions, apkPermissions, aabPermissions, checkAab, webrtcRoot };
+module.exports = { checkRegistrars, checkWebrtcPatch, checkPermissions, apkPermissions, aabPermissions, checkAab, webrtcRoot };
 
 if (require.main === module) {
   const [what, file] = process.argv.slice(2);
   if (what === "patch") checkWebrtcPatch(webrtcRoot());
   else if (what === "permissions") checkPermissions(apkPermissions(readFileSync(0, "utf8")));
+  else if (what === "registrars" && file) checkRegistrars(readFileSync(file, "utf8"));
   else if (what === "aab" && file) {
     checkAab(file).catch((error) => {
       console.error(error.message);
       process.exit(1);
     });
-  } else throw new Error("usage: buildChecks.js <patch | permissions | aab file>");
+  } else throw new Error("usage: buildChecks.js <patch | permissions | registrars file | aab file>");
 }

@@ -2,7 +2,8 @@ import type { NativeStackScreenProps } from "@react-navigation/native-stack";
 import { useEffect, useRef, useState } from "react";
 import { Platform, StyleSheet, View } from "react-native";
 
-import { scanCode } from "../../../modules/ferryx-scanner";
+import { prepareScanner, scanCode } from "../../../modules/ferryx-scanner";
+import { useEngine } from "../../connection/ConnectionProvider";
 import { strings } from "../../strings";
 import { Button, haptic, Screen, space, Text, TextField } from "../../ui";
 import { useAccount } from "../account/AccountProvider";
@@ -12,10 +13,13 @@ import type { MachineParams } from "./screens";
 /** Finds the computer that waits with a code. The scanner comes back here with the one it read. */
 export function AddComputerScreen({ navigation, route }: NativeStackScreenProps<MachineParams, "AddComputer">) {
   const { service, session, refused } = useAccount();
+  const { app } = useEngine();
   const [typed, setTyped] = useState("");
   const [finding, setFinding] = useState(false);
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState<string>();
+  /** The scanner that is being opened. Whatever the person does instead makes it stale. */
+  const attempt = useRef({});
   const say = strings.machines.addComputer;
 
   const find = async (text: string) => {
@@ -26,6 +30,8 @@ export function AddComputerScreen({ navigation, route }: NativeStackScreenProps<
       haptic("error");
       return setError(entered ? say.errors[entered.error] : say.errors.code);
     }
+    attempt.current = {};
+    setOpening(false);
     setFinding(true);
     setError(undefined);
     try {
@@ -42,9 +48,13 @@ export function AddComputerScreen({ navigation, route }: NativeStackScreenProps<
 
   const scan = async () => {
     if (Platform.OS !== "android") return navigation.navigate("ScanCode");
+    const mine = {};
+    attempt.current = mine;
     setError(undefined);
     setOpening(true);
     try {
+      await prepareScanner();
+      if (attempt.current !== mine || !navigation.isFocused() || !app.visible()) return;
       const text = await scanCode();
       if (text === null) return;
       const found = scannedCode(text, session()?.origin ?? "");
@@ -54,11 +64,13 @@ export function AddComputerScreen({ navigation, route }: NativeStackScreenProps<
       }
       haptic("success");
       navigation.setParams({ scanned: found.code });
-    } catch {
+    } catch (failure) {
+      if (attempt.current !== mine) return;
+      console.warn("The scanner did not open", failure instanceof Error ? failure.message : failure);
       haptic("error");
       setError(strings.machines.scanner.unavailable);
     } finally {
-      setOpening(false);
+      if (attempt.current === mine) setOpening(false);
     }
   };
 

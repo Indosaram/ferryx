@@ -30,7 +30,7 @@ export function TextField({ label, help, error, disabled = false, code = false, 
         accessibilityHint={note}
         accessibilityState={{ disabled }}
         // A code to type is Latin letters and digits: this opens them on a phone that writes Korean, too.
-        keyboardType={code && !multiline ? Platform.select({ ios: "ascii-capable", default: "visible-password" }) : undefined}
+        keyboardType={code && !multiline && !props.secureTextEntry ? Platform.select({ ios: "ascii-capable", default: "visible-password" }) : undefined}
         {...props}
         multiline={multiline}
         editable={!disabled}
