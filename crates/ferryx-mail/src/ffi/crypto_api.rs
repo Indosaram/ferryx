@@ -196,10 +196,13 @@ fn delete_private_key(
 }
 
 fn smime_profile_path(db_path: &std::path::Path) -> Result<&std::path::Path, MailFfiError> {
-    if db_path.file_name() != Some(std::ffi::OsStr::new("maho_mail.db"))
-        || db_path.parent().and_then(std::path::Path::file_name)
-            != Some(std::ffi::OsStr::new("MahoMail"))
-    {
+    let file_name = db_path.file_name();
+    let parent_name = db_path.parent().and_then(std::path::Path::file_name);
+    let is_ferryx_layout = file_name == Some(std::ffi::OsStr::new("mail.db"))
+        && parent_name == Some(std::ffi::OsStr::new("mail"));
+    let is_legacy_maho_layout = file_name == Some(std::ffi::OsStr::new("maho_mail.db"))
+        && parent_name == Some(std::ffi::OsStr::new("MahoMail"));
+    if !is_ferryx_layout && !is_legacy_maho_layout {
         return Err(MailFfiError::InvalidRequest(
             "Mail database path does not match the profile layout".into(),
         ));
@@ -2083,5 +2086,18 @@ mod tests {
         let json = serde_json::to_value(&result).unwrap();
         assert_eq!(json["signer_matches_from"], false);
         assert!(json.get("signer_addresses").is_none());
+    }
+
+    #[test]
+    fn smime_profile_path_accepts_ferryx_and_legacy_layouts() {
+        assert_eq!(
+            smime_profile_path(std::path::Path::new("/data/ferryx/mail/mail.db")).unwrap(),
+            std::path::Path::new("/data/ferryx")
+        );
+        assert_eq!(
+            smime_profile_path(std::path::Path::new("/profile/MahoMail/maho_mail.db")).unwrap(),
+            std::path::Path::new("/profile")
+        );
+        assert!(smime_profile_path(std::path::Path::new("/other/random.db")).is_err());
     }
 }

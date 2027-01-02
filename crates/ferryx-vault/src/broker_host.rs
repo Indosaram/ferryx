@@ -534,6 +534,8 @@ fn read_pending_revocations(path: &Path) -> Vec<String> {
     }
 }
 
+static PENDING_REVOCATION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Publishes the pending list the way the broker publishes its own state: staged, fsynced and
 /// renamed, so a successor never reads a half-written document and never sees a shrunken one.
 fn write_pending_revocations(home: &Path, principals: &[String]) -> std::io::Result<()> {
@@ -542,7 +544,8 @@ fn write_pending_revocations(home: &Path, principals: &[String]) -> std::io::Res
     std::fs::create_dir_all(home)?;
     let path = home.join(PENDING_REVOCATIONS_FILE);
     let json = serde_json::to_vec_pretty(principals).map_err(std::io::Error::other)?;
-    let staged = path.with_extension(format!("tmp-{}", std::process::id()));
+    let seq = PENDING_REVOCATION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let staged = path.with_extension(format!("tmp-{}-{seq}", std::process::id()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -556,6 +559,7 @@ fn write_pending_revocations(home: &Path, principals: &[String]) -> std::io::Res
     file.sync_all()?;
     drop(file);
     std::fs::rename(&staged, &path)?;
+    #[cfg(unix)]
     if let Some(parent) = path.parent() {
         std::fs::File::open(parent)?.sync_all()?;
     }
@@ -1886,7 +1890,7 @@ impl VaultBrokerSlot {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(any(not(unix), test))]
 mod loopback {
     //! Authenticated loopback agent surface for hosts without unix sockets.
     //!
@@ -1988,6 +1992,7 @@ mod loopback {
         let (read_half, mut write_half) = tokio::io::split(stream);
         let mut reader = BufReader::new(read_half);
         let mut principal = Principal::Anonymous;
+        let mut authenticated = false;
         let mut line = String::new();
         loop {
             line.clear();
@@ -1995,15 +2000,29 @@ mod loopback {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {}
             }
-            let reply = if presents_token(&line, &token) {
+            let trimmed = line.trim_end();
+            let reply = if authenticated {
                 peer_gate::handle_line(
                     &broker,
                     &mut principal,
-                    line.trim_end(),
+                    trimmed,
                     Some(&token),
                     peer.as_ref(),
                 )
                 .await
+            } else if presents_token(trimmed, &token) {
+                let reply = peer_gate::handle_line(
+                    &broker,
+                    &mut principal,
+                    trimmed,
+                    Some(&token),
+                    peer.as_ref(),
+                )
+                .await;
+                if reply.error.is_none() {
+                    authenticated = true;
+                }
+                reply
             } else {
                 Reply {
                     id: String::new(),
@@ -2965,5 +2984,81 @@ mod tests {
         assert_eq!(degraded.status().code, None);
         assert_eq!(degraded.status().writer_epoch, epoch + 2);
         degraded.stop().await;
+    }
+
+    #[tokio::test]
+    async fn loopback_serve_accepts_subsequent_requests_after_hello_token() {
+        let (home, runtime) = isolated("loopback-auth");
+        let mut host = start_with_identity(&home, &runtime, memory_identity()).await;
+        assert!(host.status().ready, "{:?}", host.status());
+        let broker = host.broker.clone().expect("broker running");
+        let agent = loopback::LoopbackAgent::bind(&runtime).expect("bind loopback");
+        let addr = agent.listener().local_addr().expect("local addr");
+        let token = agent.token().clone();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = agent.listener().accept().await.expect("accept");
+            loopback::serve(broker, stream, token, None).await;
+        });
+
+        let stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let (read_half, mut write_half) = tokio::io::split(stream);
+        let mut reader = BufReader::new(read_half);
+
+        // 1. Before `hello`, any request must fail with UNAUTHORIZED.
+        let unauth = envelope("1", "list", serde_json::json!({}));
+        write_half
+            .write_all(format!("{unauth}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        let r1: Reply = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            r1.error.as_ref().map(|e| e.code.as_str()),
+            Some("UNAUTHORIZED")
+        );
+
+        // 2. Valid `hello` with transport_token authenticates the TCP stream.
+        let hello = envelope(
+            "2",
+            "hello",
+            serde_json::json!({
+                "principal": "pane-test",
+                "transport_token": agent_token_from(&runtime),
+            }),
+        );
+        write_half
+            .write_all(format!("{hello}\n").as_bytes())
+            .await
+            .unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        let r2: Reply = serde_json::from_str(&line).unwrap();
+        assert!(r2.error.is_none(), "hello should succeed: {r2:?}");
+
+        // 3. Subsequent non-`hello` calls on the same stream must NOT be rejected with UNAUTHORIZED.
+        let list_req = envelope("3", "list", serde_json::json!({}));
+        write_half
+            .write_all(format!("{list_req}\n").as_bytes())
+            .await
+            .unwrap();
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        let r3: Reply = serde_json::from_str(&line).unwrap();
+        assert_ne!(
+            r3.error.as_ref().map(|e| e.code.as_str()),
+            Some("UNAUTHORIZED"),
+            "authenticated loopback connection must dispatch follow-up requests: {r3:?}"
+        );
+
+        drop(write_half);
+        drop(reader);
+        let _ = server.await;
+        host.stop().await;
+    }
+
+    fn agent_token_from(runtime: &Path) -> String {
+        std::fs::read_to_string(runtime.join(VAULT_AGENT_TOKEN_FILE)).expect("read loopback token")
     }
 }

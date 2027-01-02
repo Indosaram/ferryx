@@ -79,6 +79,14 @@ pub fn detect_installed_browsers() -> Vec<DetectedBrowser> {
     if let Some(chromium_base) = chromium_base_dir() {
         detect_chromium_browsers(&chromium_base, &mut results);
     }
+    #[cfg(target_os = "windows")]
+    if let Some(roaming) = dirs::data_dir() {
+        detect_windows_roaming_chromium_browsers(&roaming, &mut results);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(home) = dirs::home_dir() {
+        detect_linux_sandboxed_browsers(&home, &mut results);
+    }
     if let Some(gecko_base) = gecko_base_dir() {
         detect_gecko_browsers(&gecko_base, &mut results);
     }
@@ -185,88 +193,182 @@ fn detect_chromium_browsers(app_support: &Path, results: &mut Vec<DetectedBrowse
             continue;
         };
         let browser_dir = app_support.join(subdir);
+        detect_chromium_browser_at(info, &browser_dir, results);
+    }
+}
 
-        let profile_dirs: Vec<PathBuf> = if info.has_profiles {
-            let mut dirs = Vec::new();
-            if let Ok(entries) = std::fs::read_dir(&browser_dir) {
-                for entry in entries.flatten() {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if (name == "Default" || name.starts_with("Profile ")) && entry.path().is_dir()
-                    {
-                        dirs.push(entry.path());
-                    }
-                }
-            }
-            if dirs.is_empty() {
-                dirs.push(browser_dir.join("Default"));
-            }
-            dirs
-        } else {
-            vec![browser_dir.clone()]
-        };
-
-        let installed_dirs: Vec<PathBuf> = profile_dirs
-            .into_iter()
-            .filter(|dir| {
-                dir.join("Bookmarks").exists() || dir.join("Login Data").exists() || dir.is_dir()
-            })
-            .collect();
-
-        let selected_dirs: Vec<PathBuf> = if info.collapse_profiles {
-            pick_representative_profile(&installed_dirs)
-                .into_iter()
-                .collect()
-        } else {
-            installed_dirs
-        };
-
-        for profile_dir in selected_dirs {
-            let has_bookmarks = profile_dir.join("Bookmarks").exists();
-            let has_passwords = profile_dir.join("Login Data").exists();
-
-            let mut services =
-                ImportServices::HISTORY | ImportServices::COOKIES | ImportServices::FAVICONS;
-            if has_bookmarks {
-                services |= ImportServices::BOOKMARKS;
-            }
-            if has_passwords {
-                services |= ImportServices::PASSWORDS;
-            }
-            if profile_dir.join("Web Data").exists() {
-                services |= ImportServices::AUTOFILL;
-            }
-            if info.browser_type == BrowserType::Arc {
-                services |= ImportServices::WORKSPACES;
-            }
-
-            let display_name = if info.collapse_profiles {
-                info.display_name.to_string()
-            } else {
-                let profile_name = read_chromium_profile_name(&profile_dir).or_else(|| {
-                    let dir_name = profile_dir
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    if dir_name != "Default" && info.has_profiles {
-                        Some(dir_name)
-                    } else {
-                        None
-                    }
-                });
-                match profile_name {
-                    Some(ref name) => format!("{} - {}", info.display_name, name),
-                    None => info.display_name.to_string(),
-                }
-            };
-
-            results.push(DetectedBrowser {
-                browser_type: info.browser_type,
-                display_name,
-                profile_path: profile_dir,
-                services_supported: services,
-                requires_full_disk_access: false,
-            });
+#[cfg(target_os = "windows")]
+fn detect_windows_roaming_chromium_browsers(roaming: &Path, results: &mut Vec<DetectedBrowser>) {
+    // Opera Stable lives under %APPDATA%\Opera Software\Opera Stable (Roaming), not LocalAppData.
+    if let Some(opera) = CHROMIUM_BROWSERS
+        .iter()
+        .find(|info| info.browser_type == BrowserType::Opera)
+    {
+        let opera_dir = roaming.join("Opera Software").join("Opera Stable");
+        if opera_dir.is_dir() && !results.iter().any(|b| b.profile_path == opera_dir) {
+            detect_chromium_browser_at(opera, &opera_dir, results);
         }
+    }
+    // Arc on Windows (MSIX package) stores profiles under LocalAppData\Packages\TheBrowserCompany.Arc_*\LocalCache\Local\Arc\User Data.
+    if let (Some(arc), Some(local)) = (
+        CHROMIUM_BROWSERS
+            .iter()
+            .find(|info| info.browser_type == BrowserType::Arc),
+        dirs::data_local_dir(),
+    ) {
+        if let Ok(entries) = std::fs::read_dir(local.join("Packages")) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with("TheBrowserCompany.Arc_") {
+                    let arc_dir = entry
+                        .path()
+                        .join("LocalCache")
+                        .join("Local")
+                        .join("Arc")
+                        .join("User Data");
+                    if arc_dir.is_dir()
+                        && !results.iter().any(|b| {
+                            b.browser_type == BrowserType::Arc
+                                && b.profile_path.starts_with(&arc_dir)
+                        })
+                    {
+                        detect_chromium_browser_at(arc, &arc_dir, results);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn detect_linux_sandboxed_browsers(home: &Path, results: &mut Vec<DetectedBrowser>) {
+    // Flatpak Chromium-family browsers under ~/.var/app/<app-id>/config/<subdir>.
+    const FLATPAK_CHROMIUM: &[(BrowserType, &str, &str)] = &[
+        (BrowserType::Chrome, "com.google.Chrome", "google-chrome"),
+        (
+            BrowserType::Brave,
+            "com.brave.Browser",
+            "BraveSoftware/Brave-Browser",
+        ),
+        (BrowserType::Edge, "com.microsoft.Edge", "microsoft-edge"),
+        (BrowserType::Vivaldi, "com.vivaldi.Vivaldi", "vivaldi"),
+    ];
+    for &(browser_type, app_id, subdir) in FLATPAK_CHROMIUM {
+        let dir = home
+            .join(".var")
+            .join("app")
+            .join(app_id)
+            .join("config")
+            .join(subdir);
+        if dir.is_dir() {
+            if let Some(info) = CHROMIUM_BROWSERS
+                .iter()
+                .find(|info| info.browser_type == browser_type)
+            {
+                detect_chromium_browser_at(info, &dir, results);
+            }
+        }
+    }
+    // Snap & Flatpak Firefox profiles.
+    if let Some(firefox) = GECKO_BROWSERS
+        .iter()
+        .find(|info| info.browser_type == BrowserType::Firefox)
+    {
+        for dir in [
+            home.join("snap/firefox/common/.mozilla/firefox"),
+            home.join(".var/app/org.mozilla.firefox/.mozilla/firefox"),
+        ] {
+            if dir.join("profiles.ini").exists() {
+                detect_gecko_browser_at(firefox, &dir, results);
+            }
+        }
+    }
+}
+
+fn detect_chromium_browser_at(
+    info: &ChromiumBrowserInfo,
+    browser_dir: &Path,
+    results: &mut Vec<DetectedBrowser>,
+) {
+    let profile_dirs: Vec<PathBuf> = if info.has_profiles {
+        let mut dirs = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&browser_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if (name == "Default" || name.starts_with("Profile ")) && entry.path().is_dir() {
+                    dirs.push(entry.path());
+                }
+            }
+        }
+        if dirs.is_empty() {
+            dirs.push(browser_dir.join("Default"));
+        }
+        dirs
+    } else {
+        vec![browser_dir.to_path_buf()]
+    };
+
+    let installed_dirs: Vec<PathBuf> = profile_dirs
+        .into_iter()
+        .filter(|dir| {
+            dir.join("Bookmarks").exists() || dir.join("Login Data").exists() || dir.is_dir()
+        })
+        .collect();
+
+    let selected_dirs: Vec<PathBuf> = if info.collapse_profiles {
+        pick_representative_profile(&installed_dirs)
+            .into_iter()
+            .collect()
+    } else {
+        installed_dirs
+    };
+
+    for profile_dir in selected_dirs {
+        let has_bookmarks = profile_dir.join("Bookmarks").exists();
+        let has_passwords = profile_dir.join("Login Data").exists();
+
+        let mut services =
+            ImportServices::HISTORY | ImportServices::COOKIES | ImportServices::FAVICONS;
+        if has_bookmarks {
+            services |= ImportServices::BOOKMARKS;
+        }
+        if has_passwords {
+            services |= ImportServices::PASSWORDS;
+        }
+        if profile_dir.join("Web Data").exists() {
+            services |= ImportServices::AUTOFILL;
+        }
+        if info.browser_type == BrowserType::Arc {
+            services |= ImportServices::WORKSPACES;
+        }
+
+        let display_name = if info.collapse_profiles {
+            info.display_name.to_string()
+        } else {
+            let profile_name = read_chromium_profile_name(&profile_dir).or_else(|| {
+                let dir_name = profile_dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                if dir_name != "Default" && info.has_profiles {
+                    Some(dir_name)
+                } else {
+                    None
+                }
+            });
+            match profile_name {
+                Some(ref name) => format!("{} - {}", info.display_name, name),
+                None => info.display_name.to_string(),
+            }
+        };
+
+        results.push(DetectedBrowser {
+            browser_type: info.browser_type,
+            display_name,
+            profile_path: profile_dir,
+            services_supported: services,
+            requires_full_disk_access: false,
+        });
     }
 }
 
@@ -307,34 +409,44 @@ fn detect_gecko_browsers(app_support: &Path, results: &mut Vec<DetectedBrowser>)
             continue;
         };
         let browser_dir = app_support.join(subdir);
-        let profiles_ini = browser_dir.join("profiles.ini");
+        detect_gecko_browser_at(info, &browser_dir, results);
+    }
+}
 
-        if !profiles_ini.exists() {
-            continue;
-        }
+fn detect_gecko_browser_at(
+    info: &GeckoBrowserInfo,
+    browser_dir: &Path,
+    results: &mut Vec<DetectedBrowser>,
+) {
+    let profiles_ini = browser_dir.join("profiles.ini");
 
-        let profile_dir = match resolve_default_gecko_profile(&browser_dir) {
-            Some(p) => p,
-            None => continue,
-        };
+    if !profiles_ini.exists() {
+        return;
+    }
 
-        let places_db = profile_dir.join("places.sqlite");
-        if !places_db.exists() {
-            continue;
-        }
+    let profile_dir = match resolve_default_gecko_profile(browser_dir) {
+        Some(p) => p,
+        None => return,
+    };
 
-        let mut services = ImportServices::BOOKMARKS
-            | ImportServices::HISTORY
-            | ImportServices::COOKIES
-            | ImportServices::FAVICONS;
+    let places_db = profile_dir.join("places.sqlite");
+    if !places_db.exists() {
+        return;
+    }
 
-        if profile_dir.join("logins.json").exists() {
-            services |= ImportServices::PASSWORDS;
-        }
-        if info.browser_type == BrowserType::Zen {
-            services |= ImportServices::WORKSPACES;
-        }
+    let mut services = ImportServices::BOOKMARKS
+        | ImportServices::HISTORY
+        | ImportServices::COOKIES
+        | ImportServices::FAVICONS;
 
+    if profile_dir.join("logins.json").exists() {
+        services |= ImportServices::PASSWORDS;
+    }
+    if info.browser_type == BrowserType::Zen {
+        services |= ImportServices::WORKSPACES;
+    }
+
+    if !results.iter().any(|b| b.profile_path == profile_dir) {
         results.push(DetectedBrowser {
             browser_type: info.browser_type,
             display_name: info.display_name.to_string(),

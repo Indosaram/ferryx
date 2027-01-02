@@ -49,25 +49,33 @@ fn resolve_target_dir_sync(root: &Path, cached: &mut Option<PathBuf>) -> Option<
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchSignal {
+    Changed,
+    Lost,
+}
+
 fn resolve_watch_target_sync(root: &Path) -> PathBuf {
+    let base = ferryx_foundation::util::normalize_process_cwd(root);
+    let nested = base.join(".omo").join("senpi-task").join("dag");
     // Only journal directories are watched. Falling back to the project root would arm a
     // recursive watch over an entire source tree for every session root we track.
-    if root.join(".omo/senpi-task/dag").exists() {
-        root.join(".omo/senpi-task/dag")
-    } else if root.join("runs").exists()
-        || root.ends_with(".omo/senpi-task/dag")
-        || root.ends_with("dag")
+    if nested.exists() {
+        nested
+    } else if base.join("runs").exists()
+        || base.ends_with(Path::new(".omo").join("senpi-task").join("dag"))
+        || base.ends_with("dag")
     {
-        root.to_path_buf()
+        base
     } else {
-        let runs_dir = resolve_dag_runs_dir(root);
+        let runs_dir = resolve_dag_runs_dir(&base);
         runs_dir.parent().map(Path::to_path_buf).unwrap_or(runs_dir)
     }
 }
 
 fn create_watcher(
     watch_target: &Path,
-    notify_tx: &tokio::sync::mpsc::Sender<()>,
+    notify_tx: &tokio::sync::mpsc::Sender<WatchSignal>,
 ) -> Option<RecommendedWatcher> {
     if !watch_target.exists() {
         return None;
@@ -76,21 +84,38 @@ fn create_watcher(
     // Noise is judged below the watch target only. Judging the whole path let an ancestor named
     // like a noisy directory (a project under `~/.cache`, `dist` or `target`) silence every event
     // the armed watch delivered, and an armed watch never falls back to polling.
-    let target = watch_target.to_path_buf();
-    let canonical_target = std::fs::canonicalize(watch_target).ok();
+    let target = ferryx_foundation::util::normalize_process_cwd(watch_target);
+    let canonical_target = std::fs::canonicalize(watch_target)
+        .ok()
+        .map(|p| ferryx_foundation::util::normalize_process_cwd(&p));
     let mut watcher = RecommendedWatcher::new(
-        move |res: Result<notify::Event, notify::Error>| {
-            if let Ok(event) = res {
+        move |res: Result<notify::Event, notify::Error>| match res {
+            Ok(event) => {
+                // If the watched root itself was removed/replaced (e.g. Linux inotify IN_IGNORED
+                // or Windows ReadDirectoryChangesW teardown), signal watch loss so the loop falls
+                // back to polling instead of hanging silently.
+                if matches!(event.kind, notify::EventKind::Remove(_))
+                    && event.paths.iter().any(|p| {
+                        ferryx_foundation::util::paths_equivalent(p, &target)
+                            || canonical_target
+                                .as_deref()
+                                .is_some_and(|c| ferryx_foundation::util::paths_equivalent(p, c))
+                    })
+                {
+                    let _ = tx_clone.try_send(WatchSignal::Lost);
+                    return;
+                }
                 let is_noisy = event.paths.iter().any(|p| {
-                    let below = p
+                    let norm_p = ferryx_foundation::util::normalize_process_cwd(p);
+                    let below = norm_p
                         .strip_prefix(&target)
                         .ok()
                         .or_else(|| {
                             canonical_target
                                 .as_deref()
-                                .and_then(|canonical| p.strip_prefix(canonical).ok())
+                                .and_then(|canonical| norm_p.strip_prefix(canonical).ok())
                         })
-                        .unwrap_or(p);
+                        .unwrap_or(&norm_p);
                     below.components().any(|c| {
                         let s = c.as_os_str();
                         s == "node_modules"
@@ -101,8 +126,11 @@ fn create_watcher(
                     })
                 });
                 if !is_noisy {
-                    let _ = tx_clone.try_send(());
+                    let _ = tx_clone.try_send(WatchSignal::Changed);
                 }
+            }
+            Err(_) => {
+                let _ = tx_clone.try_send(WatchSignal::Lost);
             }
         },
         Config::default(),
@@ -341,13 +369,21 @@ async fn run_watcher_loop_observed(
             }
             recv_res = notify_rx.recv(), if !notify_rx.is_closed() => {
                 match recv_res {
-                    Some(()) => {
+                    Some(WatchSignal::Changed) => {
                         debounce_sleep = Some(Box::pin(sleep(Duration::from_millis(250))));
                     }
-                    None => {
-                        if !polling_mode {
+                    Some(WatchSignal::Lost) | None => {
+                        drop(_watcher_guard.take());
+                        debounce_sleep = None;
+                        polling_mode = true;
+                        missing_backoff_step = 0;
+                        let (open, _) =
+                            scan_and_emit(&project_path, &root, &mut state, &sink, &hooks).await;
+                        if !open {
                             break;
                         }
+                        poll_sleep = Some(Box::pin(sleep(POLL_BACKOFF_STEPS[0])));
+                        hooks.event("lost-scanned");
                     }
                 }
             }

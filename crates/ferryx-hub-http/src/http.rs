@@ -1197,28 +1197,49 @@ async fn static_or_missing(
     }
 }
 
-async fn read_static(root: &Path, path: &str) -> Option<(&'static str, Vec<u8>)> {
-    let relative = path.trim_start_matches('/');
-    if relative.split('/').any(|part| part == "..") {
+fn safe_static_relative(path: &str) -> Option<PathBuf> {
+    let trimmed = path.trim_start_matches('/');
+    if trimmed.is_empty() {
+        return Some(PathBuf::from("index.html"));
+    }
+    if trimmed.contains('\\') || trimmed.contains(':') || trimmed.contains('\0') {
         return None;
     }
-    let file = if relative.is_empty() {
-        root.join("index.html")
-    } else {
-        root.join(relative)
-    };
-    let file = match tokio::fs::read(&file).await {
-        Ok(bytes) => file_with_mime(file, bytes),
-        Err(_) if !relative.is_empty() => {
-            let index = root.join("index.html");
-            tokio::fs::read(&index)
-                .await
-                .ok()
-                .map(|bytes| ("text/html; charset=utf-8", bytes))?
+    let mut rel = PathBuf::new();
+    for component in Path::new(trimmed).components() {
+        match component {
+            std::path::Component::Normal(seg) => rel.push(seg),
+            _ => return None,
         }
-        Err(_) => return None,
-    };
-    Some(file)
+    }
+    (!rel.as_os_str().is_empty()).then_some(rel)
+}
+
+async fn read_static(root: &Path, path: &str) -> Option<(&'static str, Vec<u8>)> {
+    let relative = safe_static_relative(path)?;
+    let is_root = path.trim_start_matches('/').is_empty();
+    let file = root.join(&relative);
+    let canonical_root = tokio::fs::canonicalize(root).await.ok()?;
+    if let Ok(canonical_file) = tokio::fs::canonicalize(&file).await {
+        if !canonical_file.starts_with(&canonical_root) {
+            return None;
+        }
+        if let Ok(bytes) = tokio::fs::read(&canonical_file).await {
+            return Some(file_with_mime(canonical_file, bytes));
+        }
+    }
+    if !is_root {
+        let index = root.join("index.html");
+        let canonical_index = tokio::fs::canonicalize(&index).await.ok()?;
+        if !canonical_index.starts_with(&canonical_root) {
+            return None;
+        }
+        return tokio::fs::read(&canonical_index)
+            .await
+            .ok()
+            .map(|bytes| ("text/html; charset=utf-8", bytes));
+    }
+    None
 }
 
 fn file_with_mime(path: PathBuf, bytes: Vec<u8>) -> (&'static str, Vec<u8>) {
@@ -2486,5 +2507,31 @@ mod tests {
             1,
             "exactly one turn, the refused one never"
         );
+    }
+
+    #[tokio::test]
+    async fn static_handler_rejects_windows_drive_unc_and_traversal_paths() {
+        assert!(safe_static_relative("/C:/Windows/win.ini").is_none());
+        assert!(safe_static_relative("/c:/secret.txt").is_none());
+        assert!(safe_static_relative(r"/\\server\share\file").is_none());
+        assert!(safe_static_relative(r"/sub\..\escape").is_none());
+        assert!(safe_static_relative("/../escape").is_none());
+        assert_eq!(
+            safe_static_relative("/assets/app.js"),
+            Some(PathBuf::from("assets/app.js"))
+        );
+        assert_eq!(safe_static_relative("/"), Some(PathBuf::from("index.html")));
+
+        let root =
+            std::env::temp_dir().join(format!("ferryx-hub-static-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("index.html"), "<h1>ok</h1>").unwrap();
+        assert!(read_static(&root, "/C:/Windows/win.ini").await.is_none());
+        assert!(read_static(&root, "/../etc/passwd").await.is_none());
+        let (mime, bytes) = read_static(&root, "/").await.unwrap();
+        assert_eq!(mime, "text/html; charset=utf-8");
+        assert_eq!(bytes, b"<h1>ok</h1>");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

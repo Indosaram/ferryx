@@ -199,10 +199,16 @@ pub fn rows(workspace: &str, manager: &WorktreeManager) -> Result<Vec<Worktree>,
                 row.prunable = None;
             }
             let info = row.orca_info();
+            let is_root = ferryx_foundation::util::paths_equivalent(&row.path, manager.repo_root());
             let identity = info
-                .filter(|i| i.ws_id == workspace && row.path != manager.repo_root())
+                .filter(|i| i.ws_id == workspace && !is_root)
                 .filter(|i| {
-                    manager.worktree_path_for(&i.ws_id, &i.slug).ok().as_ref() == Some(&row.path)
+                    manager
+                        .worktree_path_for(&i.ws_id, &i.slug)
+                        .ok()
+                        .is_some_and(|expected| {
+                            ferryx_foundation::util::paths_equivalent(&expected, &row.path)
+                        })
                 })
                 .map(|i| WorktreeIdentity {
                     ws_id: i.ws_id,
@@ -211,7 +217,7 @@ pub fn rows(workspace: &str, manager: &WorktreeManager) -> Result<Vec<Worktree>,
             Ok(Worktree {
                 workspace_id: workspace.into(),
                 managed: identity.is_some(),
-                root: row.path == manager.repo_root(),
+                root: is_root,
                 identity,
                 path: row.path.to_str().ok_or("INVALID_PATH")?.into(),
                 head: row.head,
@@ -229,10 +235,18 @@ fn project_worktree(
     manager: &WorktreeManager,
     row: &crate::worktree::Worktree,
 ) -> Result<Worktree, String> {
+    let is_root = ferryx_foundation::util::paths_equivalent(&row.path, manager.repo_root());
     let identity = row
         .orca_info()
-        .filter(|i| i.ws_id == workspace && row.path != manager.repo_root())
-        .filter(|i| manager.worktree_path_for(&i.ws_id, &i.slug).ok().as_ref() == Some(&row.path))
+        .filter(|i| i.ws_id == workspace && !is_root)
+        .filter(|i| {
+            manager
+                .worktree_path_for(&i.ws_id, &i.slug)
+                .ok()
+                .is_some_and(|expected| {
+                    ferryx_foundation::util::paths_equivalent(&expected, &row.path)
+                })
+        })
         .map(|i| WorktreeIdentity {
             ws_id: i.ws_id,
             slug: i.slug,
@@ -240,7 +254,7 @@ fn project_worktree(
     Ok(Worktree {
         workspace_id: workspace.into(),
         managed: identity.is_some(),
-        root: row.path == manager.repo_root(),
+        root: is_root,
         identity,
         path: row.path.to_str().ok_or("INVALID_PATH")?.into(),
         head: row.head.clone(),
@@ -493,18 +507,23 @@ pub async fn read(
             let row = rows(&query.workspace_id, &manager)?.into_iter()
                 .find(|row| row.identity.as_ref() == Some(&identity)).ok_or("WORKTREE_NOT_FOUND")?;
             let path = std::path::Path::new(&row.path);
+            let norm_path = ferryx_foundation::util::normalize_process_cwd(path);
+            let norm_root = ferryx_foundation::util::normalize_process_cwd(manager.repo_root());
             // Unlike DELETE, metadata can describe an absent checkout. Walk only
             // the derived managed path and reject symlinks before following any
             // component, including dangling links and aliases inside the jail.
-            let relative = path.strip_prefix(manager.repo_root()).map_err(|_| "INVALID_WORKTREE")?;
-            let mut ancestor = manager.repo_root().to_path_buf();
+            let relative = norm_path.strip_prefix(&norm_root).map_err(|_| "INVALID_WORKTREE")?;
+            let mut ancestor = norm_root.clone();
             let mut missing = false;
             for component in relative.components() {
                 if !matches!(component, std::path::Component::Normal(_)) { return Err("INVALID_WORKTREE".into()); }
                 ancestor.push(component);
                 match std::fs::symlink_metadata(&ancestor) {
                     Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-                        if manager.canonical_allowed_path(&ancestor).map_err(domain)? != ancestor { return Err("INVALID_WORKTREE".into()); }
+                        let resolved = manager.canonical_allowed_path(&ancestor).map_err(domain)?;
+                        if !ferryx_foundation::util::paths_equivalent(&resolved, &ancestor) {
+                            return Err("INVALID_WORKTREE".into());
+                        }
                     }
                     Ok(_) => return Err("INVALID_WORKTREE".into()),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => { missing = true; break; }

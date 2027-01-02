@@ -6,7 +6,6 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { listen as listenTauri, type UnlistenFn } from "@tauri-apps/api/event";
-import { openUrl } from "@tauri-apps/plugin-opener";
 import { toIpcError } from "@/lib/tauri";
 import type { MailErrorInfo } from "./app/mail_errors";
 import { parseMailtoUrl, type MailtoDraft } from "./mailto";
@@ -390,7 +389,7 @@ export const defaultTauriMailTransport: MailTransport = {
       if (!parsed.auth_url || !parsed.state) {
         return { ok: false, errorJson: "OAuth start returned no URL", state: "" };
       }
-      await openUrl(parsed.auth_url);
+      await invoke("cmd_browser_open_external", { url: parsed.auth_url });
       return { ok: true, errorJson: "", state: parsed.state };
     } catch {
       return { ok: false, errorJson: "OAuth start returned no URL", state: "" };

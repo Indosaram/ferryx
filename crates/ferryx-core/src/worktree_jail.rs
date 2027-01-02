@@ -77,13 +77,70 @@ impl<'a> Iterator for ComponentIter<'a> {
     }
 }
 
+fn strip_windows_verbatim_str(path: &str) -> (&str, bool) {
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+            return (&rest[4..], true);
+        }
+        return (rest, false);
+    }
+    if let Some(rest) = path.strip_prefix(r"\\.\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/')
+        {
+            return (rest, false);
+        }
+    }
+    (path, false)
+}
+
+fn split_unc_rest(rest: &str) -> Result<(PathPrefix<'_>, &str), JailError> {
+    let (server, after_server) = match find_sep(rest) {
+        Some(pos) => (&rest[..pos], &rest[pos + 1..]),
+        None => (rest, ""),
+    };
+    let share = match find_sep(after_server) {
+        Some(pos) => &after_server[..pos],
+        None => after_server,
+    };
+    if !server.is_empty() && !share.is_empty() {
+        if server == ".." || share == ".." {
+            return Err(JailError::ParentTraversal);
+        }
+        if has_control_char(server) || has_control_char(share) {
+            return Err(JailError::ControlCharacter);
+        }
+        if server == "." || share == "." {
+            return Err(JailError::NotAbsolute);
+        }
+        let prefix_len = server.len() + 1 + share.len();
+        let tail = rest.get(prefix_len..).unwrap_or("");
+        let tail = tail
+            .strip_prefix('\\')
+            .or_else(|| tail.strip_prefix('/'))
+            .unwrap_or(tail);
+        return Ok((PathPrefix::WindowsUnc(&rest[..prefix_len]), tail));
+    }
+    Err(JailError::NotAbsolute)
+}
+
 fn split_prefix_and_rest(path: &str) -> Result<(PathPrefix<'_>, &str), JailError> {
     if path.is_empty() {
         return Err(JailError::EmptyPath);
     }
-    let bytes = path.as_bytes();
+    let (effective, is_verbatim_unc) = strip_windows_verbatim_str(path);
+    if is_verbatim_unc {
+        return split_unc_rest(effective);
+    }
+    let bytes = effective.as_bytes();
+    if bytes.is_empty() {
+        return Err(JailError::NotAbsolute);
+    }
     if bytes[0] == b'/' {
-        return Ok((PathPrefix::PosixRoot, &path[1..]));
+        return Ok((PathPrefix::PosixRoot, &effective[1..]));
     }
     if bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()
@@ -92,37 +149,11 @@ fn split_prefix_and_rest(path: &str) -> Result<(PathPrefix<'_>, &str), JailError
     {
         return Ok((
             PathPrefix::WindowsDrive(bytes[0].to_ascii_uppercase()),
-            &path[3..],
+            &effective[3..],
         ));
     }
-    if path.starts_with("\\\\") {
-        let rest = &path[2..];
-        let (server, after_server) = match find_sep(rest) {
-            Some(pos) => (&rest[..pos], &rest[pos + 1..]),
-            None => (rest, ""),
-        };
-        let share = match find_sep(after_server) {
-            Some(pos) => &after_server[..pos],
-            None => after_server,
-        };
-        if !server.is_empty() && !share.is_empty() {
-            if server == ".." || share == ".." {
-                return Err(JailError::ParentTraversal);
-            }
-            if has_control_char(server) || has_control_char(share) {
-                return Err(JailError::ControlCharacter);
-            }
-            if server == "." || share == "." {
-                return Err(JailError::NotAbsolute);
-            }
-            let prefix_len = 2 + server.len() + 1 + share.len();
-            let tail = path.get(prefix_len..).unwrap_or("");
-            let tail = tail
-                .strip_prefix('\\')
-                .or_else(|| tail.strip_prefix('/'))
-                .unwrap_or(tail);
-            return Ok((PathPrefix::WindowsUnc(&path[..prefix_len]), tail));
-        }
+    if effective.starts_with("\\\\") {
+        return split_unc_rest(&effective[2..]);
     }
     Err(JailError::NotAbsolute)
 }
@@ -220,7 +251,8 @@ pub fn normalize_lexical_abs(path: &str) -> Result<String, JailError> {
             Ok(out)
         }
         PathPrefix::WindowsUnc(unc) => {
-            let mut out = unc.replace('\\', "/");
+            let mut out = String::from("//");
+            out.push_str(&unc.replace('\\', "/"));
             for part in parts {
                 out.push('/');
                 out.push_str(part);
@@ -238,8 +270,16 @@ fn unc_prefixes_equal(a: &str, b: &str) -> bool {
     }
     let mut i = 0;
     while i < ab.len() {
-        let ca = if ab[i] == b'\\' { b'/' } else { ab[i] };
-        let cb = if bb[i] == b'\\' { b'/' } else { bb[i] };
+        let ca = if ab[i] == b'\\' {
+            b'/'
+        } else {
+            ab[i].to_ascii_lowercase()
+        };
+        let cb = if bb[i] == b'\\' {
+            b'/'
+        } else {
+            bb[i].to_ascii_lowercase()
+        };
         if ca != cb {
             return false;
         }
@@ -279,11 +319,16 @@ pub fn is_within_root(root: &str, candidate: &str) -> Result<bool, JailError> {
     if !prefixes_equal(root_prefix, cand_prefix) {
         return Ok(false);
     }
+    let case_insensitive = matches!(
+        root_prefix,
+        PathPrefix::WindowsDrive(_) | PathPrefix::WindowsUnc(_)
+    );
     let mut root_iter = split_components(root_rest);
     let mut cand_iter = split_components(cand_rest);
     while let Some(r_seg) = next_significant_component(&mut root_iter) {
         match next_significant_component(&mut cand_iter) {
-            Some(c_seg) if c_seg == r_seg => {}
+            Some(c_seg)
+                if c_seg == r_seg || (case_insensitive && c_seg.eq_ignore_ascii_case(r_seg)) => {}
             _ => return Ok(false),
         }
     }
@@ -375,6 +420,36 @@ mod tests {
         assert_eq!(
             validate_lexical_components(r"\\server\."),
             Err(JailError::NotAbsolute)
+        );
+    }
+
+    #[test]
+    fn normalizes_windows_verbatim_paths_and_matches_case_insensitively() {
+        assert_eq!(
+            is_within_root(
+                r"C:\Users\Dev\Repo",
+                r"\\?\c:\users\dev\repo\.ferryx-worktrees\ws\slug"
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            is_within_root(
+                r"\\?\C:\Users\Dev\Repo",
+                r"C:/Users/Dev/Repo/.ferryx-worktrees/ws/slug"
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            ensure_within_root(r"\\?\C:\Repo", r"\\?\c:\REPO\.ferryx-worktrees\ws\slug"),
+            Ok("C:/REPO/.ferryx-worktrees/ws/slug".to_string())
+        );
+        assert_eq!(
+            is_within_root(r"\\server\Share\Repo", r"\\?\UNC\SERVER\share\repo\sub"),
+            Ok(true)
+        );
+        assert_eq!(
+            is_within_root(r"\\?\C:\Repo", r"\\?\C:\Repo-evil\sub"),
+            Ok(false)
         );
     }
 }

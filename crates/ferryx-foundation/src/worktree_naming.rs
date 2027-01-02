@@ -46,10 +46,32 @@ pub fn trash_dir_for(managed_root: &Path, ws_id: &str, slug: &str, ts_ms: u64) -
 /// True when `path` is a checkout retired into a managed dir's archive or trash (current or
 /// legacy dir). Git keeps listing such a checkout until it is pruned; it is never a live row.
 pub fn is_retired_checkout(repo_root: &Path, path: &Path) -> bool {
+    let norm_root = crate::util::normalize_process_cwd(repo_root);
+    let norm_path = crate::util::normalize_process_cwd(path);
+    let starts_with_prefix = |candidate: &Path, prefix: &Path| -> bool {
+        if candidate.starts_with(prefix) {
+            return true;
+        }
+        let (Some(c), Some(p)) = (candidate.to_str(), prefix.to_str()) else {
+            return false;
+        };
+        if !(cfg!(windows) || (c.len() >= 2 && c.as_bytes()[1] == b':') || c.starts_with(r"\\")) {
+            return false;
+        }
+        let c_norm = c.replace('\\', "/").to_ascii_lowercase();
+        let p_norm = p
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        c_norm == p_norm
+            || c_norm
+                .strip_prefix(&p_norm)
+                .is_some_and(|rest| rest.starts_with('/'))
+    };
     all_worktree_dirs().any(|dir| {
-        let managed = repo_root.join(dir);
-        path.starts_with(managed.join(WORKTREE_ARCHIVE_DIR))
-            || path.starts_with(managed.join(WORKTREE_TRASH_DIR))
+        let managed = norm_root.join(dir);
+        starts_with_prefix(&norm_path, &managed.join(WORKTREE_ARCHIVE_DIR))
+            || starts_with_prefix(&norm_path, &managed.join(WORKTREE_TRASH_DIR))
     })
 }
 /// Directories older builds created managed worktrees in. Recognized, never created anew.

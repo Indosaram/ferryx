@@ -601,7 +601,17 @@ pub async fn fetch_kind(
     cursor: Option<&str>,
 ) -> Result<Option<(Vec<SourceItem>, String)>> {
     match kind {
-        SourceKind::Imessage => fetch_imessage_with("imsg", cursor).await.map(Some),
+        SourceKind::Imessage => {
+            #[cfg(target_os = "macos")]
+            {
+                fetch_imessage_with("imsg", cursor).await.map(Some)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = cursor;
+                Ok(None)
+            }
+        }
         SourceKind::Mail => {
             let Some(source) = crate::inbox_mail::installed() else {
                 return Ok(None);
@@ -1123,18 +1133,26 @@ async fn run_imsg_once(
     pool: &SqlitePool,
     sender: &tokio::sync::mpsc::Sender<InboxWatcherEvent>,
 ) -> WatcherExit {
-    let since = latest_imessage_rowid(pool).await.ok().flatten();
-    let (program, args) = imsg_command(since);
-    run_lines(
-        program,
-        &args,
-        |line| {
-            parse_imsg_watch_line(line)
-                .map(|rowid| InboxWatcherEvent::IMessage { rowid: Some(rowid) })
-        },
-        sender,
-    )
-    .await
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (pool, sender);
+        return WatcherExit::Stop;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let since = latest_imessage_rowid(pool).await.ok().flatten();
+        let (program, args) = imsg_command(since);
+        run_lines(
+            program,
+            &args,
+            |line| {
+                parse_imsg_watch_line(line)
+                    .map(|rowid| InboxWatcherEvent::IMessage { rowid: Some(rowid) })
+            },
+            sender,
+        )
+        .await
+    }
 }
 
 /// Raises a mail collection for every arrival the mail backend reports.
@@ -1150,6 +1168,7 @@ async fn run_mail_once(sender: &tokio::sync::mpsc::Sender<InboxWatcherEvent>) ->
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 async fn run_lines<F>(
     program: &str,
     args: &[String],
@@ -1211,6 +1230,7 @@ where
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 async fn tail_text(stderr: Option<tokio::process::ChildStderr>) -> String {
     let Some(stderr) = stderr else {
         return String::new();

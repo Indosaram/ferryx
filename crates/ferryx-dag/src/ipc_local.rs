@@ -133,7 +133,11 @@ pub fn dag_watched_roots() -> &'static Mutex<HashSet<String>> {
 
 pub fn canonical_project_key(project_path: &str) -> String {
     std::fs::canonicalize(project_path)
-        .map(|canonical| canonical.to_string_lossy().to_string())
+        .map(|canonical| {
+            ferryx_foundation::util::normalize_process_cwd(&canonical)
+                .to_string_lossy()
+                .to_string()
+        })
         .unwrap_or_else(|_| project_path.to_string())
 }
 
@@ -388,15 +392,17 @@ pub async fn read_node_artifact(
             }
         }
 
-        let canonical_project = std::fs::canonicalize(&project_path).map_err(|e| {
-            IpcError::new(
-                IpcErrorCode::NotFound,
-                format!("failed to canonicalize project path: {e}"),
-            )
-        })?;
+        let canonical_project = std::fs::canonicalize(&project_path)
+            .map(|p| ferryx_foundation::util::normalize_process_cwd(&p))
+            .map_err(|e| {
+                IpcError::new(
+                    IpcErrorCode::NotFound,
+                    format!("failed to canonicalize project path: {e}"),
+                )
+            })?;
 
         let candidate = canonical_project.join(rel);
-        let candidate_nested = canonical_project.join(".omo/senpi-task").join(rel);
+        let candidate_nested = canonical_project.join(".omo").join("senpi-task").join(rel);
 
         let target_path = if candidate.is_file() {
             candidate
@@ -409,12 +415,14 @@ pub async fn read_node_artifact(
             ));
         };
 
-        let canonical_target = std::fs::canonicalize(&target_path).map_err(|e| {
-            IpcError::new(
-                IpcErrorCode::IoError,
-                format!("failed to canonicalize artifact path: {e}"),
-            )
-        })?;
+        let canonical_target = std::fs::canonicalize(&target_path)
+            .map(|p| ferryx_foundation::util::normalize_process_cwd(&p))
+            .map_err(|e| {
+                IpcError::new(
+                    IpcErrorCode::IoError,
+                    format!("failed to canonicalize artifact path: {e}"),
+                )
+            })?;
 
         if !canonical_target.starts_with(&canonical_project) {
             return Err(IpcError::new(

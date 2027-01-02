@@ -8,21 +8,23 @@ fn resolve_dag_runs_dir_with_env(
     project_path: &Path,
     get_env: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> PathBuf {
-    let nested = project_path.join(".omo/senpi-task/dag");
+    let base = ferryx_foundation::util::normalize_process_cwd(project_path);
+    let senpi_dir = base.join(".omo").join("senpi-task");
+    let nested = senpi_dir.join("dag");
     if nested.join("runs").is_dir() {
         nested.join("runs")
     } else if nested.is_dir() {
         nested
-    } else if project_path.join("runs").is_dir()
-        || project_path.ends_with(".omo/senpi-task/dag")
-        || project_path.ends_with("dag")
+    } else if base.join("runs").is_dir()
+        || base.ends_with(Path::new(".omo").join("senpi-task").join("dag"))
+        || base.ends_with("dag")
     {
-        project_path.join("runs")
-    } else if has_records(&project_path.join(".omo/senpi-task")) {
+        base.join("runs")
+    } else if has_records(&senpi_dir) {
         nested.join("runs")
     } else {
-        match agent_project_state_dir(&real_project_path(project_path), get_env) {
-            Some(state_dir) => state_dir.join("dag/runs"),
+        match agent_project_state_dir(&real_project_path(&base), get_env) {
+            Some(state_dir) => state_dir.join("dag").join("runs"),
             None => nested.join("runs"),
         }
     }

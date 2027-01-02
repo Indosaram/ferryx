@@ -756,6 +756,10 @@ fn ffmpeg_copy_set_selects_only_ffmpeg_libraries_per_platform() {
         "libavformat.so.62",
         "libswresample.so.6.1.100",
         "libavutil.so",
+        "libpipewire-0.3.so.0",
+        "libva.so.2",
+        "libva-drm.so.2",
+        "libdrm.so.2",
     ] {
         assert!(is_ffmpeg_library(name, "linux"), "{name}");
     }

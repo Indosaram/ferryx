@@ -1055,10 +1055,43 @@ impl Copier<'_> {
             return Ok(());
         }
         let points_to_dir = canonical.as_ref().is_some_and(|resolved| resolved.is_dir());
-        create_symlink(&link_target, target, points_to_dir)?;
-        created.push((target.to_path_buf(), false));
-        self.report.copied_entries += 1;
-        Ok(())
+        match create_symlink(&link_target, target, points_to_dir) {
+            Ok(()) => {
+                created.push((target.to_path_buf(), false));
+                self.report.copied_entries += 1;
+                Ok(())
+            }
+            #[cfg(windows)]
+            Err(error) if error.raw_os_error() == Some(1314) => {
+                // Standard Windows accounts without Developer Mode get ERROR_PRIVILEGE_NOT_HELD
+                // (1314) on symlink creation. Fall back to copying the in-repo resolved target so
+                // worktree hydration succeeds instead of rolling back.
+                if let Some(resolved) = canonical.as_deref() {
+                    if resolved.is_file() {
+                        fs::copy(resolved, target)?;
+                        created.push((target.to_path_buf(), false));
+                        self.report.copied_entries += 1;
+                        return Ok(());
+                    }
+                    if resolved.is_dir() {
+                        return self.copy_node(resolved, target, created);
+                    }
+                }
+                let path_display = self.display(source);
+                tracing::warn!(
+                    path = %path_display,
+                    "skipping worktree hydration symlink on Windows: privilege required and target unresolved"
+                );
+                self.report.failed.push(HydrationIssue {
+                    path: path_display,
+                    reason: format!(
+                        "symlink requires Developer Mode or Administrator privileges: {error}"
+                    ),
+                });
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     fn take_budget(&mut self) -> bool {

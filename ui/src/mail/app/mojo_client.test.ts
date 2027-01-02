@@ -4,12 +4,10 @@ type Handler = (event: { payload: unknown }) => void;
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
   listen: vi.fn(),
-  openUrl: vi.fn(),
   handlers: new Map<string, Handler>(),
 }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => mocks.invoke(...args) }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: (...args: unknown[]) => mocks.listen(...args) }));
-vi.mock("@tauri-apps/plugin-opener", () => ({ openUrl: (...args: unknown[]) => mocks.openUrl(...args) }));
 
 async function load() {
   vi.resetModules();
@@ -25,7 +23,6 @@ function fire(payload: unknown) {
 beforeEach(() => {
   mocks.handlers.clear();
   mocks.invoke.mockReset().mockResolvedValue(null);
-  mocks.openUrl.mockReset().mockResolvedValue(undefined);
   mocks.listen.mockReset().mockImplementation(async (name: string, handler: Handler) => {
     mocks.handlers.set(name, handler);
     return () => mocks.handlers.delete(name);
@@ -186,10 +183,11 @@ describe("mail transport", () => {
 
   it("opens the OAuth consent page in the system browser and returns its state", async () => {
     mocks.invoke.mockResolvedValueOnce({ state: "st", auth_url: "https://accounts.example/consent" });
+    mocks.invoke.mockResolvedValueOnce(undefined);
     const { handler } = await load();
     const started = await handler.beginOAuth("gmail", "");
     expect(mocks.invoke).toHaveBeenCalledWith("cmd_mail_call", { method: "OAuthLoopbackSignIn", args: ["gmail", "{}"] });
-    expect(mocks.openUrl).toHaveBeenCalledWith("https://accounts.example/consent");
+    expect(mocks.invoke).toHaveBeenCalledWith("cmd_browser_open_external", { url: "https://accounts.example/consent" });
     expect(started).toEqual({ ok: true, errorJson: "", state: "st" });
   });
 });

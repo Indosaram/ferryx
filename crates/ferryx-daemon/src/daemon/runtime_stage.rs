@@ -398,18 +398,22 @@ pub fn is_ffmpeg_library(file_name: &str, target_os: &str) -> bool {
                 })
         }
         "macos" | "linux" => {
+            const LINUX_RUNTIME_STEMS: [&str; 4] = ["pipewire-0.3", "va", "va-drm", "drm"];
             let library = if target_os == "macos" {
                 file_name.ends_with(".dylib")
             } else {
                 file_name.contains(".so")
             };
+            let matches_stem = |stem: &str| {
+                file_name
+                    .strip_prefix("lib")
+                    .and_then(|rest| rest.strip_prefix(stem))
+                    .is_some_and(|rest| rest.starts_with('.'))
+            };
             library
-                && STEMS.iter().any(|stem| {
-                    file_name
-                        .strip_prefix("lib")
-                        .and_then(|rest| rest.strip_prefix(stem))
-                        .is_some_and(|rest| rest.starts_with('.'))
-                })
+                && (STEMS.iter().any(|stem| matches_stem(stem))
+                    || (target_os == "linux"
+                        && LINUX_RUNTIME_STEMS.iter().any(|stem| matches_stem(stem))))
         }
         _ => false,
     }

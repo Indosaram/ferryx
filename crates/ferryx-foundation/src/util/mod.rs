@@ -64,6 +64,38 @@ pub fn normalize_process_cwd(path: &std::path::Path) -> std::path::PathBuf {
     path.to_path_buf()
 }
 
+/// Compares two filesystem paths for equality after stripping Windows verbatim prefixes (`\\?\`,
+/// `\\?\UNC\`), normalizing `/` vs `\` separators, and folding ASCII case on Windows paths.
+pub fn paths_equivalent(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let na = normalize_process_cwd(a);
+    let nb = normalize_process_cwd(b);
+    let (Some(sa), Some(sb)) = (na.to_str(), nb.to_str()) else {
+        return na == nb;
+    };
+    let is_windows_path = |s: &str| {
+        let bytes = s.as_bytes();
+        s.starts_with(r"\\")
+            || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    };
+    let normalize_text = |s: &str, fold_case: bool| -> String {
+        let mut out = s.replace('\\', "/");
+        while out.len() > 1 && out.ends_with('/') {
+            // Preserve `C:/` drive root.
+            if out.len() == 3 && out.as_bytes()[1] == b':' {
+                break;
+            }
+            out.pop();
+        }
+        if fold_case {
+            out.to_ascii_lowercase()
+        } else {
+            out
+        }
+    };
+    let fold = cfg!(windows) || is_windows_path(sa) || is_windows_path(sb);
+    normalize_text(sa, fold) == normalize_text(sb, fold)
+}
+
 /// `-EncodedCommand` takes base64 of the script's UTF-16LE bytes.
 pub fn powershell_encoded_command(script: &str) -> String {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -1375,5 +1407,26 @@ mod tests {
                 .collect();
             assert_eq!(String::from_utf16(&units).expect("valid utf16"), script);
         }
+    }
+
+    #[test]
+    fn paths_equivalent_normalizes_verbatim_separators_and_windows_case() {
+        use std::path::Path;
+        assert!(paths_equivalent(
+            Path::new(r"\\?\C:\Users\Dev\Repo"),
+            Path::new(r"c:/users/dev/repo/")
+        ));
+        assert!(paths_equivalent(
+            Path::new(r"\\?\UNC\SERVER\Share\Repo"),
+            Path::new(r"\\server\share\repo")
+        ));
+        assert!(!paths_equivalent(
+            Path::new(r"C:\Users\Dev\Repo"),
+            Path::new(r"C:\Users\Dev\Repo-Other")
+        ));
+        assert!(paths_equivalent(
+            Path::new("/home/dev/repo"),
+            Path::new("/home/dev/repo/")
+        ));
     }
 }

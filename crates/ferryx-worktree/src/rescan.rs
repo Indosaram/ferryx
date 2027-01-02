@@ -201,7 +201,9 @@ pub fn read_worktree_admin_fingerprint(repo_root: &Path) -> Option<String> {
                     let checkout = if target.is_absolute() {
                         target
                     } else {
-                        entry_dir.join(target)
+                        // Strip `\\?\` before joining relative Git paths (`../...` with `/`),
+                        // because Windows verbatim paths do not collapse `..` or `/` segments.
+                        ferryx_foundation::util::normalize_process_cwd(&entry_dir).join(target)
                     };
                     checkout.exists()
                 };

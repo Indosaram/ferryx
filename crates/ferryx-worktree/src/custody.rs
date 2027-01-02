@@ -86,20 +86,27 @@ fn managed(repo: &Path, path: &Path, identity: &WorktreeIdentity) -> Result<bool
     // A managed checkout sits at `<repo>/<managed dir>/<ws-id>/<slug>` for every dir naming
     // recognizes, so a repository that keeps the legacy `.orca-worktrees` layout is in custody.
     // Orca's own workspaces and the old `wt-<slug>` imports fall outside that layout.
-    let in_layout = naming::all_worktree_dirs()
-        .any(|dir| path == repo.join(dir).join(&identity.ws_id).join(&identity.slug));
+    let in_layout = naming::all_worktree_dirs().any(|dir| {
+        ferryx_foundation::util::paths_equivalent(
+            &path,
+            &repo.join(dir).join(&identity.ws_id).join(&identity.slug),
+        )
+    });
     if !in_layout {
         return Ok(false);
     }
     let git_dir = git::run_git(&path, &["rev-parse", "--absolute-git-dir"])?;
-    Ok(std::fs::canonicalize(git_dir.trim())? != common_dir(&path)?)
+    Ok(!ferryx_foundation::util::paths_equivalent(
+        &std::fs::canonicalize(git_dir.trim())?,
+        &common_dir(&path)?,
+    ))
 }
 
 pub fn refuse_locked(repo: &Path, path: &Path) -> Result<(), WorktreeError> {
     let common = common_dir(repo)?;
     let locked = git::git_worktree_list(repo)?
         .into_iter()
-        .find(|row| row.path == path)
+        .find(|row| ferryx_foundation::util::paths_equivalent(&row.path, path))
         .and_then(|row| row.locked);
     refuse_locked_parts(&common, path, locked.as_deref())
 }
@@ -195,7 +202,7 @@ pub fn acquire(
     let mut active = holders(&store, &path)?;
     let lock = git::git_worktree_list(repo)?
         .into_iter()
-        .find(|row| row.path == path)
+        .find(|row| ferryx_foundation::util::paths_equivalent(&row.path, &path))
         .ok_or_else(|| WorktreeError::WorktreeNotFound { path: path.clone() })?
         .locked;
     if let Some(reason) = &lock {
@@ -239,7 +246,7 @@ pub fn release(
     }
     let lock = git::git_worktree_list(repo)?
         .into_iter()
-        .find(|row| row.path == path)
+        .find(|row| ferryx_foundation::util::paths_equivalent(&row.path, &path))
         .and_then(|row| row.locked);
     if let Some(reason) = lock {
         if !naming::parse_lock_holder(&reason)
