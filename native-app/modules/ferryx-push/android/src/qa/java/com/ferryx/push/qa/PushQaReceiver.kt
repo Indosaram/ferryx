@@ -7,7 +7,7 @@ import com.ferryx.mobile.NotificationTapBridge
 import com.ferryx.push.MailSignal
 import com.ferryx.push.PushReceiver
 
-/** Hands a push to the app as FCM would, and stores the seal key of the shared vectors; see qa/. */
+/** Hands a push to the app as FCM would, and stores the seal key of the shared vectors (qa/send.sh). */
 class PushQaReceiver : BroadcastReceiver() {
   override fun onReceive(context: Context, intent: Intent) {
     val extras = intent.extras ?: return
