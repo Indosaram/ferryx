@@ -15,7 +15,7 @@ type Native = {
   translate(segments: readonly string[], from: string, to: string): Promise<{ segments: string[]; from: string }>;
 };
 
-const native = requireNativeModule<Native>("FerryxMailWebview");
+const native = () => requireNativeModule<Native>("FerryxMailWebview");
 
 /** A message made to keep the page busy is given up after this. */
 const TIMEOUT_MS = 8_000;
@@ -28,7 +28,7 @@ export function askOffline<Kind extends keyof OfflineWork>(request: OfflineWork[
   const id = String(++asked);
   const input: Envelope<OfflineWork[Kind]["request"]> = { id, body: request };
   const answer = last
-    .then(() => native.run(JSON.stringify(input), TIMEOUT_MS))
+    .then(() => native().run(JSON.stringify(input), TIMEOUT_MS))
     .then((text) => {
       const output = JSON.parse(text) as Envelope<OfflineWork[Kind]["answer"]>;
       if (output.id !== id) throw new Error("The offline page answered another request");
@@ -39,13 +39,13 @@ export function askOffline<Kind extends keyof OfflineWork>(request: OfflineWork[
 }
 
 /** Opens the print dialog of the system for a page of the offline page. */
-export const printPage = (html: string, title: string): Promise<void> => native.print(html, title);
+export const printPage = (html: string, title: string): Promise<void> => native().print(html, title);
 
 /** The phone translates by itself, without sending the text anywhere. */
-export const canTranslate = (): boolean => native.translates === true;
+export const canTranslate = (): boolean => native().translates === true;
 
 /** `from` is used when the text does not show its language. Rejects with TRANSLATION_UNAVAILABLE, _CANCELLED or _FAILED. */
-export const translate = (segments: readonly string[], from: string, to: string) => native.translate(segments, from, to);
+export const translate = (segments: readonly string[], from: string, to: string) => native().translate(segments, from, to);
 
 export type MessagePage = { id: string; html: string; pictures: boolean };
 
