@@ -6510,14 +6510,16 @@ function WorkspaceApp({
         takenProjectsRef.current.set(key, moved);
         moved.named.forEach((sessionId) => named.add(sessionId));
         if (moved.changed) {
-          const owner = registered.find((candidate) => candidate.workspaceId === workspaceId) ?? moved.folded!;
+          const owner = registered.find((candidate) => candidate.workspaceId === workspaceId) ?? moved.folded;
+          const snapshot = getWorkspaceSnapshot(workspaceId);
+          if (!owner || !snapshot) return true;
           if (!projectsRef.current.some((candidate) => candidate.workspaceId === workspaceId)) {
             // Added in another window; the save below reads the list before the next render.
             projectsRef.current = [...projectsRef.current, owner];
             savedProjectsRef.current = [...savedProjectsRef.current.filter((candidate) => candidate.workspaceId !== workspaceId), owner];
             addLocalProject(owner);
           }
-          await persistSessionStrict(workspaceId, owner.repoRoot, getWorkspaceSnapshot(workspaceId)!);
+          await persistSessionStrict(workspaceId, owner.repoRoot, snapshot);
         }
         return true;
       };
@@ -6530,8 +6532,19 @@ function WorkspaceApp({
       })));
       const waiting = workspaceIds.filter((_, index) => !taken[index]);
       // Only after the saves: a quit before this line leaves a project in the file whose owner is asked again.
-      if (waiting.length === 0) await discardWindowSession(label);
-      else if (waiting.length < workspaceIds.length) await discardWindowSession(label, waiting);
+      if (waiting.length === 0) {
+        await discardWindowSession(label);
+        const prefix = `${label}/`;
+        for (const key of [...takenProjectsRef.current.keys()]) {
+          if (key.startsWith(prefix)) takenProjectsRef.current.delete(key);
+        }
+      } else if (waiting.length < workspaceIds.length) {
+        await discardWindowSession(label, waiting);
+        const waitingSet = new Set(waiting);
+        for (const workspaceId of workspaceIds) {
+          if (!waitingSet.has(workspaceId)) takenProjectsRef.current.delete(`${label}/${workspaceId}`);
+        }
+      }
     };
     void (async () => {
       for (const closed of await claimClosedWindowSessions()) {

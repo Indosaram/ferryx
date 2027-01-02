@@ -181,9 +181,10 @@ export async function moveClosedWindowPanes(
   }
   let here = getWorkspaceSnapshot(workspaceId)!;
   if (hasUnsent && !isWhole) {
-    const closedPrepared = prepareDiskRestoredState(workspaceId, withoutPanes(saved, left), "lazy").sessions;
+    const closedPlain = withoutPanes(saved, left);
     const merged = mergeClosedWindowEdits(closed, workspaceId, here, {
-      closedSessions: closedPrepared,
+      closedState: closedPlain,
+      closedSessions: closedPlain.sessions,
       closedActivity: saved.activityBySessionId,
     });
     if (merged) {
@@ -201,9 +202,21 @@ export async function moveClosedWindowPanes(
           );
         }),
       );
-      const finalState = endedMinted.size > 0
+      let finalState = endedMinted.size > 0
         ? { ...withoutPanes(merged.state, endedMinted), activityBySessionId: merged.state.activityBySessionId }
         : merged.state;
+      const keptMintedIds = merged.mintedSessionIds.filter((id) => !endedMinted.has(id) && Boolean(finalState.sessions[id]));
+      if (keptMintedIds.length > 0) {
+        const prepared = prepareDiskRestoredState(
+          workspaceId,
+          {
+            ...finalState,
+            sessions: Object.fromEntries(keptMintedIds.map((id) => [id, finalState.sessions[id]])),
+          },
+          "lazy",
+        ).sessions;
+        finalState = { ...finalState, sessions: { ...finalState.sessions, ...prepared } };
+      }
       if (openWorkspaceId() === workspaceId) {
         dispatch(workspaceId, { type: "RESTORE_WORKSPACE", state: finalState });
       } else {

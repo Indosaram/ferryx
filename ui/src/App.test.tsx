@@ -4790,6 +4790,60 @@ describe("App project workspace flow", () => {
     expect(native.saveSession.mock.invocationCallOrder[0]).toBeLessThan(discard.mock.invocationCallOrder[0]!);
   });
 
+  it("forgets taken projects once a closed window file is discarded so a later flush for the same label is read", async () => {
+    const { claim, load, discard, orphaned } = await closedWindowMocks();
+    let emitOrphaned!: (payload: { fromLabel: string; sessionIds: string[] }) => void;
+    orphaned.mockImplementationOnce(async (handler: typeof emitOrphaned) => {
+      emitOrphaned = handler;
+      return () => {};
+    });
+    render(<App />);
+    await waitFor(() => expect(claim).toHaveBeenCalled());
+
+    claim.mockResolvedValueOnce([{ label: "ws-reuse", closedNow: true }]);
+    load.mockResolvedValueOnce(closedWindowFile({ default: "first-pane" }));
+    act(() => emitOrphaned({ fromLabel: "ws-reuse", sessionIds: [] }));
+    await waitFor(() => expect(discard).toHaveBeenCalledWith("ws-reuse"));
+    expect(workspace.dispatchWorkspaceAction).toHaveBeenCalledWith(movedPane("first-pane"));
+
+    discard.mockClear();
+    workspace.dispatchWorkspaceAction.mockClear();
+    claim.mockResolvedValueOnce([{ label: "ws-reuse", closedNow: true }]);
+    load.mockResolvedValueOnce(closedWindowFile({ default: "second-pane" }));
+    act(() => emitOrphaned({ fromLabel: "ws-reuse", sessionIds: [] }));
+    await waitFor(() => expect(discard).toHaveBeenCalledWith("ws-reuse"));
+    expect(workspace.dispatchWorkspaceAction).toHaveBeenCalledWith(movedPane("second-pane"));
+  });
+
+  it("settles a retried takeover without throwing when its project was removed before the retry", async () => {
+    const { claim, load, discard } = await closedWindowMocks();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const file = closedWindowFile({ default: "kept" });
+      const waiting = [{ label: "ws-removed", closedNow: false, askOwners: false }];
+      claim.mockResolvedValueOnce(waiting).mockResolvedValueOnce(waiting);
+      load.mockResolvedValueOnce(file).mockResolvedValueOnce(file);
+      native.saveSession.mockRejectedValue(new Error("disk full"));
+      render(<App />);
+      await waitFor(() => expect(warn).toHaveBeenCalledWith("window-takeover-waiting", "ws-removed", expect.anything()));
+      expect(discard).not.toHaveBeenCalled();
+
+      warn.mockClear();
+      localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([]));
+      native.saveSession.mockReset();
+      native.saveSession.mockResolvedValue(undefined);
+      act(() => { window.dispatchEvent(new Event("focus")); });
+      await waitFor(() => expect(discard).toHaveBeenCalledWith("ws-removed"));
+      expect(warn).not.toHaveBeenCalledWith("window-takeover-waiting", "ws-removed", expect.anything());
+    } finally {
+      native.saveSession.mockReset();
+      native.saveSession.mockResolvedValue(undefined);
+      warn.mockRestore();
+      error.mockRestore();
+    }
+  });
+
   it("keeps a file found at start until its panes are saved, and adds nothing of a removed project", async () => {
     const { claim, load, discard } = await closedWindowMocks();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);

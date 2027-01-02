@@ -1,4 +1,4 @@
-import type { PersistedWorkspaceSession, TerminalSession } from "../lib/types";
+import { isTerminalTab, type LayoutState, type PersistedWorkspaceSession, type TerminalSession } from "../lib/types";
 import { isSameWorktreePath } from "../components/sidebar/sidebarSupervisor";
 import {
   applySharedLayoutToState,
@@ -19,6 +19,7 @@ import {
   type PublishedContent,
   type SentLayout,
   type SharedLayout,
+  type SharedPane,
   type SharedTab,
   type PartedTab,
   type ReplacedValue,
@@ -438,7 +439,9 @@ export function recallLayoutRecords(saved: PersistedWorkspaceSession): void {
 }
 
 export type ClosedWindowMergeOptions = {
-  /** Prepared sessions from the closed window's saved file, used to populate newly added panes. */
+  /** Pruned plain state from the closed window's saved file, used to adopt worktrees missing here. */
+  closedState?: WorkspaceState;
+  /** Plain sessions from the closed window's saved file, used to populate newly added panes. */
   closedSessions?: Readonly<Record<string, TerminalSession>>;
   /** Activity records (including title) from the closed window's saved file, keyed by closed session id. */
   closedActivity?: WorkspaceState["activityBySessionId"];
@@ -446,11 +449,113 @@ export type ClosedWindowMergeOptions = {
 
 export type ClosedWindowMergeResult = {
   state: WorkspaceState;
-  /** Session ids minted by `applySharedLayoutToState` for panes added from the closed window. */
+  /** Session ids minted or adopted for panes added from the closed window. */
   mintedSessionIds: string[];
   /** Notifies running sync loops after the caller has dispatched the merged state. */
   notifyLoops: () => void;
 };
+
+function sharedPaneLeafIds(pane: SharedPane | null | undefined): string[] {
+  if (!pane) return [];
+  return pane.type === "leaf" ? [pane.leafId] : [...sharedPaneLeafIds(pane.first), ...sharedPaneLeafIds(pane.second)];
+}
+
+function pruneSharedPane(pane: SharedPane | null | undefined, keepLeafIds: ReadonlySet<string>): SharedPane | undefined {
+  if (!pane) return undefined;
+  if (pane.type === "leaf") return keepLeafIds.has(pane.leafId) ? pane : undefined;
+  const first = pruneSharedPane(pane.first, keepLeafIds);
+  const second = pruneSharedPane(pane.second, keepLeafIds);
+  if (first && second) return { ...pane, first, second };
+  return first ?? second;
+}
+
+/** Cuts `closedBase` down to the tabs and panes that exist in `localTabs`. */
+function cutBaseToLocal(closedBase: readonly SharedTab[], localTabs: readonly SharedTab[]): SharedTab[] {
+  const localById = new Map(localTabs.map((tab) => [tab.id, tab]));
+  return closedBase.flatMap((tab): SharedTab[] => {
+    const local = localById.get(tab.id);
+    if (!local) return [];
+    if (!tab.paneTree) return [tab];
+    const localLeafIds = new Set(sharedPaneLeafIds(local.paneTree));
+    const paneTree = pruneSharedPane(tab.paneTree, localLeafIds);
+    return paneTree ? [{ ...tab, paneTree }] : [];
+  });
+}
+
+function adoptClosedWorktreeLayout(
+  closedLayout: LayoutState,
+  closedState: WorkspaceState,
+  closedActivity: WorkspaceState["activityBySessionId"],
+  state: WorkspaceState,
+  mintedSessionIds: string[],
+): {
+  layout: LayoutState;
+  sessions: Record<string, TerminalSession>;
+  activityBySessionId: WorkspaceState["activityBySessionId"];
+} {
+  const referenced = new Set<string>();
+  for (const tab of closedLayout.tabs) {
+    if (isTerminalTab(tab) && tab.sessionId) referenced.add(tab.sessionId);
+    const tabLayout = closedLayout.layoutsByTabId?.[tab.id];
+    for (const sessionId of Object.values(tabLayout?.sessionIdsByLeafId ?? {})) {
+      if (sessionId) referenced.add(sessionId);
+    }
+    for (const content of Object.values(tabLayout?.contentsByLeafId ?? {})) {
+      if (content.kind === "terminal" && content.sessionId) referenced.add(content.sessionId);
+    }
+  }
+  const idMap = new Map<string, string>();
+  const sessions = { ...state.sessions };
+  let activity = state.activityBySessionId;
+  for (const oldId of referenced) {
+    const source = closedState.sessions[oldId];
+    if (!source) continue;
+    const newId = sessions[oldId] ? `session:${crypto.randomUUID()}` : oldId;
+    idMap.set(oldId, newId);
+    mintedSessionIds.push(newId);
+    sessions[newId] = newId === oldId
+      ? source
+      : {
+        ...source,
+        id: newId,
+        ...(source.attachTuple
+          ? { attachTuple: { ...source.attachTuple, frontendSessionId: newId, paneIdentity: newId, bindingKey: "" } }
+          : {}),
+      };
+    const sourceActivity = closedActivity?.[oldId];
+    if (sourceActivity) {
+      activity = { ...(activity ?? {}), [newId]: sourceActivity };
+    }
+  }
+  const mapId = (id: string) => idMap.get(id) ?? id;
+  const layout: LayoutState = {
+    ...closedLayout,
+    tabs: closedLayout.tabs.map((tab) =>
+      (isTerminalTab(tab) && idMap.has(tab.sessionId) ? { ...tab, sessionId: mapId(tab.sessionId) } : tab)),
+    layoutsByTabId: Object.fromEntries(
+      Object.entries(closedLayout.layoutsByTabId ?? {}).map(([tabId, tabLayout]) => [
+        tabId,
+        {
+          ...tabLayout,
+          sessionIdsByLeafId: Object.fromEntries(
+            Object.entries(tabLayout.sessionIdsByLeafId ?? {}).map(([leafId, sid]) => [leafId, sid ? mapId(sid) : sid]),
+          ),
+          ...(tabLayout.contentsByLeafId
+            ? {
+              contentsByLeafId: Object.fromEntries(
+                Object.entries(tabLayout.contentsByLeafId).map(([leafId, content]) => [
+                  leafId,
+                  content.kind === "terminal" && content.sessionId ? { ...content, sessionId: mapId(content.sessionId) } : content,
+                ]),
+              ),
+            }
+            : {}),
+        },
+      ]),
+    ),
+  };
+  return { layout, sessions, activityBySessionId: activity };
+}
 
 /**
  * Merges unsent layout edits from a closed window's saved session into this window's own state and
@@ -468,7 +573,8 @@ export function mergeClosedWindowEdits(
   let changed = false;
   const mintedSessionIds: string[] = [];
   const loopsToNotify: DocumentLoop[] = [];
-  const closedSessionList = options?.closedSessions ? Object.values(options.closedSessions) : [];
+  const closedSessionList = Object.values(options?.closedSessions ?? options?.closedState?.sessions ?? {});
+  const closedActivity = options?.closedActivity ?? options?.closedState?.activityBySessionId;
   const findClosedSession = (minted: TerminalSession): TerminalSession | undefined =>
     closedSessionList.find((candidate) =>
       (Boolean(minted.backendSessionId) && candidate.backendSessionId === minted.backendSessionId)
@@ -494,7 +600,7 @@ export function mergeClosedWindowEdits(
           ? { attachTuple: { ...source.attachTuple, frontendSessionId: minted.id, paneIdentity: minted.id, bindingKey: "" } }
           : {}),
       };
-      const sourceActivity = options?.closedActivity?.[source.id];
+      const sourceActivity = closedActivity?.[source.id];
       if (sourceActivity) {
         activity = { ...(activity ?? {}), [minted.id]: sourceActivity };
       }
@@ -515,12 +621,47 @@ export function mergeClosedWindowEdits(
         targetPath === null ? false : isSameWorktreePath(path, targetPath));
     const targetLayout = isActive ? nextState.layout : parkedEntry?.[1];
     const hereMemory = entry ? currentOf(entry) : null;
+    const hasKnownMemory = Boolean(entry && isKnown(entry) && hereMemory);
+    if (!targetLayout && !hasKnownMemory) {
+      if (entry?.loop && !takeOverDocument(document)) continue;
+      const closedState = options?.closedState;
+      if (closedState && targetPath !== null) {
+        const closedLayout = closedState.activeWorktreePath !== null && isSameWorktreePath(closedState.activeWorktreePath, targetPath)
+          ? closedState.layout
+          : Object.entries(closedState.worktreeLayouts ?? {}).find(([path]) => isSameWorktreePath(path, targetPath))?.[1];
+        if (closedLayout) {
+          const adopted = adoptClosedWorktreeLayout(closedLayout, closedState, closedActivity, nextState, mintedSessionIds);
+          const hasWorktree = nextState.worktrees.some((row) => isSameWorktreePath(row.path, targetPath));
+          const worktreeRow = hasWorktree
+            ? null
+            : closedState.worktrees.find((row) => isSameWorktreePath(row.path, targetPath))
+              ?? { path: targetPath, head: "", branch: null, bare: false, detached: false, locked: null, prunable: null };
+          nextState = {
+            ...nextState,
+            sessions: adopted.sessions,
+            ...(adopted.activityBySessionId !== undefined ? { activityBySessionId: adopted.activityBySessionId } : {}),
+            ...(worktreeRow ? { worktrees: [...nextState.worktrees, worktreeRow] } : {}),
+            worktreeLayouts: { ...nextState.worktreeLayouts, [targetPath]: adopted.layout },
+          };
+        }
+      }
+      addEntry(document, {
+        worktreePath: targetPath,
+        memory: closedMemory,
+        isRecalled: true,
+        loop: null,
+        leftBy: null,
+        edited: null,
+      });
+      changed = true;
+      continue;
+    }
     // Start from what the closed window's edits were made against; when this window has a layout
-    // but no sync memory of the document, use an empty base so tabs missing here are added rather
-    // than treated as closed.
-    const baseTabs = hereMemory ? (closedMemory.known?.tabs ?? closedMemory.seen) : [];
-    const localTabs = hereMemory?.mine ?? (targetLayout ? toSharedLayout(targetLayout, nextState.sessions) : []);
-    if (!targetLayout && !hereMemory) continue;
+    // but no sync memory of the document, cut the closed base down to tabs and panes present here
+    // so missing tabs are added while renames on overlapping tabs still apply.
+    const closedBase = closedMemory.known?.tabs ?? closedMemory.seen ?? [];
+    const localTabs = hasKnownMemory ? hereMemory!.mine : toSharedLayout(targetLayout!, nextState.sessions);
+    const baseTabs = hasKnownMemory ? closedBase : cutBaseToLocal(closedBase, localTabs);
     const merged = mergeLayouts({
       base: baseTabs,
       seen: closedMemory.seen,
@@ -535,10 +676,28 @@ export function mergeClosedWindowEdits(
       offered: closedMemory.unanswered.map((sent) => sent.mine),
       arrivable: closedMemory.unanswered.filter((sent) => !sent.isUnreached).map((sent) => sent.mine),
     });
-    if (deepEqualJson(merged.tabs, localTabs)) continue;
+    const mergedTabs = hasKnownMemory
+      ? merged.tabs
+      : (() => {
+        const localById = new Map(localTabs.map((tab) => [tab.id, tab]));
+        const seenById = new Map((closedMemory.seen ?? closedMemory.mine).map((tab) => [tab.id, tab]));
+        const mineById = new Map(closedMemory.mine.map((tab) => [tab.id, tab]));
+        return merged.tabs.map((tab) => {
+          const local = localById.get(tab.id);
+          if (!local || local.customLabel !== undefined || tab.customLabel === undefined) return tab;
+          const closedSeen = seenById.get(tab.id);
+          const closedMine = mineById.get(tab.id);
+          if ((closedMine?.customLabel ?? "") === (closedSeen?.customLabel ?? "")) {
+            const { customLabel: _unchanged, ...rest } = tab;
+            return rest;
+          }
+          return tab;
+        });
+      })();
+    if (deepEqualJson(mergedTabs, localTabs)) continue;
     if (targetLayout) {
       const revision = hereMemory?.known?.revision ?? closedMemory.known?.revision ?? 0;
-      const doc: SharedLayout = { workspaceId, revision, tabs: merged.tabs };
+      const doc: SharedLayout = { workspaceId, revision, tabs: mergedTabs };
       if (isActive) {
         const applied = applySharedLayoutToState(nextState, doc);
         const enriched = enrichMinted(applied.state.sessions, applied.state.activityBySessionId, applied.mintedSessions);
@@ -559,14 +718,14 @@ export function mergeClosedWindowEdits(
       }
     }
     if (entry?.loop) {
-      entry.edited = { read: entry.loop.memory().mine, mine: merged.tabs };
+      entry.edited = { read: entry.loop.memory().mine, mine: mergedTabs };
       loopsToNotify.push(entry.loop);
-    } else if (entry && hereMemory) {
-      entry.memory = withMine(hereMemory, merged.tabs);
+    } else if (entry && hasKnownMemory) {
+      entry.memory = withMine(hereMemory!, mergedTabs);
     } else {
       addEntry(document, {
         worktreePath: targetPath,
-        memory: withMine(closedMemory, merged.tabs),
+        memory: withMine(closedMemory, mergedTabs),
         isRecalled: true,
         loop: null,
         leftBy: null,
