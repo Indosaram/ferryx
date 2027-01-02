@@ -258,6 +258,12 @@ export function createAccountProjectIdentity(deps: AccountProjectIdentityDepende
     };
     const call = (calls.get(host.hostId) ?? 0) + 1;
     calls.set(host.hostId, call);
+    let failedAttempt = false;
+    const failOnce = () => {
+      if (failedAttempt) return;
+      failedAttempt = true;
+      scheduleFailure(host);
+    };
     const load: Promise<void> = deps.hostProjects(host).then(
       (rows) => {
         release();
@@ -269,7 +275,7 @@ export function createAccountProjectIdentity(deps: AccountProjectIdentityDepende
       () => {
         release();
         if (!announce || calls.get(host.hostId) !== call) return;
-        scheduleFailure(host);
+        failOnce();
       },
     );
     loading.set(host.hostId, load);
@@ -278,8 +284,7 @@ export function createAccountProjectIdentity(deps: AccountProjectIdentityDepende
         if (loadTimeouts.get(host.hostId) === timeout) loadTimeouts.delete(host.hostId);
         if (calls.get(host.hostId) !== call) return;
         release();
-        calls.set(host.hostId, call + 1);
-        scheduleFailure(host);
+        failOnce();
       }, INVENTORY_ATTEMPT_TIMEOUT_MS);
       loadTimeouts.set(host.hostId, timeout);
     }
@@ -393,7 +398,6 @@ export function createAccountProjectIdentity(deps: AccountProjectIdentityDepende
       forgetFailures(hostId);
       clearLoadTimeout(hostId);
       loading.delete(hostId);
-      calls.set(hostId, (calls.get(hostId) ?? 0) + 1);
       const hadRetries = forgetRetries(hostId);
       if (hadFailure || hadLoading || hadRetries) notify();
     },

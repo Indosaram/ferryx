@@ -1261,6 +1261,21 @@ describe("a pane whose session the owner gave a new id, in a document from befor
     const theirs = [{ ...byOwner("old"), paneTree: leaf("pane:owner-old", "new") }];
     expect(mergeLayouts({ base, seen: base, mine: [], theirs }).view).toEqual([]);
   });
+
+  it("keeps the owner's restarted pane in the document when this window moved it and has only a local id", () => {
+    const base = [at("k", "old")];
+    const mine = [at("m", "local-1")];
+    const theirs = [{ ...byOwner("old"), paneTree: leaf("pane:owner-old", "new") }];
+    const { tabs } = mergeLayouts({ base, seen: base, mine, theirs, isLocalId: (id) => id.startsWith("local-") });
+    expect(tabs).toEqual(theirs);
+  });
+
+  it("stays closed when the owner placed and renamed a session known here only from shownSince", () => {
+    const base = [at("k", "old")];
+    const shownSince: [string, string][] = [["tab-k\0leaf-k", "new1"]];
+    const theirs = [{ ...byOwner("new1"), paneTree: leaf("pane:owner-new1", "new2") }];
+    expect(mergeLayouts({ base, seen: base, mine: [], shownSince, theirs }).view).toEqual([]);
+  });
 });
 
 describe("a browser pane moved to another tab and back while the put is on its way", () => {

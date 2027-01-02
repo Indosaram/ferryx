@@ -2023,10 +2023,19 @@ export function mergeLayouts({
   // Moved to another tab and restarted by the owner before this window knew of either: only the pane's own id is left.
   const mineLeafIds = new Set([...mineLeaves.values()].map((leaf) => leaf.leafId));
   const hadSessions = sessionsOf(hadLeaves.values());
-  const closedLeafIds = new Set([...hadLeaves.values()]
-    .filter((leaf) => closedSessions.has(sessionOf(leaf)) && !theirSessions.has(sessionOf(leaf)))
+  const closedLeafIds = new Set([
+    ...[...hadLeaves].map(([key, leaf]) => ({ key, leafId: leaf.leafId, session: sessionOf(leaf) })),
+    ...shownSince.map(([key, backendSessionId]) => ({
+      key,
+      leafId: key.slice(key.indexOf("\u0000") + 1),
+      session: sessionOf({ type: "leaf", leafId: "", backendSessionId }),
+    })),
+  ]
+    .filter(({ key, leafId, session }) => !mineLeaves.has(key)
+      && (SHARED_LEAF_IDS.has(leafId) || !mineLeafIds.has(leafId))
+      && closedSessions.has(session) && !theirSessions.has(session))
     // Also where the owner puts that session, under whatever id it has now.
-    .flatMap((leaf) => [...(SHARED_LEAF_IDS.has(leaf.leafId) ? [] : [leaf.leafId]), `${OWNER_PANE_PREFIX}${sessionOf(leaf)}`])
+    .flatMap(({ leafId, session }) => [...(SHARED_LEAF_IDS.has(leafId) ? [] : [leafId]), `${OWNER_PANE_PREFIX}${session}`])
     .filter((id) => !mineLeafIds.has(id)));
   // One that is still here was not closed, whatever id the document has for it: its session can have had
   // another place before, and the owner gave it a new id since.
