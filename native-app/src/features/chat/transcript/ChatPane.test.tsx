@@ -390,12 +390,12 @@ describe("pictures", () => {
     expect(screen.queryByTestId("picture-viewer")).toBeNull();
   });
 
-  it("holding a picture opens it with its actions", async () => {
-    await openChat([answered("a1", [{ kind: "image", mediaType: "image/png", ref: "i1" }])]);
-    await fireEvent(screen.getByTestId("image-i1"), "longPress");
-    await act(async () => undefined);
-    screen.getByTestId("picture-copy");
-    screen.getByTestId("picture-share");
+  it("holding a picture offers what can be done with it", async () => {
+    const { phone } = await openChat([answered("a1", [{ kind: "image", mediaType: "image/png", ref: "i1" }])]);
+    await phone.choose("image-i1", say.image.copy);
+    expect(mockPicture).toHaveBeenCalledWith(PICTURE);
+    await phone.choose("image-i1", say.image.open);
+    screen.getByTestId("picture-viewer");
   });
 
   it("a picture that is gone says so", async () => {
