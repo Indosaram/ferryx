@@ -122,7 +122,7 @@ ferryx-cli account login --email you@example.com --origin https://your-account-s
 - 在同一个仓库上运行多个 CLI 编码智能体（例如 Claude Code 和 Codex），并希望它们共用一套 worktree 约定；
 - 希望关闭窗口后智能体会话继续运行，回来时重放错过的输出；
 - 想在手机上查看或操控长时间运行的智能体任务；
-- 是个人，或规模足够小、可以免费使用的公司（参见[许可证 FAQ](https://ferryx.dev/docs/license/)）。
+- 希望使用基于 MIT 许可证开源的工作区，无论个人还是任意规模的公司都可以自由审计、修改或自托管（参见[许可证 FAQ](https://ferryx.dev/docs/license/)）。
 
 如果你符合以下情况，Ferryx 可能暂时不适合你：
 
@@ -280,17 +280,17 @@ ferryx/
 
 ## 参与贡献
 
-欢迎贡献代码。请从 `main` 创建分支，运行上述验证命令，签署 [CLA](CLA.md)，并在拉取请求中说明用户可见的结果。
+欢迎贡献代码。请从 `main` 创建分支，运行上述验证命令，并在拉取请求中说明用户可见的结果。贡献默认采用 [MIT License](LICENSE)（inbound = outbound）；参见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 欢迎通过 [Discord](https://discord.gg/Z2hBkQEHUG) 提出问题和想法。
 
 ## 许可证
 
-本项目以 [Ferryx License](LICENSE) 提供源代码。常见的允许和不允许情形及对应条款请见[许可证 FAQ](https://ferryx.dev/docs/license/)。
+本项目基于 [MIT License](LICENSE) 开源。常见说明与历史版本许可证请见[许可证 FAQ](https://ferryx.dev/docs/license/)。
 
-- **免费适用：** 个人使用、在经认证的学校或大学中的教育用途、不由大型公司付费的开源工作、非营利组织，以及连同其关联组织计算员工和承包商少于 50 人且年收入低于 500 万美元的公司。
-- **需要 Team 方案：** 更大的公司在工作中使用时需按席位订阅 Team（或更高）方案（过渡期在 Team 方案开放后 90 天结束）。
-- **自托管中继、早期版本与 CLA：** 任何人都可以免费运行 `ferryx-relay`（桌面应用、CLI 以及移动客户端仍遵循公司规模规则）。改用 Ferryx License 之前的版本仍适用 SUL-1.0。贡献代码需签署 [CLA](CLA.md)；参见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+- **所有人免费：** 桌面应用、无头 CLI、移动伴侣应用与自托管中继（`ferryx-relay`）均以 MIT 开源协议发布，对个人与任意规模的公司均无人数或营收限制。
+- **商标与官方托管服务：** MIT 许可证仅涵盖源代码，不授予 Ferryx 名称、徽标或官方托管服务品牌（`ferryx.dev` / `relay.ferryx.dev`）的使用权；参见 [TRADEMARK.md](TRADEMARK.md)。可选付费方案仅用于官方托管中继网络与企业服务（参见[价格与方案](https://ferryx.dev/docs/pricing/)）。
+- **早期版本与贡献：** 转向 MIT 之前发布的版本仍保留其发布时的许可证（Ferryx License 1.0 或 SUL-1.0）。后续贡献遵循标准 MIT inbound = outbound；参见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [CLA.md](CLA.md)。
 
 ## 代码签名政策
 
