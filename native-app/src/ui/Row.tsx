@@ -102,7 +102,7 @@ function RowBody({
   );
   const look = [styles.row, (disabled || dimmed) && styles.disabled];
   // The system opens the menu: the row must leave it the press.
-  if (inMenu) return <View testID={testID} accessible accessibilityRole="button" accessibilityState={{ disabled, selected }} style={look}>{content}</View>;
+  if (inMenu) return <View testID={testID} accessible accessibilityRole="button" accessibilityState={{ disabled }} style={look}>{content}</View>;
   return (
     <Touch
       testID={testID}
