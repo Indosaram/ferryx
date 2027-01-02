@@ -2924,18 +2924,29 @@ impl PtyManager {
         master: std::os::fd::OwnedFd,
         snapshot: PtySessionSnapshot,
     ) -> Result<mpsc::Receiver<Vec<u8>>, PtyError> {
-        let hub = self.output_hub.read().clone();
-        self.adopt_transferred_session_with_hub(master, snapshot, hub.as_deref())
+        self.adopt_transferred(master, snapshot, false)
     }
 
-    /// Adopts a transferred session with an explicit `TerminalOutputHub` reference.
+    /// Like [`Self::adopt_transferred_session`], but reads nothing until
+    /// [`Self::resume_paused_readers`]. Until the predecessor commits it may take the session back,
+    /// and what was read here by then would be lost to everyone; unread, it waits in the PTY.
     #[cfg(unix)]
-    pub fn adopt_transferred_session_with_hub(
+    pub fn adopt_transferred_session_held(
         &self,
         master: std::os::fd::OwnedFd,
         snapshot: PtySessionSnapshot,
-        output_hub: Option<&TerminalOutputHub>,
     ) -> Result<mpsc::Receiver<Vec<u8>>, PtyError> {
+        self.adopt_transferred(master, snapshot, true)
+    }
+
+    #[cfg(unix)]
+    fn adopt_transferred(
+        &self,
+        master: std::os::fd::OwnedFd,
+        snapshot: PtySessionSnapshot,
+        reader_held: bool,
+    ) -> Result<mpsc::Receiver<Vec<u8>>, PtyError> {
+        let output_hub = self.output_hub.read().clone();
         let session_id = snapshot.session_id.clone();
         let mut owners = self.transfer_owners.lock();
         let expected = owners.get(&session_id).ok_or_else(|| {
@@ -2961,7 +2972,7 @@ impl PtyManager {
             )));
         }
 
-        if let Some(hub) = output_hub {
+        if let Some(hub) = &output_hub {
             if let Some(hub_snap) = snapshot.hub_snapshot.as_ref() {
                 hub.import_session_state(&session_id, hub_snap.clone())
                     .map_err(|e| PtyError::Other(format!("Failed to import hub state: {e}")))?;
@@ -2972,13 +2983,10 @@ impl PtyManager {
         }
 
         let initial_state = snapshot.state.clone();
-        let (session, rx) = PtySession::adopt_from_transfer(master, snapshot)?;
+        let (session, rx) = PtySession::adopt_from_transfer(master, snapshot, reader_held)?;
         let session = Arc::new(session);
 
-        if let Some(hub) = output_hub
-            .map(|h| Arc::new(h.clone()))
-            .or_else(|| self.output_hub.read().clone())
-        {
+        if let Some(hub) = output_hub {
             session.set_output_hub(hub);
         }
 
@@ -4571,6 +4579,47 @@ mod tests {
         assert!(observed_exit, "adopted session exit must be observable");
 
         succ_pump.abort();
+    }
+
+    /// A handover that is not committed leaves the session with the predecessor, and with it all the
+    /// session printed while the successor held it.
+    #[tokio::test]
+    async fn an_adoption_that_is_undone_leaves_the_output_to_the_predecessor() {
+        let predecessor = PtyManager::new();
+        let (session_id, mut output) = predecessor
+            .spawn(CommandBuilder::new("/bin/cat"), 80, 24)
+            .expect("spawn cat");
+        let (master, snapshot) = predecessor
+            .export_session(&session_id)
+            .expect("export session")
+            .into_parts();
+        let successor = PtyManager::new();
+        successor
+            .expect_transferred_owner(snapshot.clone())
+            .expect("predecessor identity");
+        let mut taken = successor
+            .adopt_transferred_session_held(master, snapshot)
+            .expect("adopt session");
+        // Printed while the successor holds the session: the terminal echoes it at once.
+        successor
+            .write_input(&session_id, b"held\n")
+            .expect("write to cat");
+        successor
+            .relinquish_transferred_session(&session_id)
+            .await
+            .expect("give the session back");
+        assert_eq!(taken.recv().await, None, "nothing was read from it");
+
+        assert_eq!(predecessor.resume_paused_readers(), 1);
+        let mut seen = Vec::new();
+        tokio::time::timeout(LOAD_TOLERANT_BOUND, async {
+            while !String::from_utf8_lossy(&seen).contains("held") {
+                seen.extend(output.recv().await.expect("the predecessor reads on"));
+            }
+        })
+        .await
+        .expect("the predecessor shows what was printed meanwhile");
+        let _ = predecessor.close_session(&session_id).await;
     }
 
     /// An adopted child is never this daemon's child, so its wait status cannot be read. Its exit
