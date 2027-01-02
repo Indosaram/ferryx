@@ -16,7 +16,7 @@ import { Button } from "../ui/Button";
 import { Input } from "../ui/Input";
 import { Textarea } from "../ui/Textarea";
 import { Switch } from "../ui/Switch";
-import { useToast } from "../ui/Toast";
+import { errorToastMessage, useToast } from "../ui/Toast";
 import { useConfirm } from "../ui/ConfirmDialog";
 import { Check, X, TriangleAlert } from "lucide-react";
 import { inkOn } from "../../account_display";
@@ -24,6 +24,7 @@ import * as api from "../../api";
 import type { CalendarEvent, CreateCalendarEventRequest, UpdateCalendarEventRequest } from "../../types";
 import { ContactAutocomplete } from "../compose/ContactAutocomplete";
 import { isCalendarReadOnly } from "./eventReadOnly";
+import { tr } from "../../i18n/language";
 
 interface CreateEventDialogProps {
   isOpen: boolean;
@@ -374,7 +375,7 @@ export function CreateEventDialog({ isOpen, onClose, accountId, editEvent, onEve
       onEventSaved(saved);
       onClose();
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : t("common.error"));
+      toast("error", errorToastMessage(err, tr("Couldn't save the event.", "일정을 저장하지 못했습니다.")));
     } finally {
       setLoading(false);
     }

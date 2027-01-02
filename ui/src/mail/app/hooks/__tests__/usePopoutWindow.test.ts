@@ -17,10 +17,14 @@ vi.mock("../../utils/platform", () => ({
 
 const {mockToast} = vi.hoisted(() => ({mockToast: vi.fn()}));
 
-vi.mock("../../components/ui/Toast", () => ({
-  useToast: () => ({toast: mockToast}),
-  Toaster: () => null,
-}));
+vi.mock("../../components/ui/Toast", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../components/ui/Toast")>();
+  return {
+    ...actual,
+    useToast: () => ({toast: mockToast}),
+    Toaster: () => null,
+  };
+});
 
 interface FakePopout {
   closed: boolean;

@@ -23,6 +23,8 @@ import type { Components } from "react-markdown";
 import { toast } from "./ui/sonner";
 import { cn } from "../lib/cn";
 import { copyTextToClipboard } from "../lib/clipboard";
+import { toastError } from "../lib/toastError";
+import { userFacingError } from "../lib/userFacingError";
 import {
   type FilePreviewMarkdownCapability,
   type FilePreviewTextProps,
@@ -605,7 +607,9 @@ export function FilePreviewText({
     } catch (error) {
       onFailure({
         reason: null,
-        message: `Could not copy ${payload.displayName}: ${errorMessage(error)}`,
+        message: userFacingError(error, {
+          lead: `Couldn't copy ${payload.displayName}.`,
+        }),
         details: null,
       });
     }
@@ -620,7 +624,7 @@ export function FilePreviewText({
           if (ok) toast.success(`Copied ${ref}`);
           else toast.error("Failed to copy line reference");
         },
-        () => toast.error("Failed to copy line reference"),
+        (error) => toastError(error, "Couldn't copy the line reference."),
       );
     },
     [displayPath, payload.displayName, payload.resolvedPath],
@@ -1073,15 +1077,6 @@ export function FilePreviewText({
       )}
     </div>
   );
-}
-
-function errorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message;
-  if (typeof error === "object" && error !== null && "message" in error) {
-    const message = (error as { message?: unknown }).message;
-    if (typeof message === "string") return message;
-  }
-  return "unknown error";
 }
 
 function indexMatches(matches: readonly PreviewMatch[]): {

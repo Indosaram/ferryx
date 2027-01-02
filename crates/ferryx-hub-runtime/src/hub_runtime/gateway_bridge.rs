@@ -285,7 +285,7 @@ impl SupervisorGatewayBridge for HubSupervisorGatewayBridge {
                 "/api/v1/supervisor/lane-lifecycle",
                 post(supervisor_api::http_lane_lifecycle).layer(
                     axum::extract::DefaultBodyLimit::max(
-                        crate::agent_control::policy::AGENT_CONTROL_HTTP_BODY_MAX,
+                        crate::remote::machine_protocol::SUPERVISOR_READ_JSON_MAX_BYTES,
                     ),
                 ),
             )
@@ -507,9 +507,19 @@ impl SupervisorGatewayBridge for HubSupervisorGatewayBridge {
 
     fn lane_lifecycle_read<'a>(&'a self) -> BoxFuture<'a, Result<(u16, Value), String>> {
         Box::pin(async {
-            super::lane_lifecycle_local("read", Value::Null)
-                .await
-                .map_err(|failure| format!("{}: {}", failure.code, failure.message))
+            // Bound cross-host standby forwarding so an offline or sleeping holder never causes
+            // `GET /api/v1/workspace/sidebar` to blow past the 15 s remote client timeout.
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                super::lane_lifecycle("read", Value::Null),
+            )
+            .await
+            {
+                Ok(result) => {
+                    result.map_err(|failure| format!("{}: {}", failure.code, failure.message))
+                }
+                Err(_) => Err("TIMEOUT: lane lifecycle read timed out".to_owned()),
+            }
         })
     }
 

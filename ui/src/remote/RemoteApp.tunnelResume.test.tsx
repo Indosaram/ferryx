@@ -455,7 +455,7 @@ describe("RemoteApp account tunnel resume", () => {
     expect(screen.getByTestId("remote-connection-reconnect")).toHaveAttribute("data-action", "sign-in");
   });
 
-  it("a rate-limited resume stays quiet for its 2.5 s grace, then names the cooldown and offers Retry", async () => {
+  it("a rate-limited resume stays quiet for its 2.5 s grace, then shows Reconnecting… with a spinner, no button, and retries automatically", async () => {
     // Given a worktree open on a live account tunnel
     const { tunnels, opened } = await openLiveAccountWorktree();
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
@@ -472,12 +472,12 @@ describe("RemoteApp account tunnel resume", () => {
       return stored;
     });
 
-    // When the tunnel dies and the relay answers the retry with 429
+    // When the tunnel dies and the relay answers the retry with 429 and Retry-After: 5s
     for (const tunnel of tunnels) tunnel.isClosed = true;
     const callsBefore = opened.mock.calls.length;
     let refuse!: () => void;
     const refusal = new Promise<never>((_, reject) => {
-      refuse = () => reject(new TunnelError("RATE_LIMITED", "slow down", 429));
+      refuse = () => reject(Object.assign(new TunnelError("RATE_LIMITED", "slow down", 429), { retryAfterSeconds: 5 }));
     });
     opened.mockImplementation(() => refusal);
     await act(async () => {
@@ -500,12 +500,26 @@ describe("RemoteApp account tunnel resume", () => {
     });
     expect(screen.queryByTestId("remote-connection-strip")?.getAttribute("data-reason") ?? null).not.toBe("RATE_LIMITED");
 
-    // And once the grace has passed it is named, with a retry rather than a sign-in
+    // Once the grace has passed it shows only the reconnecting spinner with no button
     await act(async () => {
       await vi.advanceTimersByTimeAsync(1);
     });
-    expect(screen.getByTestId("remote-connection-strip")).toHaveAttribute("data-reason", "RATE_LIMITED");
-    expect(screen.getByTestId("remote-connection-reconnect")).toHaveAttribute("data-action", "reconnect");
+    const strip = screen.getByTestId("remote-connection-strip");
+    expect(strip).toHaveAttribute("data-reason", "RATE_LIMITED");
+    expect(strip).toHaveTextContent("Reconnecting…");
+    expect(screen.getByTestId("remote-connection-spinner")).toBeInTheDocument();
+    expect(screen.queryByTestId("remote-connection-reconnect")).toBeNull();
+
+    // And the automatic retry honours retryAfterSeconds (5s total): still waiting at 4,999 ms, fires at 5,000 ms
+    const callsAtGrace = opened.mock.calls.length;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_499);
+    });
+    expect(opened.mock.calls.length).toBe(callsAtGrace);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(opened.mock.calls.length).toBeGreaterThan(callsAtGrace);
   });
 });
 

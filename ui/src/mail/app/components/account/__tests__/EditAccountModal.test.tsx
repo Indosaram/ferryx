@@ -20,7 +20,8 @@ vi.mock("../../../api", () => ({
   probeServerCertificate: probeMock,
 }));
 
-vi.mock("../../ui/Toast", () => ({
+vi.mock("../../ui/Toast", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../ui/Toast")>()),
   useToast: () => ({ toast: toastMock }),
 }));
 

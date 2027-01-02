@@ -87,7 +87,9 @@ describe("ConversationThread", () => {
     render(
       <ConversationThread threadEmails={[C, A, B]} selectedEmailId="a" selectedDetail={selectedDetail} />,
     );
-    expect(await screen.findByRole("alert")).toHaveTextContent("server unreachable");
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("Failed to load message");
+    expect(alert).not.toHaveTextContent("server unreachable");
     await user.click(screen.getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(screen.getByTestId("body-c")).toBeInTheDocument());
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();

@@ -227,7 +227,7 @@ impl PathWatch {
 
     /// Why media must return to the tunnel at `now`, if it must; `heard` is the direct
     /// transport's authenticated datagram count.
-    fn verdict(&mut self, now: Instant, heard: u64) -> Option<&'static str> {
+    fn verdict(&mut self, now: Instant, heard: u64) -> Option<StreamPathReason> {
         while let Some(echo) = self.pending.front() {
             if now.saturating_duration_since(echo.at) < ECHO_TIMEOUT {
                 break;
@@ -237,10 +237,10 @@ impl PathWatch {
         }
         let missed = self.misses.len();
         if missed >= MAX_MISSES {
-            return Some("direct path echoes unanswered");
+            return Some(StreamPathReason::DirectEchoesUnanswered);
         }
         if missed >= QUIET_MISSES && self.misses[missed - QUIET_MISSES] == heard {
-            return Some("direct path silent");
+            return Some(StreamPathReason::DirectSilent);
         }
         let slow = self
             .tunnel
@@ -252,7 +252,7 @@ impl PathWatch {
         }
         let since = *self.slow_since.get_or_insert(now);
         (now.saturating_duration_since(since) >= SLOW_PERIOD)
-            .then_some("direct path stayed slower than the tunnel")
+            .then_some(StreamPathReason::DirectSlow)
     }
 }
 
@@ -401,6 +401,8 @@ impl ClientSession {
         if answer.candidates.is_empty() {
             tracing::info!("host offers no direct media path; staying on the tunnel");
             direct.end_attempt();
+            self.stream_path
+                .not_upgraded(StreamPathReason::DirectNotOffered);
             return Ok(());
         }
         if echo {
@@ -452,6 +454,7 @@ impl ClientSession {
         direct.host_candidates = answer.candidates.clone();
         let per_round = answer.candidates.len();
         drop(direct);
+        let session = self.clone();
         thread::Builder::new()
             .name("ferryx-rd-direct-probe".into())
             .spawn(move || {
@@ -470,8 +473,22 @@ impl ClientSession {
                         let _ = socket.recv_from(&mut buffer);
                     }
                 }
+                session.probes_unanswered(&stop);
             })?;
         Ok(())
+    }
+
+    /// Every probe was sent and the host has not switched. It still may, which `stop` and the
+    /// later switch both settle.
+    fn probes_unanswered(&self, stop: &AtomicBool) {
+        // A switch, a new attempt and the session's end all set `stop` under this lock.
+        let Ok(_direct) = self.direct_path.lock() else {
+            return;
+        };
+        if !stop.load(Ordering::SeqCst) {
+            self.stream_path
+                .not_upgraded(StreamPathReason::DirectProbeFailed);
+        }
     }
 
     /// Echoes every candidate at once while sampling the control round trip, then asks the host
@@ -549,6 +566,11 @@ impl ClientSession {
             _ => {
                 direct.end_attempt();
                 self.schedule_offer(&mut direct, Instant::now());
+                self.stream_path.not_upgraded(if best.is_some() {
+                    StreamPathReason::DirectSlow
+                } else {
+                    StreamPathReason::DirectProbeFailed
+                });
                 drop(direct);
                 tracing::info!(
                     host = ?best.map(|(index, _)| candidates[index]),
@@ -667,6 +689,7 @@ impl ClientSession {
         direct.heard = None;
         direct.watch = echo.then(|| PathWatch::new(switch.candidate_index, tunnel_rtt, now));
         self.direct_path_watched.store(true, Ordering::Release);
+        self.stream_path.upgraded();
         drop(direct);
         tracing::info!(%host, is_overlay, echo, "media moved to a direct UDP path");
         // Guarantees authenticated traffic on the new path and repairs a frame split across it.
@@ -678,7 +701,7 @@ impl ClientSession {
     fn revert_direct_path(
         &self,
         mut direct: MutexGuard<'_, DirectPathClient>,
-        reason: &'static str,
+        reason: StreamPathReason,
         now: Instant,
     ) -> Result<(), SessionError> {
         let token = direct.token;
@@ -704,6 +727,7 @@ impl ClientSession {
         } else {
             self.direct_path_watched.store(false, Ordering::Release);
         }
+        self.stream_path.not_upgraded(reason);
         drop(direct);
         if let Some(abandoned) = self
             .udp
@@ -714,7 +738,7 @@ impl ClientSession {
             abandoned.cancel.send_replace(true);
         }
         tracing::warn!(
-            reason,
+            reason = reason.as_str(),
             ?host,
             ?missed,
             ?direct_ms,
@@ -796,11 +820,7 @@ impl ClientSession {
             if authenticated == 0 && elapsed < window {
                 return Ok(());
             }
-            return self.revert_direct_path(
-                direct,
-                "direct UDP path not verified in its window",
-                now,
-            );
+            return self.revert_direct_path(direct, StreamPathReason::DirectUnverified, now);
         };
         if authenticated > heard {
             direct.heard = Some((authenticated, now));
@@ -811,7 +831,7 @@ impl ClientSession {
         {
             return Ok(());
         }
-        self.revert_direct_path(direct, "direct UDP path stalled", now)
+        self.revert_direct_path(direct, StreamPathReason::DirectStalled, now)
     }
 
     /// Sends the echo and the control probe that are due on a switched echo path, or returns
@@ -938,6 +958,64 @@ mod tests {
 
     fn verified(session: &ClientSession) -> bool {
         session.direct_path.lock().unwrap().heard.is_some()
+    }
+
+    /// The path and reason the next viewer update carries.
+    fn published(
+        viewer: &mut tokio::sync::watch::Receiver<Option<StreamPathState>>,
+    ) -> (ferryx_rd_proto::StreamPath, String) {
+        assert!(viewer.has_changed().unwrap(), "no update was published");
+        let state = viewer.borrow_and_update().clone().unwrap();
+        (state.update.path, state.update.reason)
+    }
+
+    #[test]
+    fn viewers_see_the_upgrade_from_the_relay_and_the_named_return_to_it() {
+        use ferryx_rd_proto::StreamPath;
+        let dir = tempfile::tempdir().unwrap();
+        let session = session(&dir);
+        session
+            .stream_path
+            .connected(true, crate::AbrProfile::Relay);
+        let host = loopback_host();
+        armed(&session, host.local_addr().unwrap());
+        let mut viewer = session.subscribe_stream_path();
+        assert_eq!(
+            published(&mut viewer),
+            (StreamPath::Relay, "relay tunnel".into())
+        );
+
+        let _ = session.on_direct_path_switch(switch(5));
+        assert_eq!(
+            published(&mut viewer),
+            (StreamPath::Direct, "direct upgraded".into())
+        );
+        let _ = session.check_direct_path(Instant::now() + VERIFY_WINDOW);
+        assert_eq!(
+            published(&mut viewer),
+            (StreamPath::Relay, "direct not verified".into())
+        );
+    }
+
+    #[test]
+    fn a_failed_probe_is_named_unless_the_host_switched_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = session(&dir);
+        session
+            .stream_path
+            .connected(true, crate::AbrProfile::Relay);
+        let mut viewer = session.subscribe_stream_path();
+        viewer.borrow_and_update();
+        session.probes_unanswered(&AtomicBool::new(true));
+        assert!(!viewer.has_changed().unwrap());
+        session.probes_unanswered(&AtomicBool::new(false));
+        assert_eq!(
+            published(&mut viewer),
+            (
+                ferryx_rd_proto::StreamPath::Relay,
+                "direct probe failed".into()
+            )
+        );
     }
 
     #[test]

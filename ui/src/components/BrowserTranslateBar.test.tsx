@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { PageTranslationRequest, PageTranslationSnapshot } from "../lib/browserPageTranslation";
@@ -164,7 +164,10 @@ describe("BrowserTranslateBar", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Translate" }));
     await act(async () => {});
-    expect(screen.getByTestId("browser-translate-status")).not.toHaveTextContent("engine detail");
+    const status = screen.getByTestId("browser-translate-status");
+    expect(status.querySelector(":scope > span")).toHaveTextContent("Translation stopped before the whole page was translated.");
+    expect(status.querySelector(":scope > span")).not.toHaveTextContent("engine detail");
+    expect(within(status).getByTestId("error-detail")).toHaveTextContent("engine detail");
     fireEvent.click(screen.getByRole("button", { name: "Show original" }));
     await act(async () => {});
 
@@ -198,8 +201,9 @@ describe("BrowserTranslateBar", () => {
     const { rerender } = render(<BrowserTranslateBar {...props} loading />);
     await act(async () => {});
     const status = screen.getByTestId("browser-translate-status");
-    expect(status).toHaveTextContent("Translation failed: This tab is no longer open.");
-    expect(status).not.toHaveTextContent("BROWSER_NOT_FOUND");
+    expect(status.querySelector(":scope > span")).toHaveTextContent("Translation failed: This tab is no longer open.");
+    expect(status.querySelector(":scope > span")).not.toHaveTextContent("BROWSER_NOT_FOUND");
+    expect(within(status).getByTestId("error-detail")).toHaveTextContent("BROWSER_NOT_FOUND");
 
     session.exists = true;
     rerender(<BrowserTranslateBar {...props} loading={false} />);

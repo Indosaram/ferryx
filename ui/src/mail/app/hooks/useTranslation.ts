@@ -1,7 +1,8 @@
 import { useState, useCallback, useRef } from "react";
 import { getMailItem, MAIL_TRANSLATION_CONFIG_STORAGE_KEY } from "@/lib/storageKeys";
 import * as api from "../api";
-import { mailErrorCode } from "../mail_errors";
+import { mailErrorCode, mailErrorMessage } from "../mail_errors";
+import { tr } from "../i18n/language";
 import i18next from "i18next";
 import type { TranslationConfig, TranslationProvider } from "../types";
 
@@ -130,7 +131,10 @@ export function useTranslation() {
       setState((s) => ({ ...s, translatedText: result, translatedHtml: result, isTranslating: false }));
     } catch (err) {
       if (requestId !== requestIdRef.current) return;
-      const message = err instanceof Error ? err.message : String(err);
+      const message = mailErrorMessage(
+        err,
+        tr("Couldn't translate this message.", "이 메시지를 번역하지 못했습니다."),
+      );
       setState((s) => ({ ...s, error: message, errorCode: mailErrorCode(err), isTranslating: false }));
     }
   }, [state.fromLang, state.toLang]);

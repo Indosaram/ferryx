@@ -8,10 +8,14 @@ vi.mock("../../api", () => ({
   updateDraft: vi.fn(),
 }));
 
-vi.mock("../../components/ui/Toast", () => ({
-  useToast: () => ({ toast: vi.fn() }),
-  Toaster: () => null,
-}));
+vi.mock("../../components/ui/Toast", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../components/ui/Toast")>();
+  return {
+    ...actual,
+    useToast: () => ({ toast: vi.fn() }),
+    Toaster: () => null,
+  };
+});
 
 describe("useComposeDraft regression", () => {
   beforeEach(() => {

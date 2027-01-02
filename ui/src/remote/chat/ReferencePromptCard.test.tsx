@@ -5,7 +5,7 @@
 import "@testing-library/jest-dom/vitest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { userFacingError } from "../userFacingError";
+import { userFacingError } from "../../lib/userFacingError";
 import { ReferencePromptCard, type ReferencePromptCardProps } from "./ReferencePromptCard";
 import { REFERENCE_PROMPT_STALE_MESSAGE } from "./referencePromptAnswer";
 import { referenceAnswerAttachmentStore } from "./promptAttach/referencePromptAttach";

@@ -557,8 +557,10 @@ describe("bookmarks", () => {
     render(<MahoLibraryMode store={makeStore()} defaultCategory="bookmarks" />);
 
     const alert = await screen.findByRole("alert");
-    expect(alert.textContent?.trim().length).toBeGreaterThan(0);
-    expect(alert.textContent).not.toContain("IO_ERROR");
+    const visibleText = alert.querySelector(":scope > span")?.textContent?.trim() ?? "";
+    expect(visibleText).toContain("Couldn't load bookmarks.");
+    expect(visibleText).toContain("Couldn't read or write the saved browser data.");
+    expect(visibleText).not.toContain("IO_ERROR");
     expect(screen.queryByTestId("maho-library-bookmark-recovery")).toBeNull();
   });
 });
@@ -666,8 +668,10 @@ describe("media, archive errors, async bookmark forms, and readable error text",
     fireEvent.click(screen.getByRole("menuitem", { name: "Delete" }));
     expect(setStateSpy).toHaveBeenCalled();
     const deleteAlert = screen.getByRole("alert");
-    expect(deleteAlert.textContent?.trim().length).toBeGreaterThan(0);
-    expect(deleteAlert.textContent).not.toContain("UNKNOWN_ERROR");
+    const deleteText = deleteAlert.querySelector(":scope > span")?.textContent?.trim() ?? "";
+    expect(deleteText.length).toBeGreaterThan(0);
+    expect(deleteText).not.toContain("UNKNOWN_ERROR");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("UNKNOWN_ERROR");
   });
 
   it("keeps bookmark add, folder, and edit inputs until save resolves, blocks double submit, preserves post-submit typing, and clears stale errors", async () => {
@@ -699,8 +703,10 @@ describe("media, archive errors, async bookmark forms, and readable error text",
       host.pendingBookmarkWrite = null;
     });
     const addAlert = await screen.findByRole("alert");
-    expect(addAlert.textContent?.trim().length).toBeGreaterThan(0);
-    expect(addAlert.textContent).not.toContain("UNKNOWN_ERROR");
+    const addText = addAlert.querySelector(":scope > span")?.textContent?.trim() ?? "";
+    expect(addText.length).toBeGreaterThan(0);
+    expect(addText).not.toContain("UNKNOWN_ERROR");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("UNKNOWN_ERROR");
     expect(titleInput.value).toBe("Guide");
 
     // Resubmit, type new text while in-flight, and resolve -> stale error cleared, new text preserved.
@@ -738,8 +744,10 @@ describe("media, archive errors, async bookmark forms, and readable error text",
       host.pendingBookmarkWrite = null;
     });
     const editAlert = await screen.findByRole("alert");
-    expect(editAlert.textContent?.trim().length).toBeGreaterThan(0);
-    expect(editAlert.textContent).not.toContain("BROWSER_NOT_FOUND");
+    const editText = editAlert.querySelector(":scope > span")?.textContent?.trim() ?? "";
+    expect(editText.length).toBeGreaterThan(0);
+    expect(editText).not.toContain("BROWSER_NOT_FOUND");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("BROWSER_NOT_FOUND");
     expect((screen.getByLabelText("Bookmark name") as HTMLInputElement).value).toBe("Docs v2");
 
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
@@ -755,21 +763,27 @@ describe("media, archive errors, async bookmark forms, and readable error text",
     host.nextReadErrorCode = "UNKNOWN_ERROR";
     const { unmount } = render(<MahoLibraryMode store={makeStore()} defaultCategory="bookmarks" />);
     const bmAlert = await screen.findByRole("alert");
-    expect(bmAlert.textContent?.trim().length).toBeGreaterThan(0);
-    expect(bmAlert).not.toHaveTextContent("UNKNOWN_ERROR");
+    const bmText = bmAlert.querySelector(":scope > span")?.textContent?.trim() ?? "";
+    expect(bmText).toContain("Couldn't load bookmarks.");
+    expect(bmText).toContain("Something went wrong.");
+    expect(bmText).not.toContain("UNKNOWN_ERROR");
     unmount();
 
     host.nextReadErrorCode = "BROWSER_NOT_FOUND";
     const { unmount: unmountHistory } = render(<MahoLibraryMode store={makeStore()} defaultCategory="history" />);
     const histAlert = await screen.findByRole("alert");
-    expect(histAlert.textContent?.trim().length).toBeGreaterThan(0);
-    expect(histAlert).not.toHaveTextContent("BROWSER_NOT_FOUND");
+    const histText = histAlert.querySelector(":scope > span")?.textContent?.trim() ?? "";
+    expect(histText.length).toBeGreaterThan(0);
+    expect(histText).not.toContain("BROWSER_NOT_FOUND");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("BROWSER_NOT_FOUND");
     unmountHistory();
 
     host.nextReadErrorCode = "UNKNOWN_ERROR";
     render(<MahoLibraryMode store={makeStore()} defaultCategory="downloads" />);
     const dlAlert = await screen.findByRole("alert");
-    expect(dlAlert.textContent?.trim().length).toBeGreaterThan(0);
-    expect(dlAlert).not.toHaveTextContent("UNKNOWN_ERROR");
+    const dlText = dlAlert.querySelector(":scope > span")?.textContent?.trim() ?? "";
+    expect(dlText.length).toBeGreaterThan(0);
+    expect(dlText).not.toContain("UNKNOWN_ERROR");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("UNKNOWN_ERROR");
   });
 });

@@ -2,6 +2,7 @@ import { Check, Palette } from "lucide-react";
 import { useEffect, useState } from "react";
 import { T3ThemeStoreSection } from "../../components/settings/T3ThemeStoreSection";
 import { ThemeImportDialog } from "../../components/settings/ThemeImportDialog";
+import { ErrorNote } from "../../components/ui/ErrorNote";
 import { cycleAppearanceTheme, openAppearanceSurface } from "../../lib/appearanceCommands";
 import {
   appearanceModeOf,
@@ -183,10 +184,14 @@ function AppearanceControls({ importOpen, setImportOpen }: { importOpen: boolean
         </div>
       ) : null}
       {invalidThemes.map((row, index) => (
-        <div key={index} role="alert" className="rounded-lg border border-chat-border p-3 text-sm text-chat-foreground">
-          <p>Saved appearance could not be loaded. The built-in theme remains available.</p>
-          <ul>{row.errors.map((error, errorIndex) => <li key={errorIndex}>{error.path}: {error.message}</li>)}</ul>
-        </div>
+        <ErrorNote
+          key={index}
+          error={{
+            text: "Saved appearance could not be loaded. The built-in theme remains available.",
+            detail: row.errors.map((error) => `${error.path}: ${error.message}`).join("\n") || null,
+          }}
+          className="rounded-lg border border-chat-border p-3 text-sm text-chat-foreground"
+        />
       ))}
     </div>
   );

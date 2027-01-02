@@ -283,7 +283,8 @@ describe("AddProjectDialog Local flow", () => {
       });
     });
 
-    expect(screen.getByText("'/Users/dev/not-a-repo' is not a git repository")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("That folder isn't a valid project directory.");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("'/Users/dev/not-a-repo' is not a git repository");
     expect(onClose).not.toHaveBeenCalled();
   });
 
@@ -405,7 +406,8 @@ describe("AddProjectDialog Local flow", () => {
       pickerDef.reject(new Error("Native dialog capability error"));
     });
 
-    expect(screen.getByText("Native dialog capability error")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("Couldn't open the folder picker.");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("Native dialog capability error");
     expect(screen.getByLabelText("Workspace id")).toBeInTheDocument();
     expect(screen.getByLabelText("Repository path")).toBeInTheDocument();
     expect(onClose).not.toHaveBeenCalled();
@@ -456,7 +458,8 @@ describe("AddProjectDialog Local flow", () => {
       pickerDef1.reject(new Error("Native picker initialization failure"));
     });
 
-    expect(screen.getByText("Native picker initialization failure")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("Couldn't open the folder picker.");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("Native picker initialization failure");
     consoleSpy.mockRestore();
 
     // Click Back to return to location chooser
@@ -739,7 +742,8 @@ describe("AddProjectDialog Remote flow", () => {
   it("invalidates selection on errors and enables it only after retry succeeds", async () => {
     directories.listRemoteDirectories.mockRejectedValueOnce({ code: "IO_ERROR", message: "Permission denied" });
     await act(async () => { render(<AddProjectDialog initialHostId="host-1" onClose={vi.fn()} onRegistered={vi.fn()} />); });
-    expect(screen.getByRole("alert")).toHaveTextContent("Permission denied");
+    expect(screen.getByRole("alert")).toHaveTextContent("Couldn't open that folder.");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("Permission denied");
     expect(screen.getByTestId("add-project-confirm-remote")).toBeDisabled();
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Retry" })); });
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
@@ -963,8 +967,9 @@ describe("AddProjectDialog Remote flow", () => {
     expect(refreshMock).toHaveBeenCalledOnce();
     // Must NOT call registerRemoteProject
     expect(remote.registerRemoteProject).not.toHaveBeenCalled();
-    // Must display extracted error from refresh failure
-    expect(screen.getByText("Network IPC timeout fetching hosts")).toBeInTheDocument();
+    // Must display plain error from refresh failure, with raw error only in details
+    expect(screen.getByRole("alert")).toHaveTextContent("Couldn't refresh SSH machines.");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("Network IPC timeout fetching hosts");
     expect(onClose).not.toHaveBeenCalled();
   });
 
@@ -1132,9 +1137,10 @@ describe("AddProjectDialog Remote flow", () => {
       });
     });
 
-    expect(
-      screen.getByText("Remote path validation failed: directory does not exist"),
-    ).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("That folder wasn't found.");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent(
+      "Remote path validation failed: directory does not exist",
+    );
     expect(onClose).not.toHaveBeenCalled();
   });
 
@@ -1418,7 +1424,8 @@ describe("AddWorktreeDialog agent and typed ref", () => {
       fireEvent.click(screen.getByRole("button", { name: "Create Worktree" }));
     });
 
-    expect(screen.getByText("Unknown ref does-not-exist")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("Couldn't create the worktree from that branch or ref.");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("Unknown ref does-not-exist");
     expect(onCreated).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
   });
@@ -1487,7 +1494,8 @@ describe("AddWorktreeDialog agent and typed ref", () => {
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Create Worktree" }));
     });
-    expect(screen.getByText("Invalid worktree setup command: Setup command must be a single line")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("That setup command isn't valid.");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("Invalid worktree setup command: Setup command must be a single line");
     expect(native.createWorktree).not.toHaveBeenCalled();
     expect(onCreated).not.toHaveBeenCalled();
   });
@@ -1756,7 +1764,8 @@ describe("AddWorktreeDialog GitHub issue intake", () => {
 
     await renderWithLoadedIssue();
 
-    expect(screen.getByText(/The GitHub CLI \(gh\) was not found/)).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(/GitHub CLI \(gh\) wasn't found/);
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("CLI_EXECUTABLE_NOT_FOUND");
     expect(screen.queryByLabelText("Issue preview")).toBeNull();
     expect(screen.queryByRole("button", { name: /Copy issue context/ })).toBeNull();
     expect(native.createWorktree).not.toHaveBeenCalled();

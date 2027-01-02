@@ -320,8 +320,10 @@ describe("BrowserPane shortcuts without mounted Ferryx toolbar", () => {
     fireEvent(window, new CustomEvent(browserMocks.BROWSER_SHORTCUT_EVENT, { detail: { browserId: "browser-1", action: "back" } }));
 
     const alert = await screen.findByTestId("browser-pane-alert");
-    expect(alert).toHaveTextContent("Back failed: This tab is no longer open.");
-    expect(alert).not.toHaveTextContent("BROWSER_NOT_FOUND");
+    const visible = alert.querySelector("[role='alert'] > span");
+    expect(visible).toHaveTextContent("Back failed: This tab is no longer open.");
+    expect(visible).not.toHaveTextContent("BROWSER_NOT_FOUND");
+    expect(within(alert).getByTestId("error-detail")).toHaveTextContent("BROWSER_NOT_FOUND");
 
     browserMocks.goBackBrowser.mockResolvedValueOnce(undefined);
     fireEvent(window, new CustomEvent(browserMocks.BROWSER_SHORTCUT_EVENT, { detail: { browserId: "browser-1", action: "back" } }));

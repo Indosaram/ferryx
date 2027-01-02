@@ -2208,18 +2208,56 @@ describe("SSH recovery auto-retry limit", () => {
     }
   });
 
-  it("stops dialing after the limit and stays stopped as time passes", async () => {
+  it("keeps retrying at the slow capped interval after the limit even without explicit slowProbeIntervalMs", async () => {
     const h = harness();
     try {
       await h.driveToPause();
       expect(h.retry).toHaveBeenCalledTimes(SSH_AUTO_RETRY_LIMIT);
       expect(h.pausedDispatches(true)).toBe(1);
       expect(h.dispatch).toHaveBeenCalledWith({ type: "SESSION_REMOTE_RECOVERY_PAUSED", backendSessionId: "stable", paused: true });
-      // Nothing is scheduled, so ten minutes of virtual time cannot start another flight.
-      expect(h.timers.size).toBe(0);
-      h.advance(10 * 60_000);
-      expect(h.retry).toHaveBeenCalledTimes(SSH_AUTO_RETRY_LIMIT);
+      // Slow background probe is always scheduled at SSH_PAUSED_PROBE_INTERVAL_MS and keeps retrying forever.
+      expect(h.timers.size).toBe(1);
+      for (let probe = 1; probe <= 3; probe++) {
+        const dialed = h.retries.next(count => count === SSH_AUTO_RETRY_LIMIT + probe, `default slow probe ${probe}`);
+        h.advance(SSH_PAUSED_PROBE_INTERVAL_MS);
+        await dialed;
+        await vi.waitFor(() => expect(h.timers.size).toBe(1));
+      }
+      expect(h.retry).toHaveBeenCalledTimes(SSH_AUTO_RETRY_LIMIT + 3);
       expect(h.pausedDispatches(true)).toBe(1);
+      expect(h.pausedDispatches(false)).toBe(0);
+      expect(h.dispatch.mock.calls.some(([action]) => action.type === "REMOTE_SESSION_GONE" || action.type === "REBIND_SESSION_BACKEND")).toBe(false);
+    } finally {
+      h.recovery.stop();
+    }
+  });
+
+  it("stops slow probing when a login-refused authentication failure occurs", async () => {
+    let authRejected = false;
+    const h = harness(async () => authRejected
+      ? {
+          type: "remoteSessionDetailsOk",
+          details: { ...parked(100).details!, failure: { kind: "authentication", message: "SSH key rejected" } },
+          legacyDirectSsh: false,
+        }
+      : parked(100));
+    try {
+      await h.driveToPause();
+      expect(h.timers.size).toBe(1);
+      authRejected = true;
+      h.advance(SSH_PAUSED_PROBE_INTERVAL_MS);
+      await vi.waitFor(() => expect(h.dispatch).toHaveBeenCalledWith(expect.objectContaining({
+        type: "SESSION_REMOTE_STATUS",
+        status: expect.objectContaining({
+          sessionId: "stable",
+          state: "disconnected",
+          failure: { kind: "authentication", message: "SSH key rejected" },
+        }),
+      })));
+      expect(h.timers.size).toBe(0);
+      const retriesBefore = h.retry.mock.calls.length;
+      h.advance(10 * SSH_PAUSED_PROBE_INTERVAL_MS);
+      expect(h.retry).toHaveBeenCalledTimes(retriesBefore);
     } finally {
       h.recovery.stop();
     }
@@ -2234,7 +2272,7 @@ describe("SSH recovery auto-retry limit", () => {
       expect(h.retry).toHaveBeenCalledTimes(SSH_AUTO_RETRY_LIMIT);
       expect(h.pausedDispatches(false)).toBe(0);
       expect(h.dispatch.mock.calls.length).toBe(dispatched);
-      expect(h.timers.size).toBe(0);
+      expect(h.timers.size).toBe(1);
     } finally {
       h.recovery.stop();
     }

@@ -38,6 +38,11 @@ impl RdGatewayAuth for RemoteGatewayState {
     fn lookup_direct_datagram_peer(&self, peer_addr: &SocketAddr) -> Option<DirectDatagramPeer> {
         self.direct_datagram_peers.lookup(peer_addr)
     }
+
+    fn relayed_device_key(&self, peer_addr: &SocketAddr) -> Option<[u8; 32]> {
+        let gateway = super::direct_api::local_gateway_addr(self)?;
+        self.attach_peers.relayed_device_key(*peer_addr, gateway)
+    }
 }
 
 /// The remote desktop gateway routes, merged into the daemon gateway router.

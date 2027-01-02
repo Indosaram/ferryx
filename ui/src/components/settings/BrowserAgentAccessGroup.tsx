@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
 
-import { extractBrowserErrorCode } from "../../lib/browserTauri";
 import {
   describeGrantTarget,
   describeScopes,
@@ -11,19 +10,23 @@ import {
   setBrowserAgentSettings,
   type BrowserAgentOverview,
 } from "../../lib/browserAgent";
+import { plainError, type PlainError } from "../../lib/userFacingError";
+import { ErrorNote } from "../ui/ErrorNote";
 import { Switch } from "../ui/switch";
-import { AlertText, MicroButton, SettingRow, SettingsGroup } from "./primitives";
+import { MicroButton, SettingRow, SettingsGroup } from "./primitives";
 import { BrowserMcpRegistrationSection } from "./BrowserMcpRegistrationSection";
 
 /** Settings > Browser > Agent access: paired controllers, their site grants, and revocation. */
 export function BrowserAgentAccessGroup() {
   const [overview, setOverview] = useState<BrowserAgentOverview | null>(null);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
 
   const refresh = useCallback(
     () =>
-      getBrowserAgentOverview().then(setOverview, (failure: unknown) => setError(extractBrowserErrorCode(failure))),
+      getBrowserAgentOverview().then(setOverview, (failure: unknown) =>
+        setError(plainError(failure, "Couldn't load agent access settings.")),
+      ),
     [],
   );
 
@@ -35,11 +38,11 @@ export function BrowserAgentAccessGroup() {
     };
   }, [refresh]);
 
-  const run = (action: () => Promise<unknown>) => {
+  const run = (action: () => Promise<unknown>, lead: string) => {
     setBusy(true);
     setError(null);
     void action()
-      .then(refresh, (failure: unknown) => setError(extractBrowserErrorCode(failure)))
+      .then(refresh, (failure: unknown) => setError(plainError(failure, lead)))
       .finally(() => setBusy(false));
   };
 
@@ -54,7 +57,12 @@ export function BrowserAgentAccessGroup() {
           aria-label="Require paired agents"
           checked={overview?.settings.requirePairing ?? true}
           disabled={busy || overview === null}
-          onCheckedChange={(checked) => run(() => setBrowserAgentSettings({ requirePairing: checked }))}
+          onCheckedChange={(checked) =>
+            run(
+              () => setBrowserAgentSettings({ requirePairing: checked }),
+              "Couldn't update agent pairing setting.",
+            )
+          }
         />
       </SettingRow>
       {controllers.length === 0 ? (
@@ -70,7 +78,12 @@ export function BrowserAgentAccessGroup() {
                 type="button"
                 variant="outline"
                 disabled={busy}
-                onClick={() => run(() => revokeBrowserAgent(controller.id))}
+                onClick={() =>
+                  run(
+                    () => revokeBrowserAgent(controller.id),
+                    "Couldn't remove that agent.",
+                  )
+                }
                 aria-label={`Remove ${controller.label}`}
               >
                 Remove
@@ -89,8 +102,7 @@ export function BrowserAgentAccessGroup() {
                       data-testid="browser-agent-grant"
                       data-risk={risk}
                       className={`flex items-center justify-between gap-2 text-[13px] ${
-                        risk === "evalAll" ? "rounded border border-destructive bg-destructive/10 px-1.5 py-1" : ""
-                      }`}
+                        risk === "evalAll" ? "rounded border border-destructive bg-destructive/10 px-1.5 py-1" : ""}`}
                     >
                       <span className="min-w-0 break-words" title={grant.origin}>
                         {grant.breadth === "allSites" ? (
@@ -115,7 +127,12 @@ export function BrowserAgentAccessGroup() {
                         type="button"
                         variant="ghost"
                         disabled={busy}
-                        onClick={() => run(() => revokeBrowserAgent(controller.id, grant.origin))}
+                        onClick={() =>
+                          run(
+                            () => revokeBrowserAgent(controller.id, grant.origin),
+                            "Couldn't revoke site access.",
+                          )
+                        }
                         aria-label={`Revoke ${target} for ${controller.label}`}
                       >
                         Revoke access
@@ -129,9 +146,7 @@ export function BrowserAgentAccessGroup() {
         ))
       )}
       {error ? (
-        <AlertText className="px-3 pb-2">
-          {error}
-        </AlertText>
+        <ErrorNote error={error} className="px-3 pb-2 text-[13px]" />
       ) : null}
       <BrowserMcpRegistrationSection />
     </SettingsGroup>

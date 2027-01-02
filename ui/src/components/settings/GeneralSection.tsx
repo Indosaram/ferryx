@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
 import {
-  AlertTriangle,
   CheckCircle2,
   Download,
   MonitorCog,
@@ -47,12 +46,13 @@ import { classifyNavigatorPlatform } from "../../lib/platform";
 import { saveAdvancedFeatures, useAdvancedFeatures } from "../../lib/advancedFeatures";
 import { applyStarNagEnabled } from "../../lib/starNag";
 import type { CliLauncherStatus } from "../../lib/types";
+import { plainError, type PlainError } from "../../lib/userFacingError";
 
 import { SettingRow, SettingsGroup, SettingsHeading } from "./primitives";
-import { Alert, AlertDescription } from "../ui/alert";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
+import { ErrorNote } from "../ui/ErrorNote";
 import { Progress } from "../ui/progress";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
@@ -78,7 +78,7 @@ function updateStatusMessage(status: UpdateStatus): string {
     case "downloaded":
       return `Version ${status.version} is ready to install.`;
     case "error":
-      return `Update failed: ${status.error}`;
+      return "Couldn't complete the update.";
     case "idle":
       return "Ferryx is up to date.";
   }
@@ -215,21 +215,29 @@ export function SoftwareUpdateCard() {
           />
         </SettingRow>
       </div>
-      <p
+      <div
         data-testid="settings-update-status"
         aria-live="polite"
-        className={`mt-2 text-[13px] leading-5 ${statusClassName}`}
+        className={`mt-2 text-[13px] leading-5 ${status.state === "error" ? "" : statusClassName}`}
       >
-        {isReadyToRestart ? <CheckCircle2 className="size-3.5 shrink-0" /> : null}
-        <span>{updateStatusMessage(status)}</span>
-      </p>
+        {status.state === "error" ? (
+          <ErrorNote
+            error={plainError(status.error, "Couldn't complete the update.")}
+            className="text-[13px] leading-5"
+          />
+        ) : (
+          <p>
+            {isReadyToRestart ? <CheckCircle2 className="size-3.5 shrink-0" /> : null}
+            <span>{updateStatusMessage(status)}</span>
+          </p>
+        )}
+      </div>
       {status.state === "downloading" || isReadyToRestart ? (
         <Progress
           value={percent}
           aria-label="Update download progress"
           className={`mt-2 h-1.5 w-full bg-accent ${
-            isReadyToRestart ? "[&>div]:bg-status-success" : "[&>div]:bg-foreground"
-          }`}
+            isReadyToRestart ? "[&>div]:bg-status-success" : "[&>div]:bg-foreground"}`}
         />
       ) : null}
       <div className="mt-3 flex flex-wrap items-center gap-2">
@@ -267,8 +275,7 @@ export function SoftwareUpdateCard() {
             className={`no-drag flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-[13px] font-medium transition-colors ${
               isActionable
                 ? "bg-primary text-primary-foreground hover:bg-primary/90 shadow-sm"
-                : "border border-border text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50"
-            }`}
+                : "border border-border text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-50"}`}
           >
             <RotateCcw className="size-3" />
             {isAvailable && status.lastFailure ? "Retry Install and Relaunch" : "Install and Relaunch"}
@@ -292,32 +299,23 @@ export function SoftwareUpdateCard() {
   );
 }
 
-function extractErrorMessage(err: unknown, fallback: string): string {
-  if (err instanceof Error && err.message) return err.message;
-  if (
-    typeof err === "object" &&
-    err !== null &&
-    "message" in err &&
-    typeof (err as { message?: unknown }).message === "string" &&
-    (err as { message: string }).message.trim().length > 0
-  ) {
-    return (err as { message: string }).message;
-  }
-  return fallback;
-}
-
 export function CliLauncherCard() {
   const [status, setStatus] = useState<CliLauncherStatus | null>(null);
   const [loading, setLoading] = useState(true);
   const [installing, setInstalling] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
 
   const refreshStatus = useCallback(async () => {
     try {
       setError(null);
       setStatus(await getCliLauncherStatus());
     } catch (err) {
-      setError(extractErrorMessage(err, "Failed to retrieve CLI launcher status"));
+      setError(
+        plainError(
+          err,
+          "Couldn't check the Ferryx CLI status.",
+        ),
+      );
     } finally {
       setLoading(false);
     }
@@ -333,7 +331,12 @@ export function CliLauncherCard() {
     try {
       setStatus(await installCliLauncher());
     } catch (err) {
-      setError(extractErrorMessage(err, "Failed to install CLI launcher"));
+      setError(
+        plainError(
+          err,
+          "Couldn't install the Ferryx CLI.",
+        ),
+      );
     } finally {
       setInstalling(false);
     }
@@ -354,13 +357,10 @@ export function CliLauncherCard() {
       ) : null}
 
       {error ? (
-        <Alert
-          variant="destructive"
-          className="mt-3 flex items-start gap-2 rounded-md border border-destructive/20 bg-destructive/10 p-2.5 text-[13px] text-destructive [&>svg]:static [&>svg~*]:pl-0"
-        >
-          <AlertTriangle className="mt-0.5 size-3.5 shrink-0" />
-          <AlertDescription className="text-[13px] leading-normal">{error}</AlertDescription>
-        </Alert>
+        <ErrorNote
+          error={error}
+          className="mt-3 rounded-md border border-destructive/20 bg-destructive/10 p-2.5 text-[13px]"
+        />
       ) : null}
 
       <div className="mt-3 flex flex-col gap-2 border-t border-border pt-3 sm:flex-row sm:items-center sm:justify-between">
@@ -424,7 +424,7 @@ export function GeneralSection() {
   const advancedFeatures = useAdvancedFeatures();
   const [supervisor, setSupervisor] = useState<DaemonSupervisorStatus | null>(null);
   const [supervisorBusy, setSupervisorBusy] = useState(false);
-  const [supervisorError, setSupervisorError] = useState<string | null>(null);
+  const [supervisorError, setSupervisorError] = useState<PlainError | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -454,11 +454,12 @@ export function GeneralSection() {
       setSupervisor(await setDaemonSupervisor(enabled));
     } catch (err) {
       setSupervisor(previous);
-      const message =
-        typeof err === "object" && err !== null && "message" in err && typeof err.message === "string"
-          ? err.message
-          : "Failed to update background service setting";
-      setSupervisorError(message);
+      setSupervisorError(
+        plainError(
+          err,
+          "Couldn't update the background service setting.",
+        ),
+      );
     } finally {
       setSupervisorBusy(false);
     }
@@ -590,9 +591,7 @@ export function GeneralSection() {
                   Let the operating system restart the Ferryx background service if it stops, so
                   terminal sessions come back without opening the app.
                   {supervisorError ? (
-                    <span role="alert" className="mt-1 block text-destructive">
-                      {supervisorError}
-                    </span>
+                    <ErrorNote error={supervisorError} className="mt-1 text-[13px]" />
                   ) : null}
                 </>
               }

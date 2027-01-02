@@ -32,7 +32,7 @@ import {
 } from "../lib/directPathUpgrade";
 import { getMigratedItem, getOrCreateInstallationId } from "../lib/storageKeys";
 import { suggestDeviceName } from "./deviceIdentity";
-import { HOST_UNKNOWN, isHostUnknownError } from "./userFacingError";
+import { HOST_UNKNOWN, isHostUnknownError } from "../lib/userFacingError";
 import {
   clearRemoteAuthToken,
   getRemoteAuthToken,

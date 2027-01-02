@@ -101,7 +101,12 @@ describe("VoiceSection", () => {
       fireEvent.submit(field.closest("form") as HTMLFormElement);
     });
 
-    await waitFor(() => expect(screen.getByRole("alert").textContent).toBe("the hub env file is not writable"));
+    await waitFor(() => {
+      const alert = screen.getByRole("alert");
+      expect(alert.querySelector("span")?.textContent).toContain("Couldn't save the speech API key.");
+      expect(alert.querySelector("span")?.textContent).not.toContain("the hub env file is not writable");
+      expect(screen.getByTestId("error-detail").textContent).toContain("the hub env file is not writable");
+    });
     expect(screen.queryByText("Saved")).toBeNull();
   });
 

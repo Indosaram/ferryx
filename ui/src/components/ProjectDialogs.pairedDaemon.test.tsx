@@ -177,7 +177,7 @@ it("routes an online paired machine opened via SSH initialTarget straight to pai
       />,
     );
   });
-  expect(screen.getByRole("dialog", { name: "Add Paired Daemon Project" })).toBeInTheDocument();
+  expect(screen.getByRole("dialog", { name: "Add Project from Computer" })).toBeInTheDocument();
   expect(screen.getByRole("combobox", { name: "Paired machine" })).toHaveTextContent(hosts[0].name);
 });
 
@@ -200,7 +200,7 @@ it("routes an offline paired machine to pairedDaemon form without falling back t
       />,
     );
   });
-  expect(screen.getByRole("dialog", { name: "Add Paired Daemon Project" })).toBeInTheDocument();
+  expect(screen.getByRole("dialog", { name: "Add Project from Computer" })).toBeInTheDocument();
   expect(screen.getByRole("alert")).toBeInTheDocument();
   expect(screen.getByTestId("add-project-confirm-paired")).toBeDisabled();
   expect(screen.queryByTestId("remote-host-select")).not.toBeInTheDocument();
@@ -233,7 +233,7 @@ it("handles a paired machine with undefined generation cleanly without false cre
       />,
     );
   });
-  expect(screen.getByRole("dialog", { name: "Add Paired Daemon Project" })).toBeInTheDocument();
+  expect(screen.getByRole("dialog", { name: "Add Project from Computer" })).toBeInTheDocument();
   // The desktop store marks a host without a generation as not yet paired, so the form reports
   // the pairing state rather than a credential change.
   const alert = screen.getByRole("alert");

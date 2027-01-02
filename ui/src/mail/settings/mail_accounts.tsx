@@ -26,6 +26,10 @@ import {
 } from 'lucide-react';
 
 import {Alert, AlertDescription} from '../common/ui/alert';
+import {ErrorNote} from '../../components/ui/ErrorNote';
+import {errorDetail, type PlainError} from '../../lib/userFacingError';
+import {mailPlainError} from '../app/mail_errors';
+import {tr} from '../app/i18n/language';
 import {Button} from '../common/ui/button';
 import {Input} from '../common/ui/input';
 import {Select, SelectContent, SelectItem, SelectTrigger, SelectValue} from '../common/ui/select';
@@ -85,7 +89,10 @@ function parsePort(text: string): number | null {
 function guessSmtpHost(imapHost: string): string {
   return imapHost.replace(/^(imap|pop|pop3)\./, 'smtp.');
 }
-type Feedback = {readonly kind: 'error' | 'success'; readonly message: string} | null;
+type Feedback =
+  | {readonly kind: 'error'; readonly error: PlainError | string}
+  | {readonly kind: 'success'; readonly message: string}
+  | null;
 
 
 const ADD_OPTIONS = [
@@ -223,13 +230,17 @@ export function MailAccountsPane(
 
   useEffect(() => {
     loadAccountDisplay().catch((error: unknown) => {
-      if (mountedRef.current) setFeedback({kind: 'error', message: t('mailSettings.accounts.colorsLoadFailed', {error: String(error)})});
+      if (mountedRef.current) {
+        setFeedback({kind: 'error', error: mailPlainError(error, tr("Couldn't load account colors.", '계정 색상을 불러오지 못했습니다.'))});
+      }
     });
-  }, [t]);
+  }, []);
 
   const runDisplayChange = (change: Promise<void>) => {
     change.catch((error: unknown) => {
-      if (mountedRef.current) setFeedback({kind: 'error', message: t('mailSettings.accounts.displaySaveFailed', {error: String(error)})});
+      if (mountedRef.current) {
+        setFeedback({kind: 'error', error: mailPlainError(error, tr("Couldn't save account display settings.", '계정 표시 설정을 저장하지 못했습니다.'))});
+      }
     });
   };
 
@@ -340,13 +351,14 @@ export function MailAccountsPane(
     try {
       const {ok, error} = await handler.mailDeleteAccount(account.id);
       if (!ok) {
-        setFeedback({kind: 'error', message: t(mailSettingsFailureKey(error, 'mailSettings.accounts.removeFailed'))});
+        const text = t(mailSettingsFailureKey(error, 'mailSettings.accounts.removeFailed'));
+        setFeedback({kind: 'error', error: error ? {text, detail: errorDetail(error)} : text});
         return;
       }
       setFeedback({kind: 'success', message: t('mailSettings.accounts.removed', {email: account.email})});
       await loadAccounts();
-    } catch {
-      setFeedback({kind: 'error', message: t('mailSettings.accounts.removeFailed')});
+    } catch (err) {
+      setFeedback({kind: 'error', error: mailPlainError(err, t('mailSettings.accounts.removeFailed'))});
     } finally {
       setBusy(false);
     }
@@ -356,13 +368,14 @@ export function MailAccountsPane(
     try {
       const {ok, error} = await handler.mailReconnectAccount(account.id);
       if (!ok) {
-        setFeedback({kind: 'error', message: t(mailSettingsFailureKey(error, 'mailSettings.accounts.reconnectFailed'))});
+        const text = t(mailSettingsFailureKey(error, 'mailSettings.accounts.reconnectFailed'));
+        setFeedback({kind: 'error', error: error ? {text, detail: errorDetail(error)} : text});
         return;
       }
       setFeedback({kind: 'success', message: t('mailSettings.accounts.reconnecting', {email: account.email})});
       await loadAccounts();
-    } catch {
-      setFeedback({kind: 'error', message: t('mailSettings.accounts.reconnectFailed')});
+    } catch (err) {
+      setFeedback({kind: 'error', error: mailPlainError(err, t('mailSettings.accounts.reconnectFailed'))});
     }
   };
 
@@ -375,12 +388,13 @@ export function MailAccountsPane(
     try {
       const {ok, resultJson, error} = await handler.mailBeginOAuth(provider);
       if (!ok) {
-        setFeedback({kind: 'error', message: localizedOAuthError(error?.code) ?? t('mailSettings.accounts.oauthUnavailable')});
+        const text = localizedOAuthError(error?.code) ?? t('mailSettings.accounts.oauthUnavailable');
+        setFeedback({kind: 'error', error: error ? {text, detail: errorDetail(error)} : text});
         return;
       }
       const oauthStart = parseOAuthStartResponse(resultJson);
       if (oauthStart === null) {
-        setFeedback({kind: 'error', message: t('mailSettings.accounts.invalidAuthLink')});
+        setFeedback({kind: 'error', error: t('mailSettings.accounts.invalidAuthLink')});
         return;
       }
       if (attempt !== oauthAttempt.current || !mountedRef.current) {
@@ -390,8 +404,8 @@ export function MailAccountsPane(
       activeOAuthState.current = oauthStart.state;
       if (oauthStart.authUrl) window.open(oauthStart.authUrl, '_blank', 'noopener,noreferrer');
       setView('oauth');
-    } catch {
-      setFeedback({kind: 'error', message: t('mailSettings.accounts.oauthUnavailable')});
+    } catch (err) {
+      setFeedback({kind: 'error', error: mailPlainError(err, t('mailSettings.accounts.oauthUnavailable'))});
     } finally {
       setBusy(false);
     }
@@ -432,14 +446,14 @@ export function MailAccountsPane(
     const username = email.trim();
     const host = imapHost.trim();
     if (!username || !password || !host) {
-      setFeedback({kind: 'error', message: t('mailSettings.accounts.imapRequired')});
+      setFeedback({kind: 'error', error: t('mailSettings.accounts.imapRequired')});
       return;
     }
     const imapPortNumber = parsePort(imapPort);
     const smtpPortNumber = parsePort(smtpPort);
     if (imapPortNumber === null || smtpPortNumber === null) {
       setShowAdvanced(true);
-      setFeedback({kind: 'error', message: t('account.portRange')});
+      setFeedback({kind: 'error', error: t('account.portRange')});
       return;
     }
     setBusy(true);
@@ -454,13 +468,15 @@ export function MailAccountsPane(
       }));
       if (!probe.ok) {
         if (trust.noteFailure(`${probe.error?.code ?? ''} ${probe.resultJson}`)) return;
-        setFeedback({kind: 'error', message: t(mailSettingsFailureKey(probe.error, 'mailSettings.accounts.imapConnectFailed'))});
+        const text = t(mailSettingsFailureKey(probe.error, 'mailSettings.accounts.imapConnectFailed'));
+        setFeedback({kind: 'error', error: probe.error ? {text, detail: errorDetail(probe.error)} : text});
         return;
       }
       const {ok, error} = await handler.mailAddAccount(requestJson);
       if (!ok) {
         if (trust.noteFailure(error?.code ?? '')) return;
-        setFeedback({kind: 'error', message: t(mailSettingsFailureKey(error, 'mailSettings.accounts.addFailed'))});
+        const text = t(mailSettingsFailureKey(error, 'mailSettings.accounts.addFailed'));
+        setFeedback({kind: 'error', error: error ? {text, detail: errorDetail(error)} : text});
         return;
       }
       setEmail('');
@@ -469,8 +485,8 @@ export function MailAccountsPane(
       setFeedback({kind: 'success', message: t('mailSettings.accounts.added')});
       setView('list');
       await loadAccounts();
-    } catch {
-      setFeedback({kind: 'error', message: t('mailSettings.accounts.connectOrAddFailed')});
+    } catch (err) {
+      setFeedback({kind: 'error', error: mailPlainError(err, t('mailSettings.accounts.connectOrAddFailed'))});
     } finally {
       setBusy(false);
     }
@@ -480,9 +496,15 @@ export function MailAccountsPane(
     <PaneShell pane={pane}>
       <div data-mail-settings-state={modelState.status}>
       {feedback ? (
-        <Alert className="mb-6" variant={feedback.kind === 'error' ? 'destructive' : 'success'}>
-          <AlertDescription>{feedback.message}</AlertDescription>
-        </Alert>
+        feedback.kind === 'error' ? (
+          <div className="mb-6 rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive">
+            <ErrorNote error={feedback.error} className="text-sm text-destructive" />
+          </div>
+        ) : (
+          <Alert className="mb-6" variant="success">
+            <AlertDescription>{feedback.message}</AlertDescription>
+          </Alert>
+        )
       ) : null}
 
       <SectionCard

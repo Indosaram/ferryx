@@ -5,13 +5,14 @@ import { Calendar, MapPin, Plus, RefreshCw } from "lucide-react";
 import { Button } from "../ui/Button";
 import { Badge } from "../ui/Badge";
 import { Skeleton } from "../ui/Skeleton";
-import { useToast } from "../ui/Toast";
+import { errorToastMessage, useToast } from "../ui/Toast";
 import { EmptyState } from "../common/EmptyState";
 import * as api from "../../api";
 import type { AccountSummary, CalendarEvent } from "../../types";
 import { mailIntlLocale } from "../ui/utils";
 import { parseAllDayDate } from "../../utils/calendarDate";
 import { mailErrorMessage } from "../../mail_errors";
+import { tr } from "../../i18n/language";
 
 interface CalendarEventListProps {
   accountId: string;
@@ -139,11 +140,11 @@ export function CalendarEventList({ accountId, provider, accounts, onSelectEvent
       setEvents(sorted);
       setLoadError(null);
     } catch (err) {
-      setLoadError(mailErrorMessage(err, t("common.error")));
+      setLoadError(mailErrorMessage(err, tr("Couldn't load calendar events.", "캘린더 일정을 불러오지 못했습니다.")));
     } finally {
       setLoading(false);
     }
-  }, [effectiveAccountId, t]);
+  }, [effectiveAccountId]);
 
   useEffect(() => {
     fetchEvents();
@@ -177,8 +178,7 @@ export function CalendarEventList({ accountId, provider, accounts, onSelectEvent
           if (result.reauthorize_required) needsReauth = true;
           else total += result.events_upserted + result.events_deleted;
         } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          toast("error", t("calendar.refreshError", { error: message }));
+          toast("error", errorToastMessage(err, tr("Couldn't sync the calendar.", "캘린더를 동기화하지 못했습니다.")));
         }
       }
       if (needsReauth) {

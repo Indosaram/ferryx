@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Loader2 } from "lucide-react";
 
-import type { ResolvedAgent } from "../../lib/agentsSettings";
 import { getSupervisorSnapshot, subscribeSupervisorSnapshot } from "../../lib/supervisor";
 import { createSupervisorChatClient, desktopChatTransport, type SupervisorChatClient } from "../../lib/supervisorChat";
+import { isSupervisorConnectionFailure, useReconnectRetry } from "../../lib/supervisorConnection";
 import {
   actionFor,
   adoptAll,
@@ -16,9 +16,12 @@ import {
   type SetupProject,
   type SetupStatus,
 } from "../../lib/supervisorSetup";
-import { MEMORY_IMPORT_LABEL } from "../supervisor/SupervisorSetupBanner";
+import { errorDetail, type PlainError } from "../../lib/userFacingError";
+import { memoryImportLabel } from "../supervisor/SupervisorSetupBanner";
 import { SetupChecklist } from "../supervisor/SetupChecklist";
+import { SupervisorReconnecting } from "../supervisorPanel/SupervisorReconnecting";
 import { Button } from "../ui/button";
+import { ErrorNote } from "../ui/ErrorNote";
 import { HarnessSetup, useHarnessSetup } from "./HarnessSetup";
 import { WizardRowList, WizardStatus } from "./WizardPrimitives";
 
@@ -27,53 +30,61 @@ export type SupervisorStepProps = {
   projects: readonly SetupProject[];
   /** Called once a harness is registered or setup reports the supervisor running on its own. */
   onReady: () => void;
-  /** This machine's agent CLIs; on a standby they say whether it could take over the lease. */
-  localAgents?: readonly ResolvedAgent[];
   /** The chat client harness discovery and registration go through; the desktop's by default. */
   chat?: SupervisorChatClient;
 };
 
-type Notice = { tone: "error" | "info"; text: string };
+type SetupLoad = "loading" | "reconnecting" | "unavailable";
+type Notice = { tone: "error"; error: PlainError } | { tone: "info"; text: string };
 
 /**
- * Optional setup step: pick the agent CLI (BYO harness) the supervisor runs turns with, see whether
- * its API key is set in this machine's shell and which machine holds the lease; then, while the
- * daemon still reports legacy setup steps, turn the bundled supervisor on, map projects, and
- * (opt-in) learn from the person's own recent session turns. It follows the live snapshot until
- * the supervisor is ready or blocked; there is no open-ended spinner, only the current step.
- * Nothing here takes a key: keys stay in the shell of each machine.
+ * Optional setup step: pick the agent CLI (BYO harness) the supervisor runs turns with and see
+ * whether its API key is set in this machine's shell; then, while the background service still
+ * reports legacy setup steps, turn the bundled supervisor on, map projects, and (opt-in) learn
+ * from the person's own recent session turns. It follows the live snapshot until the supervisor
+ * is ready or blocked. Nothing here takes a key: keys stay in the shell of each machine.
  */
-export function SupervisorStep({ projects, onReady, localAgents, chat }: SupervisorStepProps): JSX.Element {
+export function SupervisorStep({ projects, onReady, chat }: SupervisorStepProps): JSX.Element {
   const snapshot = useSyncExternalStore(subscribeSupervisorSnapshot, getSupervisorSnapshot, getSupervisorSnapshot);
   const client = useMemo(() => chat ?? createSupervisorChatClient(desktopChatTransport()), [chat]);
   const harnessSetup = useHarnessSetup(client);
   const harnessRegistered = (harnessSetup.harnesses ?? []).some((harness) => harness.enabled);
   const [fetched, setFetched] = useState<SetupStatus | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadState, setLoadState] = useState<SetupLoad>("loading");
   const [importMemory, setImportMemory] = useState(false);
   const [selected, setSelected] = useState<ReadonlySet<string>>(() => new Set(projects.map((project) => project.path)));
   const [running, setRunning] = useState(false);
   const [started, setStarted] = useState(false);
   const [adopting, setAdopting] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
+  const mountedRef = useRef(true);
   const onReadyRef = useRef(onReady);
   onReadyRef.current = onReady;
   const reported = useRef(false);
 
-  useEffect(() => {
-    let live = true;
-    void getSetupStatus().then((result) => {
-      if (!live) return;
-      if (result.kind === "ok") setFetched(result.status);
-      else setLoadError(`${result.code}: ${result.message}`);
-    });
-    return () => {
-      live = false;
-    };
+  const readSetup = useCallback(async () => {
+    const result = await getSetupStatus();
+    if (!mountedRef.current) return;
+    if (result.kind === "ok") {
+      setFetched(result.status);
+    } else if (isSupervisorConnectionFailure(result)) {
+      setLoadState("reconnecting");
+    } else {
+      setLoadState("unavailable");
+    }
   }, []);
 
-  // The snapshot follows every change the daemon announces; the first read covers older feeds.
+  useEffect(() => {
+    mountedRef.current = true;
+    void readSetup();
+    return () => {
+      mountedRef.current = false;
+    };
+  }, [readSetup]);
+
+  // The snapshot follows every change the background service announces; the first read covers older feeds.
   const status = snapshot.setup ?? fetched;
+  useReconnectRetry(loadState === "reconnecting" && !status, readSetup);
   const state = readiness(status);
   const finished = setupFinished(status);
 
@@ -83,9 +94,7 @@ export function SupervisorStep({ projects, onReady, localAgents, chat }: Supervi
     onReadyRef.current();
   }, [finished, harnessRegistered]);
 
-  const harness = (
-    <HarnessSetup setup={harnessSetup} role={snapshot.hub.role} holderLabel={snapshot.hub.holderLabel} localAgents={localAgents} />
-  );
+  const harness = <HarnessSetup setup={harnessSetup} />;
 
   const turnOn = async () => {
     setRunning(true);
@@ -97,7 +106,7 @@ export function SupervisorStep({ projects, onReady, localAgents, chat }: Supervi
       setFetched(result.status);
       setStarted(true);
     } else {
-      setNotice({ tone: "error", text: setupErrorText(result) });
+      setNotice({ tone: "error", error: { text: setupErrorText(result), detail: errorDetail(result) } });
     }
   };
 
@@ -106,7 +115,11 @@ export function SupervisorStep({ projects, onReady, localAgents, chat }: Supervi
     setNotice(null);
     const result = await adoptAll();
     setAdopting(false);
-    setNotice(result.kind === "ok" ? { tone: "info", text: adoptSummary(result) } : { tone: "error", text: setupErrorText(result) });
+    setNotice(
+      result.kind === "ok"
+        ? { tone: "info", text: adoptSummary(result) }
+        : { tone: "error", error: { text: setupErrorText(result), detail: errorDetail(result) } },
+    );
   };
 
   if (!status) {
@@ -114,12 +127,18 @@ export function SupervisorStep({ projects, onReady, localAgents, chat }: Supervi
       <div className="space-y-4">
         {harness}
         <div data-testid="onboarding-supervisor-unknown" className="space-y-2">
-          <p className="text-[12px] text-muted-foreground">
-            {loadError
-              ? "This version of the background service does not report supervisor setup yet. You can set it up later from the Supervisor panel."
-              : "Checking the supervisor..."}
-          </p>
-          {loadError ? <p className="font-mono text-[11px] text-muted-foreground">{loadError}</p> : null}
+          {loadState === "reconnecting" ? (
+            <SupervisorReconnecting />
+          ) : loadState === "unavailable" ? (
+            <p className="text-[12px] text-muted-foreground">
+              This version of the background service does not report supervisor setup yet. You can set it up later from the Supervisor panel.
+            </p>
+          ) : (
+            <p className="flex items-center gap-2 text-[12px] text-muted-foreground">
+              <Loader2 aria-hidden="true" className="size-3.5 animate-spin motion-reduce:animate-none" />
+              Checking the supervisor...
+            </p>
+          )}
         </div>
       </div>
     );
@@ -142,8 +161,7 @@ export function SupervisorStep({ projects, onReady, localAgents, chat }: Supervi
   return (
     <div data-testid="onboarding-supervisor" data-kind={status.nextAction} data-readiness={state} className="space-y-4">
       <p className="text-[13px] leading-relaxed text-foreground">
-        The supervisor takes requests from you (here, on your phone, or in a connected messenger), runs them in your projects, and asks you
-        when something needs a decision. It never types while you do.
+        The supervisor takes requests from you (here, on your phone, or in a connected messenger), runs them in your projects, and asks you when something needs a decision. It never types while you do.
       </p>
 
       {harness}
@@ -187,7 +205,7 @@ export function SupervisorStep({ projects, onReady, localAgents, chat }: Supervi
                 onClick={() => void adopt()}
                 className="h-6 px-2 text-[11px]"
               >
-                Adopt {status.adoptable} earlier job{status.adoptable === 1 ? "" : "s"}
+                {`Adopt ${status.adoptable} earlier job${status.adoptable === 1 ? "" : "s"}`}
               </Button>
             ) : null
           }
@@ -204,12 +222,14 @@ export function SupervisorStep({ projects, onReady, localAgents, chat }: Supervi
               onChange={(event) => setImportMemory(event.target.checked)}
               className="mt-0.5 size-3.5 shrink-0 accent-primary"
             />
-            <span className="min-w-0">{MEMORY_IMPORT_LABEL}</span>
+            <span className="min-w-0">{memoryImportLabel()}</span>
           </label>
 
           {projects.length > 0 ? (
             <div>
-              <div className="mb-1 text-[11px] font-medium text-muted-foreground">Projects it can work in</div>
+              <div className="mb-1 text-[11px] font-medium text-muted-foreground">
+                Projects it can work in
+              </div>
               <WizardRowList className="max-h-40 overflow-y-auto">
                 {projects.map((project) => (
                   <li key={project.path} className="py-1.5">
@@ -233,7 +253,9 @@ export function SupervisorStep({ projects, onReady, localAgents, chat }: Supervi
               </WizardRowList>
             </div>
           ) : (
-            <p className="text-[12px] text-muted-foreground">No projects yet. Run setup again after adding a project.</p>
+            <p className="text-[12px] text-muted-foreground">
+              No projects yet. Run setup again after adding a project.
+            </p>
           )}
 
           <Button type="button" size="sm" data-testid="onboarding-supervisor-run" disabled={running} onClick={() => void turnOn()}>
@@ -244,13 +266,13 @@ export function SupervisorStep({ projects, onReady, localAgents, chat }: Supervi
       ) : null}
 
       {notice ? (
-        <p
-          data-testid="onboarding-supervisor-notice"
-          role={notice.tone === "error" ? "alert" : undefined}
-          className={notice.tone === "error" ? "break-words text-[12px] text-destructive" : "text-[12px] text-muted-foreground"}
-        >
-          {notice.text}
-        </p>
+        notice.tone === "error" ? (
+          <ErrorNote error={notice.error} data-testid="onboarding-supervisor-notice" />
+        ) : (
+          <p data-testid="onboarding-supervisor-notice" className="text-[12px] text-muted-foreground">
+            {notice.text}
+          </p>
+        )
       ) : null}
     </div>
   );

@@ -111,6 +111,7 @@ async fn execute(scenario: Scenario, unwritable: bool) -> Option<Value> {
                                 width: 32,
                                 height: 32,
                                 is_key_frame: true,
+                                screen_idle: false,
                                 total_chunks: 1,
                                 total_size: data.len() as u32,
                             }

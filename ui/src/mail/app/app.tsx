@@ -56,7 +56,7 @@ const AddAccountModal = lazy(() =>
   import("./components/account/AddAccountModal").then((m) => ({ default: m.AddAccountModal })),
 );
 import type { ReplyContext, EmailSummary, ComposeEmailRequest, SmartCategory, CalendarEvent, ComposeAttachment, ComposeStateSnapshot, SendRequestedOptions } from "./types";
-import { errorToastMessage, useToast, Toaster } from "./components/ui/Toast";
+import { errorToastMessage, useToast, Toaster, type StructuredMessage } from "./components/ui/Toast";
 import { UNDO_WINDOW_MS, useDeferredCommits } from "./hooks/useDeferredCommits";
 import { useConfirm, ConfirmProvider } from "./components/ui/ConfirmDialog";
 import { TooltipProvider } from "./components/ui/Tooltip";
@@ -520,7 +520,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
   const syncingAccountsRef = useRef<Set<string>>(new Set());
   // Bumped on scheduler/outbox events so the outgoing panel reloads its queues.
   const [outgoingRefresh, setOutgoingRefresh] = useState(0);
-  const scheduledToast = (kind: "success" | "error" | "warning" | "info", message: string) => {
+  const scheduledToast = (kind: "success" | "error" | "warning" | "info", message: string | StructuredMessage) => {
     // Every mounted surface hears the same daemon event; one of them reports it.
     if (ownsSurface()) toast(kind, message);
   };
@@ -547,13 +547,13 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
       }
 
       if (event.error_type === "network") {
-        toast("error", `${t("notifications.connectionError")}: ${event.error}`);
+        toast("error", errorToastMessage(event.error, t("notifications.connectionError")));
         return;
       }
 
       // A pass that could not reach the server also reports the account disconnected
       // (connection-status-changed); this toast is the one message for that failure.
-      toast("error", `${t("notifications.syncError")}: ${event.error}`);
+      toast("error", errorToastMessage(event.error, t("notifications.syncError")));
     },
     onSnoozeTriggered: (emailIds) => {
       notify(t("app.snoozedEmail"), t("app.snoozedReturned", { count: emailIds.length }));
@@ -574,7 +574,7 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
     onSendLaterFailed: (data) => {
       setOutgoingRefresh((n) => n + 1);
       undoSendIdsRef.current.delete(data.id);
-      scheduledToast("error", t("app.scheduledFailed", { error: data.error }));
+      scheduledToast("error", errorToastMessage(data.error, t("app.scheduledFailed")));
     },
     onSendLaterUncertain: (data) => {
       setOutgoingRefresh((n) => n + 1);
@@ -584,14 +584,14 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
     onAgentSendEvent: () => setOutgoingRefresh((n) => n + 1),
     onMutationFailed: (data) => {
       // A dead-lettered offline change (B5): the server state wins, so reload what the user sees.
-      scheduledToast("error", t("app.mutationFailed", { count: data.email_ids.length, error: data.error }));
+      scheduledToast("error", errorToastMessage(data.error, t("app.mutationFailed", { count: data.email_ids.length })));
       void mail.loadAllFolders();
       void mail.syncCurrentFolder();
     },
     onOutboxEvent: (kind, data) => {
       setOutgoingRefresh((n) => n + 1);
       if (kind === "failed" && data.error) {
-        scheduledToast("error", data.error);
+        scheduledToast("error", errorToastMessage(data.error, t("compose.failedToSend")));
       }
     },
   });
@@ -1592,7 +1592,11 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
   // Below `md` the list pane is hidden while a message is open, so its card cannot be seen then.
   const listPaneHidden = belowMd && !!(mail.selectedEmail || mail.emailLoading || mail.authRecoveryError);
   const errorBanner = mail.error && !(listErrorCardShown && !listPaneHidden && mail.accounts.length > 0 && syntheticView !== "calendar") ? (
-      <div role="alert" className="flex items-center justify-between gap-3 border-b border-destructive/30 bg-destructive/10 px-4 py-1 text-sm text-destructive">
+      <div
+        role="alert"
+        style={{ paddingLeft: "calc(1rem + var(--mail-traffic-light-clearance, 0px))" }}
+        className="flex items-center justify-between gap-3 border-b border-destructive/30 bg-destructive/10 px-4 py-1 text-sm text-destructive"
+      >
         {/* The localized summary leads; the backend's diagnostic stays behind "Details". */}
         <div className="min-w-0 py-1">
           {t("email.syncFailedBody")}
@@ -1608,7 +1612,11 @@ function MailClientShell({ settings, density }: { readonly settings: UseSettings
   ) : null;
 
   const offlineBanner = connectionStatus !== "online" ? (
-    <div role="status" className="flex items-center justify-center gap-2 border-b border-status-warning/30 bg-status-warning/10 px-4 py-1.5 text-xs text-status-warning-on">
+    <div
+      role="status"
+      style={{ paddingLeft: "calc(1rem + var(--mail-traffic-light-clearance, 0px))" }}
+      className="flex items-center justify-center gap-2 border-b border-status-warning/30 bg-status-warning/10 px-4 py-1.5 text-xs text-status-warning-on"
+    >
       <span>{connectionStatus === "offline" ? t("offline.banner") : t("offline.partial")}</span>
       {pendingMutationCount > 0 && (
         <span className="rounded-full bg-status-warning/20 px-2 py-0.5">

@@ -87,7 +87,7 @@ export function FilePreviewPdf({ payload, interactive = false }: ExtendedFilePre
   const [useNativeFrame, setUseNativeFrame] = useState(() => !interactive || !canUseCanvas2d());
   const [pdfDoc, setPdfDoc] = useState<PdfDocumentProxy | null>(null);
   const [loading, setLoading] = useState(false);
-  const [loadError, setLoadError] = useState<string | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [numPages, setNumPages] = useState(0);
   const [currentPage, setCurrentPage] = useState(1);
   const [pageInput, setPageInput] = useState("1");
@@ -121,7 +121,7 @@ export function FilePreviewPdf({ payload, interactive = false }: ExtendedFilePre
     let loadedDoc: PdfDocumentProxy | null = null;
     let loadingTask: { promise: Promise<unknown>; destroy?: () => Promise<void> | void } | null = null;
     setLoading(true);
-    setLoadError(null);
+    setLoadFailed(false);
     setOutline([]);
     pageTextsRef.current.clear();
 
@@ -179,10 +179,10 @@ export function FilePreviewPdf({ payload, interactive = false }: ExtendedFilePre
             if (!cancelled) setOutline(entries);
           }
         }
-      } catch (error) {
+      } catch {
         if (!cancelled) {
           setLoading(false);
-          setLoadError(error instanceof Error ? error.message : "Could not load PDF");
+          setLoadFailed(true);
           setUseNativeFrame(true);
         }
       }
@@ -352,12 +352,16 @@ export function FilePreviewPdf({ payload, interactive = false }: ExtendedFilePre
       <div className="flex h-full min-h-0 w-full flex-col bg-background">
         {interactive && canUseCanvas2d() ? (
           <div className="flex h-8 shrink-0 items-center justify-between border-b border-border bg-card px-2.5 text-[11px] text-muted-foreground">
-            <span>{loadError ? "Showing native PDF viewer (fallback)" : "Native PDF viewer"}</span>
+            <span>
+              {loadFailed
+                ? "Showing native PDF viewer (fallback)"
+                : "Native PDF viewer"}
+            </span>
             <button
               type="button"
               data-testid="file-preview-pdf-switch-interactive"
               onClick={() => {
-                setLoadError(null);
+                setLoadFailed(false);
                 setUseNativeFrame(false);
               }}
               className="rounded px-2 py-0.5 text-foreground hover:bg-accent"

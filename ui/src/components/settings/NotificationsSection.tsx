@@ -39,11 +39,13 @@ import {
   requestNotificationPermission,
 } from "../../lib/tauri";
 import type { NotificationPermissionStatus } from "../../lib/types";
-import { toast } from "../ui/sonner";
+import { toastError } from "../../lib/toastError";
+import { plainError, type PlainError } from "../../lib/userFacingError";
 
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Card } from "../ui/card";
+import { ErrorNote } from "../ui/ErrorNote";
 import {
   Select,
   SelectContent,
@@ -53,23 +55,23 @@ import {
 } from "../ui/select";
 import { Slider } from "../ui/slider";
 import { Switch } from "../ui/switch";
-import { SettingRow, SettingsGroup, SettingsHeading } from "./primitives";
+import { SettingField, SettingRow, SettingsGroup, SettingsHeading } from "./primitives";
 
-type TestResult = { tone: "success" | "warning" | "error"; message: string };
+type TestResult =
+  | { tone: "success" | "warning"; message: string }
+  | { tone: "error"; error: PlainError | string };
 
 function describeProbeOutcome(outcome: string | undefined): TestResult {
   switch (outcome) {
     case "submitted":
       return {
         tone: "success",
-        message:
-          "Test notification sent. If no banner appeared, Focus or Do Not Disturb is suppressing it.",
+        message: "Test notification sent. If no banner appeared, Focus or Do Not Disturb is suppressing it.",
       };
     case "permission-required":
       return {
         tone: "warning",
-        message:
-          "Notification permission has not been granted, so nothing was delivered. Allow notifications to receive alerts.",
+        message: "Notification permission has not been granted, so nothing was delivered. Allow notifications to receive alerts.",
       };
     case "blocked-by-system":
       return {
@@ -77,11 +79,20 @@ function describeProbeOutcome(outcome: string | undefined): TestResult {
         message: "Notifications are blocked by system settings, so nothing was delivered.",
       };
     case "unsupported":
-      return { tone: "error", message: "This system does not support notifications." };
+      return {
+        tone: "error",
+        error: "This system does not support notifications.",
+      };
     case "failed":
-      return { tone: "error", message: "The system rejected the notification." };
+      return {
+        tone: "error",
+        error: "The system rejected the notification.",
+      };
     default:
-      return { tone: "warning", message: "Notification delivery could not be confirmed." };
+      return {
+        tone: "warning",
+        message: "Notification delivery could not be confirmed.",
+      };
   }
 }
 
@@ -102,20 +113,6 @@ const LOUDNESS_LABEL: Record<"default" | AlertLoudness, string> = {
   active: "Active",
   timeSensitive: "Time Sensitive",
 };
-
-function extractErrorMessage(err: unknown, fallback: string): string {
-  if (err instanceof Error && err.message) return err.message;
-  if (
-    typeof err === "object" &&
-    err !== null &&
-    "message" in err &&
-    typeof (err as { message?: unknown }).message === "string" &&
-    (err as { message: string }).message.trim().length > 0
-  ) {
-    return (err as { message: string }).message;
-  }
-  return fallback;
-}
 
 const PHONE_ALERT_PREFS_STORAGE_PREFIX = "ferryx.remote.phoneAlertPrefs.";
 
@@ -188,6 +185,7 @@ export function PhoneAlertsSettings({
   const prefSeqRef = useRef(0);
   const committedSeqRef = useRef(0);
   const [state, setState] = useState<PhoneAlertState | null>(null);
+  const [failure, setFailure] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [prefError, setPrefError] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<TestResult | null>(null);
@@ -197,6 +195,7 @@ export function PhoneAlertsSettings({
     hostPrefsRef.current = loaded;
     committedPrefsRef.current = loaded;
     setHostPrefs(loaded);
+    setFailure(null);
     setPrefError(null);
     setTestResult(null);
     prefSeqRef.current += 1;
@@ -216,6 +215,7 @@ export function PhoneAlertsSettings({
 
   const handleToggle = async (checked: boolean) => {
     setBusy(true);
+    setFailure(null);
     setPrefError(null);
     setTestResult(null);
     try {
@@ -226,7 +226,7 @@ export function PhoneAlertsSettings({
         phoneLoudness: hostPrefsRef.current.phoneLoudness,
       };
       setState(checked
-        ? await enablePhoneAlerts(request, currentPrefs, hostId)
+        ? await enablePhoneAlerts(request, currentPrefs, hostId, setFailure)
         : await disablePhoneAlerts(request, hostId));
     } finally {
       setBusy(false);
@@ -273,7 +273,9 @@ export function PhoneAlertsSettings({
       const rollback = committedPrefsRef.current;
       hostPrefsRef.current = rollback;
       setHostPrefs(rollback);
-      setPrefError("Could not update phone alert preferences. Try again.");
+      setPrefError(
+        "Could not update phone alert preferences. Try again.",
+      );
     }
   };
 
@@ -298,15 +300,28 @@ export function PhoneAlertsSettings({
     setTestResult(null);
     try {
       const result = await sendPhoneTestAlert(request);
-      setTestResult(result.ok
-        ? { tone: "success", message: "Test alert sent. It should appear on this phone in a moment." }
-        : { tone: "error", message: result.message });
+      setTestResult(
+        result.ok
+          ? {
+              tone: "success",
+              message: "Test alert sent. It should appear on this phone in a moment.",
+            }
+          : {
+              tone: "error",
+              error: plainError(
+                result.message,
+                "Couldn't send the test alert to this phone.",
+              ),
+            },
+      );
     } finally {
       setBusy(false);
     }
   };
 
-  const notice = state ? PHONE_ALERT_NOTICE[state] : undefined;
+  const notice = state === "error" && failure
+    ? `Phone alerts could not be turned on: ${failure}`
+    : state ? PHONE_ALERT_NOTICE[state] : undefined;
 
   return (
     <SettingsGroup title="Phone alerts" description="Alerts on this phone when an agent needs you, even with the app closed.">
@@ -358,13 +373,13 @@ export function PhoneAlertsSettings({
           onCheckedChange={(checked) => { void changePreferences({ phoneErrorEnabled: checked }); }}
         />
       </SettingRow>
-      <SettingRow label="Alert Loudness" description="Interruption level overrides for phone push alerts.">
-        <div className="flex flex-wrap items-center gap-2">
+      <SettingField label="Alert Loudness" description="Interruption level overrides for phone push alerts.">
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
           <Select
             value={hostPrefs.phoneLoudness.decision ?? "default"}
             onValueChange={(val) => changeLoudness("decision", val as "default" | AlertLoudness)}
           >
-            <SelectTrigger aria-label="Decision loudness" className="h-8 w-[140px] text-[12px]">
+            <SelectTrigger aria-label="Decision loudness" className="h-9 w-full text-[13px]">
               <SelectValue placeholder="Decision" />
             </SelectTrigger>
             <SelectContent>
@@ -377,7 +392,7 @@ export function PhoneAlertsSettings({
             value={hostPrefs.phoneLoudness.finished ?? "default"}
             onValueChange={(val) => changeLoudness("finished", val as "default" | AlertLoudness)}
           >
-            <SelectTrigger aria-label="Finished loudness" className="h-8 w-[140px] text-[12px]">
+            <SelectTrigger aria-label="Finished loudness" className="h-9 w-full text-[13px]">
               <SelectValue placeholder="Finished" />
             </SelectTrigger>
             <SelectContent>
@@ -390,7 +405,7 @@ export function PhoneAlertsSettings({
             value={hostPrefs.phoneLoudness.error ?? "default"}
             onValueChange={(val) => changeLoudness("error", val as "default" | AlertLoudness)}
           >
-            <SelectTrigger aria-label="Error loudness" className="h-8 w-[140px] text-[12px]">
+            <SelectTrigger aria-label="Error loudness" className="h-9 w-full text-[13px]">
               <SelectValue placeholder="Error" />
             </SelectTrigger>
             <SelectContent>
@@ -400,7 +415,7 @@ export function PhoneAlertsSettings({
             </SelectContent>
           </Select>
         </div>
-      </SettingRow>
+      </SettingField>
       {showPrivacySilence ? (
         <SettingRow
           label="Privacy silence"
@@ -427,9 +442,16 @@ export function PhoneAlertsSettings({
         </Button>
       </SettingRow>
       {testResult ? (
-        <Alert role="status" variant={testResult.tone === "error" ? "destructive" : "default"} className="mt-2">
-          <AlertDescription className="text-[13px] leading-normal">{testResult.message}</AlertDescription>
-        </Alert>
+        testResult.tone === "error" ? (
+          <ErrorNote
+            error={testResult.error}
+            className="mt-2 rounded-lg border border-destructive/50 px-4 py-3 text-[13px]"
+          />
+        ) : (
+          <Alert role="status" variant="default" className="mt-2">
+            <AlertDescription className="text-[13px] leading-normal">{testResult.message}</AlertDescription>
+          </Alert>
+        )
       ) : null}
     </SettingsGroup>
   );
@@ -440,11 +462,11 @@ export function NotificationsSection() {
   const [permissionStatus, setPermissionStatus] = useState<NotificationPermissionStatus | null>(null);
   const [isTesting, setIsTesting] = useState(false);
   const [testResult, setTestResult] = useState<TestResult | null>(null);
-  const [requestNotice, setRequestNotice] = useState<string | null>(null);
+  const [requestNotice, setRequestNotice] = useState<PlainError | string | null>(null);
   const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [diagnostics, setDiagnostics] = useState<NotificationDiagnostics | null>(null);
   const [diagnosticsLoading, setDiagnosticsLoading] = useState(false);
-  const [diagnosticsError, setDiagnosticsError] = useState<string | null>(null);
+  const [diagnosticsError, setDiagnosticsError] = useState<PlainError | null>(null);
 
   const refreshPermission = useCallback(async () => {
     try {
@@ -462,7 +484,12 @@ export function NotificationsSection() {
       const next = await getNotificationDiagnostics();
       setDiagnostics(next);
     } catch (err) {
-      setDiagnosticsError(extractErrorMessage(err, "Failed to load notification diagnostics."));
+      setDiagnosticsError(
+        plainError(
+          err,
+          "Couldn't load notification diagnostics.",
+        ),
+      );
     } finally {
       setDiagnosticsLoading(false);
     }
@@ -502,16 +529,26 @@ export function NotificationsSection() {
       const result = await requestNotificationPermission();
       await refreshPermission();
       if (result?.error) {
-        setRequestNotice(result.error);
+        setRequestNotice(
+          plainError(
+            result.error,
+            "Couldn't request notification permission.",
+          ),
+        );
         return;
       }
       if (preClickAuth === "authorized" || preClickAuth === "provisional") {
         setRequestNotice(
-          "macOS does not re-prompt apps that already have permission. The badge capability was registered — enable 'Badge application icon' under System Settings → Notifications → Ferryx if the Dock badge is missing."
+          "macOS does not re-prompt apps that already have permission. Badge notifications were registered — enable 'Badge application icon' under System Settings → Notifications → Ferryx if the Dock badge is missing.",
         );
       }
     } catch (err) {
-      setRequestNotice(extractErrorMessage(err, "Notification permission request failed."));
+      setRequestNotice(
+        plainError(
+          err,
+          "Couldn't request notification permission.",
+        ),
+      );
     }
   };
 
@@ -519,10 +556,13 @@ export function NotificationsSection() {
     try {
       const result = await openNotificationSystemSettings();
       if (result && !result.opened && result.reason) {
-        toast.error(`Could not open notification settings: ${result.reason}`);
+        toastError(
+          result.reason,
+          "Couldn't open notification settings.",
+        );
       }
     } catch (err) {
-      toast.error(extractErrorMessage(err, "Could not open notification settings."));
+      toastError(err, "Couldn't open notification settings.");
     }
   };
 
@@ -562,7 +602,13 @@ export function NotificationsSection() {
         const requested = await requestNotificationPermission();
         if (requested?.error) {
           await refreshPermission();
-          setTestResult({ tone: "error", message: requested.error });
+          setTestResult({
+            tone: "error",
+            error: plainError(
+              requested.error,
+              "Couldn't request notification permission.",
+            ),
+          });
           return;
         }
         result = await probeNotificationDelivery(true, settings.customSoundId === "system" ? "system" : "silent");
@@ -575,7 +621,10 @@ export function NotificationsSection() {
     } catch (err) {
       setTestResult({
         tone: "error",
-        message: extractErrorMessage(err, "Failed to send test notification."),
+        error: plainError(
+          err,
+          "Couldn't send the test notification.",
+        ),
       });
     } finally {
       setIsTesting(false);
@@ -666,8 +715,7 @@ export function NotificationsSection() {
               className={`px-2 py-0.5 text-[12px] font-medium ${
                 permissionStatus.badgesEnabled
                   ? "border-status-success-border bg-status-success-container text-status-success-on"
-                  : "border-status-warning-border bg-status-warning-container text-status-warning-on"
-              }`}
+                  : "border-status-warning-border bg-status-warning-container text-status-warning-on"}`}
             >
               Dock badge: {permissionStatus.badgesEnabled ? "On" : "Off"}
             </Badge>
@@ -680,11 +728,18 @@ export function NotificationsSection() {
         ) : null}
 
         {requestNotice ? (
-          <Alert role="alert" className="mt-3">
-            <AlertDescription className="text-[13px] leading-normal">
-              {requestNotice}
-            </AlertDescription>
-          </Alert>
+          typeof requestNotice === "string" ? (
+            <Alert role="alert" className="mt-3">
+              <AlertDescription className="text-[13px] leading-normal">
+                {requestNotice}
+              </AlertDescription>
+            </Alert>
+          ) : (
+            <ErrorNote
+              error={requestNotice}
+              className="mt-3 rounded-lg border border-destructive/50 px-4 py-3 text-[13px]"
+            />
+          )
         ) : null}
       </Card>
 
@@ -903,15 +958,22 @@ export function NotificationsSection() {
         </SettingRow>
 
         {testResult ? (
-          <Alert
-            role="alert"
-            variant={testResult.tone === "error" ? "destructive" : "default"}
-            className="mt-2"
-          >
-            <AlertDescription className="text-[13px] leading-normal">
-              {testResult.message}
-            </AlertDescription>
-          </Alert>
+          testResult.tone === "error" ? (
+            <ErrorNote
+              error={testResult.error}
+              className="mt-2 rounded-lg border border-destructive/50 px-4 py-3 text-[13px]"
+            />
+          ) : (
+            <Alert
+              role="alert"
+              variant="default"
+              className="mt-2"
+            >
+              <AlertDescription className="text-[13px] leading-normal">
+                {testResult.message}
+              </AlertDescription>
+            </Alert>
+          )
         ) : null}
       </div>
       </SettingsGroup>
@@ -945,7 +1007,7 @@ export function NotificationsSection() {
               </Button>
             </div>
             {diagnosticsError ? (
-              <p role="alert" className="text-destructive">{diagnosticsError}</p>
+              <ErrorNote error={diagnosticsError} />
             ) : diagnostics ? (
               <div className="space-y-2 font-mono text-[12px] text-muted-foreground">
                 <div>Permission: <span className="text-foreground">{diagnostics.permissionSummary}</span></div>

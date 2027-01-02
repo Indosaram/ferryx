@@ -11,19 +11,15 @@ export function worktreeErrorMessage(error: StructuredIpcError) {
     case "GIT_ERROR":
       return "The selected base ref is not allowed or does not exist.";
     default:
-      return error.message;
+      return "Couldn't complete that worktree action. Try again.";
   }
 }
 
 /**
- * What to tell the person about a supervisor refusal, by its code. A standby desktop gets the
- * holder's code but never its prose (the paired-host projection drops remote text), so every
- * supervisor wire code the holder can refuse with (the non-500 codes of the hub's
- * `status_for_code`, including the `MHC_*` and `MEMORY_*` families) has its own sentence here.
- * The ones that only say the supervisor is out of touch or moving all read "Reconnecting…". The generic machine codes the hub shares with every
- * other caller (`INVALID_REQUEST`, `UNAUTHORIZED`, `FORBIDDEN`, `NOT_FOUND`) keep the backend's
- * message, because a local refusal's message under them is the only reason given; so does every
- * non-supervisor code (transport, paired host).
+ * What to tell the person about a supervisor refusal, by its code. Every supervisor wire code
+ * (including the `MHC_*` and `MEMORY_*` families) has its own sentence.
+ * Codes that only say the supervisor is out of touch or moving all read "Reconnecting…".
+ * Unknown codes fall back to a generic sentence and never return raw `error.message`.
  */
 export function supervisorErrorMessage(error: StructuredIpcError): string {
   if (isSupervisorConnectionFailure(error)) return reconnectingText();
@@ -32,8 +28,7 @@ export function supervisorErrorMessage(error: StructuredIpcError): string {
     const said = SUPERVISOR_ERRORS_KO[error.code] ?? familySentenceKo(error.code);
     if (said) return said;
   }
-  // In Korean a code without a sentence of its own gets a plain one, never the backend's prose.
-  return supervisorSentence(error) ?? (korean ? SUPERVISOR_ERROR_KO_FALLBACK : error.message);
+  return supervisorSentence(error) ?? (korean ? SUPERVISOR_ERROR_KO_FALLBACK : SUPERVISOR_ERROR_EN_FALLBACK);
 }
 
 /**
@@ -61,6 +56,7 @@ const SUPERVISOR_ERRORS_KO: Readonly<Record<string, string>> = {
   CROSS_OWNER: "다른 소유자의 항목입니다.",
 };
 
+const SUPERVISOR_ERROR_EN_FALLBACK = "The supervisor couldn't complete that request. Try again in a moment.";
 const SUPERVISOR_ERROR_KO_FALLBACK = "수퍼바이저가 요청을 처리하지 못했습니다. 잠시 후 다시 시도하세요.";
 
 function familySentenceKo(code: string): string | null {
@@ -160,6 +156,22 @@ function supervisorSentence(error: StructuredIpcError): string | null {
       return "The supervisor's agent isn't signed in on the supervisor's computer.";
     case "MHC_MISSING_EXECUTABLE":
       return "The supervisor's agent isn't installed on the supervisor's computer.";
+    case "UNAUTHORIZED":
+      return "You were signed out. Sign in again to continue.";
+    case "FORBIDDEN":
+    case "PERMISSION_DENIED":
+      return "You don't have permission to do that.";
+    case "NOT_FOUND":
+      return "That item could not be found.";
+    case "INVALID_REQUEST":
+    case "INVALID_ARGUMENT":
+      return "That value can't be used. Check it and try again.";
+    case "RATE_LIMITED":
+      return "Too many attempts. Wait a minute and try again.";
+    case "PLAN_LIMIT":
+      return "Your plan's limit has been reached.";
+    case "UNSUPPORTED":
+      return "That computer's Ferryx version doesn't support this yet. Update Ferryx on that computer.";
     default:
       if (error.code.startsWith("MHC_")) {
         return "The supervisor's agent couldn't take that right now. Try again in a moment.";

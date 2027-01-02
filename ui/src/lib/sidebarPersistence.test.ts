@@ -304,4 +304,41 @@ describe("machine-qualified lane keys", () => {
     expect(plainLaneWorkspaceId("mach-air~ferryx")).toBe("ferryx");
     expect(plainLaneWorkspaceId("ferryx")).toBe("ferryx");
   });
+
+  it("scopes SSH managed worktrees under their ssh: viewer workspaceId so they never collide with local rows", () => {
+    const sshManaged: Worktree = {
+      ...managed,
+      workspaceId: "ssh:box:ferryx",
+      path: "/home/dev/ferryx/.ferryx-worktrees/ferryx/lane",
+      branch: "ferryx/ferryx/lane",
+    };
+    expect(worktreeLifecycleIdentity(sshManaged, "ferryx", ownerOf)).toEqual({
+      workspaceId: "ssh:box:ferryx",
+      worktreeKey: "w:ssh:box:ferryx/lane",
+    });
+    expect(listedLaneIdentity(sshManaged, "ferryx", ownerOf)).toEqual({
+      worktreeKey: "w:ssh:box:ferryx/lane",
+      workspaceId: "ssh:box:ferryx",
+      path: sshManaged.path,
+    });
+  });
+
+  it("survives throwing localStorage during import checks and remembers quota-exceeded imports per storage instance", async () => {
+    const quotaStorage = {
+      getItem: vi.fn(() => null),
+      setItem: vi.fn(() => { throw new Error("QuotaExceededError"); }),
+    };
+    const importOrder = vi.fn(async () => true);
+    const transport = { importOrder } as unknown as LaneLifecycleTransport;
+
+    expect(localWorktreeOrderImported(quotaStorage)).toBe(false);
+    await importLocalWorktreeOrderOnce(transport, quotaStorage);
+    expect(importOrder).toHaveBeenCalledTimes(1);
+    // Even though quotaStorage.getItem returns null, it is remembered as imported so subsequent
+    // drags do not re-run importOrder, while window.localStorage stays unaffected.
+    expect(localWorktreeOrderImported(quotaStorage)).toBe(true);
+    await importLocalWorktreeOrderOnce(transport, quotaStorage);
+    expect(importOrder).toHaveBeenCalledTimes(1);
+    expect(localWorktreeOrderImported()).toBe(false);
+  });
 });

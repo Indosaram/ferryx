@@ -1,6 +1,7 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useRef, useState } from "react";
 
+
 // DTOs mirror `src-tauri/src/agent_accounts` and `src-tauri/src/ipc/agent_accounts.rs`. Accounts
 // are named by opaque id only: no request built here ever carries a filesystem path.
 
@@ -319,7 +320,60 @@ export type QuotaBadgeKind =
   | "probeBlocked"
   | "probeError";
 
-export type QuotaBadge = { kind: QuotaBadgeKind; label: string; detail: string | null };
+export type QuotaBadge = {
+  kind: QuotaBadgeKind;
+  label: string;
+  detail: string | null;
+  code?: string | null;
+};
+
+function describeProbeBlocked(reason: string): { label: string; detail: string; code: string } {
+  const code = safeErrorCode(reason, "INTERACTIVE_PROMPT_REQUIRED");
+  if (code === "INTERACTIVE_PROMPT_REQUIRED") {
+    return {
+      label: "Probe blocked · Sign-in needed",
+      detail: "Sign in to this account to check quota.",
+      code,
+    };
+  }
+  return {
+    label: "Probe blocked",
+    detail: "Quota check is blocked for this profile.",
+    code,
+  };
+}
+
+function describeProbeError(rawCode: string): { label: string; detail: string; code: string } {
+  const code = safeErrorCode(rawCode);
+  switch (code) {
+    case "PROBE_TIMEOUT":
+    case "TIMEOUT":
+      return {
+        label: "Probe error · Timed out",
+        detail: "Quota check timed out. Try again in a moment.",
+        code,
+      };
+    case "NETWORK":
+    case "OFFLINE":
+      return {
+        label: "Probe error",
+        detail: "You appear to be offline. Check your connection and try again.",
+        code,
+      };
+    case "UNAUTHORIZED":
+      return {
+        label: "Probe error",
+        detail: "Sign in to this account again.",
+        code,
+      };
+    default:
+      return {
+        label: "Probe error",
+        detail: "Couldn't check quota right now.",
+        code,
+      };
+  }
+}
 
 export function quotaBadge(quota: QuotaSnapshot | null | undefined): QuotaBadge {
   const status = quota?.status ?? { state: "unknown" as const };
@@ -327,15 +381,31 @@ export function quotaBadge(quota: QuotaSnapshot | null | undefined): QuotaBadge 
     case "fresh":
       return { kind: "fresh", label: "Fresh", detail: null };
     case "stale":
-      return { kind: "stale", label: "Stale", detail: "The last reading is too old to trust." };
+      return {
+        kind: "stale",
+        label: "Stale",
+        detail: "The last reading is too old to trust.",
+      };
     case "unknown":
-      return { kind: "unknown", label: "Unknown", detail: "Never sampled." };
+      return {
+        kind: "unknown",
+        label: "Unknown",
+        detail: "Never sampled.",
+      };
     case "probeDisabled":
-      return { kind: "probeDisabled", label: "Probe disabled", detail: "Quota probing is off for this profile." };
-    case "probeBlocked":
-      return { kind: "probeBlocked", label: "Probe blocked", detail: safeErrorCode(status.reason, "INTERACTIVE_PROMPT_REQUIRED") };
-    case "probeError":
-      return { kind: "probeError", label: "Probe error", detail: safeErrorCode(status.code) };
+      return {
+        kind: "probeDisabled",
+        label: "Probe disabled",
+        detail: "Quota probing is off for this profile.",
+      };
+    case "probeBlocked": {
+      const blocked = describeProbeBlocked(status.reason);
+      return { kind: "probeBlocked", ...blocked };
+    }
+    case "probeError": {
+      const failed = describeProbeError(status.code);
+      return { kind: "probeError", ...failed };
+    }
   }
 }
 

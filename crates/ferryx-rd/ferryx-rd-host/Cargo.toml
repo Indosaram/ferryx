@@ -133,6 +133,6 @@ windows = { version = "0.62.2", features = [
 [dev-dependencies]
 tempfile = "3"
 tracing-subscriber.workspace = true
-ferryx-rd-app = { path = "../ferryx-rd-app" }
+ferryx-rd-app = { path = "../ferryx-rd-app", features = ["agent"] }
 ferryx-rd-relay = { path = "../ferryx-rd-relay" }
 axum = { version = "0.8", features = ["ws"] }

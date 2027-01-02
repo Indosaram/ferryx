@@ -36,7 +36,7 @@ import {
   type ReferenceTargetRef,
   type ReferenceTurn,
 } from "../remote/chat/referenceTypes";
-import { userFacingError } from "../remote/userFacingError";
+import { userFacingError } from "./userFacingError";
 import {
   DESKTOP_CHAT_AMBIGUOUS,
   DESKTOP_CHAT_EXITED,
@@ -66,7 +66,7 @@ import {
 } from "./desktopChat";
 import type { TerminalActivityState } from "./activity";
 import type { TerminalSession } from "./types";
-import { CHAT_NO_AGENT, CHAT_NO_READER, chatHostRefusalOf, chatRefusedWithoutAgent, sameChatHostRefusal, type ChatHostRefusal } from "./chatHostRefusal";
+import { chatHostRefusalOf, chatNoAgentText, chatNoReaderText, chatRefusedWithoutAgent, sameChatHostRefusal, type ChatHostRefusal } from "./chatHostRefusal";
 import {
   ReferenceFileError,
   referenceFileLimitMessage,
@@ -325,13 +325,15 @@ function sameHistoryPage(previous: ReferenceHistoryPage | null, next: ReferenceH
   );
 }
 
-const SEND_WARNINGS = [
-  CHAT_NO_AGENT,
-  DESKTOP_CHAT_SEND_FAILED,
-  DESKTOP_CHAT_OUTCOME_UNKNOWN,
-  DESKTOP_CHAT_VIEW_ONLY,
-  SEND_QUEUE_UNSUPPORTED,
-];
+function sendWarnings(): readonly string[] {
+  return [
+    chatNoAgentText(),
+    DESKTOP_CHAT_SEND_FAILED,
+    DESKTOP_CHAT_OUTCOME_UNKNOWN,
+    DESKTOP_CHAT_VIEW_ONLY,
+    SEND_QUEUE_UNSUPPORTED,
+  ];
+}
 const WORKSPACE_FILES_LIMIT = 40;
 
 /** Mutations are never aborted: an aborted submit could still have landed. They are fenced instead. */
@@ -453,9 +455,10 @@ export function useDesktopChat({
     if (lane.key !== key) return;
     // The host reads a chat by its agent; a pane with none would only ever be refused.
     if (registryRef.current === null && !readsWithoutAgent) {
-      patch(key, (prev) => prev.warnings.includes(CHAT_NO_READER)
+      const noReader = chatNoReaderText();
+      patch(key, (prev) => prev.warnings.includes(noReader)
         ? prev
-        : { ...prev, warnings: withWarning(prev.warnings.filter((warning) => warning !== DESKTOP_CHAT_REFRESH_FAILED), CHAT_NO_READER) });
+        : { ...prev, warnings: withWarning(prev.warnings.filter((warning) => warning !== DESKTOP_CHAT_REFRESH_FAILED), noReader) });
       return;
     }
     lane.reading = true;
@@ -481,8 +484,9 @@ export function useDesktopChat({
         }
       }
       patch(key, (prev) => {
-        let next: LaneState = prev.warnings.includes(CHAT_NO_READER)
-          ? { ...prev, warnings: prev.warnings.filter((warning) => warning !== CHAT_NO_READER) }
+        const noReader = chatNoReaderText();
+        let next: LaneState = prev.warnings.includes(noReader)
+          ? { ...prev, warnings: prev.warnings.filter((warning) => warning !== noReader) }
           : prev;
         if (history.ok) {
           const page = history.data;
@@ -531,8 +535,8 @@ export function useDesktopChat({
                 conflictWarning: null,
               };
             }
-          } else if (history.code === "CONTROL_CONFLICT" && history.message.trim().length > 0) {
-            const conflictMessage = history.message.trim();
+          } else if (history.code === "CONTROL_CONFLICT") {
+            const conflictMessage = userFacingError({ code: history.code });
             const baseWarnings = next.warnings.filter(
               (warning) => warning !== DESKTOP_CHAT_REFRESH_FAILED && warning !== prev.conflictWarning,
             );
@@ -690,13 +694,15 @@ export function useDesktopChat({
     const staging = fileStagingRef.current;
     if (!staging) {
       patch(key, (prev) => ({ ...prev, attachError: new ReferenceFileError(
-        "UNSUPPORTED", `Local chat has no file staging route yet; attach the file by path in the terminal instead.`,
+        "UNSUPPORTED",
+        "Files can't be attached in local chat yet. Attach the file by path in the terminal instead.",
       ) }));
       return;
     }
     if (!staging.capabilities.includes(DESKTOP_CHAT_FILE_CAPABILITY)) {
       patch(key, (prev) => ({ ...prev, attachError: new ReferenceFileError(
-        "UNSUPPORTED", `This host does not advertise ${DESKTOP_CHAT_FILE_CAPABILITY}; files cannot be staged.`,
+        "UNSUPPORTED",
+        "This computer doesn't support attaching files to chat yet. Update Ferryx on that computer.",
       ) }));
       return;
     }
@@ -713,7 +719,12 @@ export function useDesktopChat({
         });
         if (signal.aborted || !isCurrent(key)) {
           const cleaned = await staging.transport.cancel(t.target, receipt.receipt.attachmentId);
-          if (!cleaned) throw new ReferenceFileError("TIMEOUT", "The host did not confirm abandoned upload cleanup.");
+          if (!cleaned) {
+            throw new ReferenceFileError(
+              "TIMEOUT",
+              "That computer didn't confirm canceling the upload.",
+            );
+          }
           return;
         }
         staged.push(receipt);
@@ -726,7 +737,8 @@ export function useDesktopChat({
       }
     } catch (error) {
       const refusal = error instanceof ReferenceFileError
-        ? error : new ReferenceFileError("UNSUPPORTED", error instanceof Error ? error.message : "File staging failed.");
+        ? error
+        : new ReferenceFileError("UNSUPPORTED", userFacingError(error, { lead: "Couldn't attach the file." }));
       patch(key, (prev) => ({ ...prev, attachError: describeFileRefusal(staging, refusal) }));
     } finally {
       attachingKeys.current.delete(key);
@@ -743,14 +755,18 @@ export function useDesktopChat({
     if (!receipt || referenceDrafts.isUnknownHeld(t)) return;
     try {
       if (!await staging.transport.remove(t.target, attachmentId)) {
-        throw new ReferenceFileError("TIMEOUT", "The host did not confirm file removal.");
+        throw new ReferenceFileError(
+          "TIMEOUT",
+          "That computer didn't confirm removing the file.",
+        );
       }
       referenceDrafts.set(t, referenceDrafts.read(t).text.split(receipt.mentionText).join(""));
       revokePreviewRef.current(attachmentId);
       patch(key, (prev) => ({ ...prev, stagedFiles: prev.stagedFiles.filter((entry) => entry !== receipt), attachError: null }));
     } catch (error) {
       const refusal = error instanceof ReferenceFileError
-        ? error : new ReferenceFileError("UNSUPPORTED", error instanceof Error ? error.message : "File removal failed.");
+        ? error
+        : new ReferenceFileError("UNSUPPORTED", userFacingError(error, { lead: "Couldn't remove the file." }));
       patch(key, (prev) => ({ ...prev, attachError: describeFileRefusal(staging, refusal) }));
     }
   }, [patch]);
@@ -764,13 +780,13 @@ export function useDesktopChat({
     if (!staging) {
       throw new ReferenceFileError(
         "UNSUPPORTED",
-        "Local chat has no file staging route yet; attach the file by path in the terminal instead.",
+        "Files can't be attached in local chat yet. Attach the file by path in the terminal instead.",
       );
     }
     if (!staging.capabilities.includes(DESKTOP_CHAT_FILE_CAPABILITY)) {
       throw new ReferenceFileError(
         "UNSUPPORTED",
-        `This host does not advertise ${DESKTOP_CHAT_FILE_CAPABILITY}; files cannot be staged.`,
+        "This computer doesn't support attaching files to chat yet. Update Ferryx on that computer.",
       );
     }
     const signal = laneRef.current.controller.signal;
@@ -815,10 +831,11 @@ export function useDesktopChat({
     if (outcome.ok) {
       referenceDrafts.settle(t, text);
       referenceDrafts.end(t, text);
+      const clearWarnings = sendWarnings();
       patch(key, (prev) => ({ ...prev,
         pending: prev.pending.map((entry) => (entry.id === echo.id ? { ...entry, sent: true } : entry)),
         stagedFiles: prev.stagedFiles.filter((entry) => !text.includes(entry.mentionText.trimEnd())),
-        warnings: prev.warnings.filter((warning) => !SEND_WARNINGS.includes(warning)),
+        warnings: prev.warnings.filter((warning) => !clearWarnings.includes(warning)),
       }));
       if (isCurrent(key)) void read();
       return true;
@@ -833,7 +850,7 @@ export function useDesktopChat({
         : unknown
           ? DESKTOP_CHAT_OUTCOME_UNKNOWN
           : chatRefusedWithoutAgent(outcome)
-            ? CHAT_NO_AGENT
+            ? chatNoAgentText()
             : DESKTOP_CHAT_SEND_FAILED;
     patch(key, (prev) => ({
       ...prev,
@@ -863,7 +880,7 @@ export function useDesktopChat({
       latest.prompt?.id === payload.promptId;
     if (!outcome.ok) {
       if (stillThisCard) {
-        const message = userFacingError({ code: outcome.code }, { action: "send your answer" });
+        const message = userFacingError({ code: outcome.code }, { lead: "Couldn't send your answer." });
         patch(key, (prev) => ({ ...prev, promptError: message, hostRefusal: chatHostRefusalOf(outcome) ?? prev.hostRefusal }));
       }
       throw new DesktopChatRefusal(outcome.code, outcome.message);
@@ -1023,8 +1040,14 @@ export function useDesktopChat({
     // An exited pane keeps showing its rows: an unknown or failed one must stay visible.
     enabled: visible && queueKnown,
     pollMs,
-    onMigrationRefused: (at, message) =>
-      patch(referenceTargetKey(at), (prev) => ({ ...prev, warnings: withWarning(prev.warnings, message) })),
+    onMigrationRefused: (at) =>
+      patch(referenceTargetKey(at), (prev) => ({
+        ...prev,
+        warnings: withWarning(
+          prev.warnings,
+          "Couldn't move queued messages to that computer.",
+        ),
+      })),
   });
 
   /** Runs one queue request and says why when the host refuses it. */
@@ -1041,7 +1064,7 @@ export function useDesktopChat({
           ? DESKTOP_CHAT_VIEW_ONLY
           : missingQueue(reply)
             ? SEND_QUEUE_UNSUPPORTED
-            : reply.message;
+            : userFacingError({ code: reply.code }, { lead: "Couldn't update the message queue." });
       patch(key, (prev) => ({
         ...prev,
         warnings: withWarning(prev.warnings, refusal),
@@ -1121,7 +1144,10 @@ export function useDesktopChat({
     if (change.apply === "start-only") {
       patch(key, (prev) => ({
         ...prev,
-        controlNotice: { status: "rejected", message: "This option applies only when the session starts." },
+        controlNotice: {
+          status: "rejected",
+          message: "This option applies only when the session starts.",
+        },
       }));
       return;
     }
@@ -1139,14 +1165,20 @@ export function useDesktopChat({
         }).catch(() => {
           patch(key, (prev) => ({
             ...prev,
-            controlNotice: { status: "rejected", message: "The agent prompt did not take that choice." },
+            controlNotice: {
+              status: "rejected",
+              message: "The agent prompt did not take that choice.",
+            },
           }));
         });
         return;
       }
       patch(key, (prev) => ({
         ...prev,
-        controlNotice: { status: "picker", message: "Answer the agent prompt to apply this." },
+        controlNotice: {
+          status: "picker",
+          message: "Answer the agent prompt to apply this.",
+        },
       }));
       return;
     }
@@ -1155,7 +1187,10 @@ export function useDesktopChat({
     if (controlUnknownRef.current.get(holdKey) === change.valueId) {
       patch(key, (prev) => ({
         ...prev,
-        controlNotice: { status: "unknown", message: "Unverified. This control was not applied again." },
+        controlNotice: {
+          status: "unknown",
+          message: "Unverified. This control was not applied again.",
+        },
       }));
       return;
     }
@@ -1190,13 +1225,19 @@ export function useDesktopChat({
           controlUnknownRef.current.set(holdKey, change.valueId);
           patch(key, (prev) => ({
             ...prev,
-            controlNotice: { status: "unknown", message: "Unverified. This control was not applied again." },
+            controlNotice: {
+              status: "unknown",
+              message: "Unverified. This control was not applied again.",
+            },
           }));
           return;
         }
         patch(key, (prev) => ({
           ...prev,
-          controlNotice: { status: "rejected", message: outcome.message || "Rejected." },
+          controlNotice: {
+            status: "rejected",
+            message: userFacingError({ code: outcome.code }, { lead: "Couldn't apply that setting." }),
+          },
           hostRefusal: chatHostRefusalOf(outcome) ?? prev.hostRefusal,
         }));
         return;
@@ -1209,14 +1250,20 @@ export function useDesktopChat({
         controlUnknownRef.current.set(holdKey, change.valueId);
         patch(key, (prev) => ({
           ...prev,
-          controlNotice: { status: "unknown", message: "Unverified. This control was not applied again." },
+          controlNotice: {
+            status: "unknown",
+            message: "Unverified. This control was not applied again.",
+          },
         }));
         return;
       }
       if (classified.status === "rejected") {
         patch(key, (prev) => ({
           ...prev,
-          controlNotice: { status: "rejected", message: classified.message ?? "Rejected." },
+          controlNotice: {
+            status: "rejected",
+            message: "Couldn't apply that setting.",
+          },
         }));
         return;
       }

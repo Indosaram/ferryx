@@ -1017,7 +1017,7 @@ describe("App project workspace flow", () => {
     };
     toastMocks.error.mockClear();
     render(<App />);
-    const text = "Ferryx couldn't be installed on this machine.";
+    const text = "Ferryx couldn't be installed on that computer.";
     await vi.waitFor(() => expect(toastMocks.error).toHaveBeenCalledWith(text, expect.anything()));
     const options = toastMocks.error.mock.calls.find(([title]) => title === text)?.[1];
     expect(options).not.toHaveProperty("description");
@@ -1037,7 +1037,8 @@ describe("App project workspace flow", () => {
     expect(toastMocks.error).toHaveBeenCalledTimes(1);
     const [title, options] = toastMocks.error.mock.calls[0] as [string, { description: string; action: { label: string; onClick: () => void } }];
     expect(title).toBe('Couldn\'t open project "heal-fail-a"');
-    expect(options.description).toContain("repo path is gone");
+    expect(options.description).not.toContain("repo path is gone");
+    expect(options.description).toContain("Something went wrong.");
     expect(options.action.label).toBe("Retry");
 
     // Retry registers again, and a success clears the need to report.
@@ -4790,6 +4791,60 @@ describe("App project workspace flow", () => {
     expect(native.saveSession.mock.invocationCallOrder[0]).toBeLessThan(discard.mock.invocationCallOrder[0]!);
   });
 
+  it("forgets taken projects once a closed window file is discarded so a later flush for the same label is read", async () => {
+    const { claim, load, discard, orphaned } = await closedWindowMocks();
+    let emitOrphaned!: (payload: { fromLabel: string; sessionIds: string[] }) => void;
+    orphaned.mockImplementationOnce(async (handler: typeof emitOrphaned) => {
+      emitOrphaned = handler;
+      return () => {};
+    });
+    render(<App />);
+    await waitFor(() => expect(claim).toHaveBeenCalled());
+
+    claim.mockResolvedValueOnce([{ label: "ws-reuse", closedNow: true }]);
+    load.mockResolvedValueOnce(closedWindowFile({ default: "first-pane" }));
+    act(() => emitOrphaned({ fromLabel: "ws-reuse", sessionIds: [] }));
+    await waitFor(() => expect(discard).toHaveBeenCalledWith("ws-reuse"));
+    expect(workspace.dispatchWorkspaceAction).toHaveBeenCalledWith(movedPane("first-pane"));
+
+    discard.mockClear();
+    workspace.dispatchWorkspaceAction.mockClear();
+    claim.mockResolvedValueOnce([{ label: "ws-reuse", closedNow: true }]);
+    load.mockResolvedValueOnce(closedWindowFile({ default: "second-pane" }));
+    act(() => emitOrphaned({ fromLabel: "ws-reuse", sessionIds: [] }));
+    await waitFor(() => expect(discard).toHaveBeenCalledWith("ws-reuse"));
+    expect(workspace.dispatchWorkspaceAction).toHaveBeenCalledWith(movedPane("second-pane"));
+  });
+
+  it("settles a retried takeover without throwing when its project was removed before the retry", async () => {
+    const { claim, load, discard } = await closedWindowMocks();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      const file = closedWindowFile({ default: "kept" });
+      const waiting = [{ label: "ws-removed", closedNow: false, askOwners: false }];
+      claim.mockResolvedValueOnce(waiting).mockResolvedValueOnce(waiting);
+      load.mockResolvedValueOnce(file).mockResolvedValueOnce(file);
+      native.saveSession.mockRejectedValue(new Error("disk full"));
+      render(<App />);
+      await waitFor(() => expect(warn).toHaveBeenCalledWith("window-takeover-waiting", "ws-removed", expect.anything()));
+      expect(discard).not.toHaveBeenCalled();
+
+      warn.mockClear();
+      localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([]));
+      native.saveSession.mockReset();
+      native.saveSession.mockResolvedValue(undefined);
+      act(() => { window.dispatchEvent(new Event("focus")); });
+      await waitFor(() => expect(discard).toHaveBeenCalledWith("ws-removed"));
+      expect(warn).not.toHaveBeenCalledWith("window-takeover-waiting", "ws-removed", expect.anything());
+    } finally {
+      native.saveSession.mockReset();
+      native.saveSession.mockResolvedValue(undefined);
+      warn.mockRestore();
+      error.mockRestore();
+    }
+  });
+
   it("keeps a file found at start until its panes are saved, and adds nothing of a removed project", async () => {
     const { claim, load, discard } = await closedWindowMocks();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -7625,21 +7680,52 @@ describe("App project workspace flow", () => {
       expect(screen.getByRole("button", { name: "Add Project" })).toBeInTheDocument();
     });
 
-    it("renders DaemonConnectionBanner on local project registration failure with HOST_UNAVAILABLE", async () => {
+    it("renders DaemonConnectionBanner on local project registration failure with DAEMON_ACCESS_DENIED", async () => {
       localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([{ workspaceId: "default", repoRoot: "/repo/main" }]));
       localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, "default");
       native.getInitialProject.mockResolvedValue({ workspaceId: "default", repoRoot: "/repo/main" });
       native.registerProject.mockRejectedValue({
-        code: "HOST_UNAVAILABLE",
-        message: "background service is unreachable",
+        code: "DAEMON_ACCESS_DENIED",
+        message: "socket owned by another user",
       });
 
       render(<App />);
 
       expect(await screen.findByTestId("daemon-connection-banner")).toBeInTheDocument();
-      expect(screen.getByText("Ferryx can't reach its background service")).toBeInTheDocument();
-      expect(screen.getByText("HOST_UNAVAILABLE")).toBeInTheDocument();
+      expect(
+        screen.getByText(
+          "Ferryx doesn't have permission to use its background service—check that it belongs to your user account, then try again.",
+        ),
+      ).toBeInTheDocument();
       expect(screen.getByTestId("daemon-connection-retry")).toBeInTheDocument();
+    });
+
+    it("automatically retries local project registration on HOST_UNAVAILABLE until the background service answers", async () => {
+      vi.useFakeTimers();
+      try {
+        localStorage.setItem(PROJECTS_STORAGE_KEY, JSON.stringify([{ workspaceId: "default", repoRoot: "/repo/main" }]));
+        localStorage.setItem(ACTIVE_PROJECT_STORAGE_KEY, "default");
+        native.getInitialProject.mockResolvedValue({ workspaceId: "default", repoRoot: "/repo/main" });
+        native.registerProject
+          .mockRejectedValueOnce({ code: "HOST_UNAVAILABLE", message: "background service is unreachable" })
+          .mockResolvedValueOnce({ workspaceId: "default", repoRoot: "/repo/main" });
+
+        render(<App />);
+
+        // vi.waitFor steps the fake clock, which the toaster needs to put a notice on screen.
+        const banner = await vi.waitFor(() => screen.getByTestId("daemon-connection-banner"));
+        expect(banner).toBeInTheDocument();
+        expect(banner).toHaveAttribute("role", "status");
+        expect(banner).toHaveTextContent("Reconnecting…");
+        expect(screen.queryByTestId("daemon-connection-retry")).not.toBeInTheDocument();
+        expect(native.registerProject).toHaveBeenCalledTimes(1);
+
+        await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
+        expect(native.registerProject).toHaveBeenCalledTimes(2);
+        await vi.waitFor(() => expect(screen.queryByTestId("daemon-connection-banner")).not.toBeInTheDocument());
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 
@@ -8357,7 +8443,7 @@ describe("App project workspace flow", () => {
       await removeProject("alpha", "true");
 
       const banner = await screen.findByTestId("daemon-connection-banner", {}, settled);
-      expect(banner).toHaveTextContent("DAEMON_UPGRADE_REQUIRED");
+      expect(banner).toHaveTextContent("Restart the background service to apply this change—your running terminals are kept until then.");
       expect(screen.getAllByTestId("daemon-connection-banner")).toHaveLength(1);
       expect(screen.queryByText(/Malformed request/)).toBeNull();
       expect(keptSessions()).toEqual([{ accountId: ACCOUNT_1.accountId, key: "m-a/alpha", workspaceId: "alpha" }]);

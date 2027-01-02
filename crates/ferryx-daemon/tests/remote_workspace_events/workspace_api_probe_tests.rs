@@ -175,12 +175,13 @@ fn registration_project_handles_unborn_committed_detached_worktree_and_plain() {
         Some("https://example.com/org/repo.git")
     );
 
-    // Subdirectory of git repo is Invalid.
+    // Subdirectory of a git repo without its own `.git` is a Ready plain-folder workspace.
     let subdir = repo_canon.join("nested");
     std::fs::create_dir_all(&subdir).unwrap();
     let subdir_canon = std::fs::canonicalize(&subdir).unwrap();
     let nested = registration_project("nested", &subdir_canon).unwrap();
-    assert_eq!(nested.availability, Availability::Invalid);
+    assert_eq!(nested.availability, Availability::Ready);
+    assert!(nested.git_root.is_none());
 
     // Linked worktree shares git_common_dir and remote, tracks its own branch.
     let wt = tmp.path().join("wt-feature");

@@ -193,6 +193,7 @@ impl BrowserAgentHost for NoEngineBrowserAgentHost {
                 | BrowserCliRequest::TabSwitch { .. }
                 | BrowserCliRequest::OpenFile { .. }
                 | BrowserCliRequest::OpenInboundUrl { .. }
+                | BrowserCliRequest::OpenRemoteDesktopShare { .. }
                 | BrowserCliRequest::RemoteAttach { .. }
                 | BrowserCliRequest::Extensions { .. } => headless_unsupported_response(),
                 _ => engine_not_in_build_response(),

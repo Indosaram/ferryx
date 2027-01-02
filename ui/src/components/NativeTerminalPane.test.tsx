@@ -433,8 +433,9 @@ describe("NativeTerminalPane IPC failure reporting and visible error state", () 
       });
       const alert = queryByRole("alert");
       expect(alert).toBeInTheDocument();
-      expect(alert).toHaveTextContent("Failed to attach native terminal");
-      expect(alert).not.toHaveTextContent("/Users/secret/path/project");
+      expect(alert?.querySelector("span")).toHaveTextContent("Failed to attach native terminal");
+      expect(alert?.querySelector("span")).not.toHaveTextContent("/Users/secret/path/project");
+      expect(alert?.querySelector("details")).not.toHaveAttribute("open");
 
       // When attach succeeds on next mount / session change
       tauriCoreMocks.invoke.mockImplementation(async () => undefined);
@@ -591,8 +592,9 @@ describe("NativeTerminalPane IPC failure reporting and visible error state", () 
 
     const alert = await findByRole("alert");
     expect(alert).toBeInTheDocument();
-    expect(alert).toHaveTextContent("Failed to update native terminal bounds");
-    expect(alert).not.toHaveTextContent("/Users/secret/path/bounds");
+    expect(alert.querySelector("span")).toHaveTextContent("Failed to update native terminal bounds");
+    expect(alert.querySelector("span")).not.toHaveTextContent("/Users/secret/path/bounds");
+    expect(alert.querySelector("details")).not.toHaveAttribute("open");
 
     // Unmounting invokes detach failure which must still be logged but not crash / render UI
     unmount();

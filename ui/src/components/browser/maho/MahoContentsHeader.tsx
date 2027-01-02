@@ -225,13 +225,14 @@ export function MahoContentsHeader({
       className="maho-contents-header"
       role="toolbar"
       aria-label="Page"
+      data-maho-toolbar=""
       data-testid="maho-contents-header"
       data-active={active ? "true" : "false"}
       data-engine-chrome={engineDrawsChrome ? "true" : "false"}
       data-tauri-drag-region
       style={
         trafficLightClearancePx > 0
-          ? { paddingLeft: `${Math.max(8, trafficLightClearancePx)}px` }
+          ? { paddingLeft: `${trafficLightClearancePx + 8}px` }
           : undefined
       }
       onPointerDown={onActivate}
@@ -389,6 +390,7 @@ export function MahoContentsHeader({
               ref={moreMenuRef}
               role="dialog"
               aria-label="Page tools"
+              data-slot="menu-popup"
               data-testid="maho-contents-header-more-menu"
               data-native-terminal-occlusion="rect"
               tabIndex={-1}

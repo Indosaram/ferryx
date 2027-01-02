@@ -3,11 +3,12 @@ import { MAIL_CALENDAR_WEEK_START_STORAGE_KEY } from "@/lib/storageKeys";
 import { toast as sonnerToast } from "sonner";
 import * as api from "../api";
 import type { CalendarEvent, GoogleCalendarEntry, CalendarCategory, AccountSummary } from "../types";
-import { useToast } from "../components/ui/Toast";
+import { errorToastMessage, useToast } from "../components/ui/Toast";
 import { useMailToasterId } from "../pane_scope";
 import { useTranslation } from "react-i18next";
 import { listen } from "../events";
 import { mailIntlLocale } from "../components/ui/utils";
+import { tr } from "../i18n/language";
 
 type ChronoModule = typeof import("chrono-node");
 let chronoModulePromise: Promise<ChronoModule> | null = null;
@@ -141,11 +142,11 @@ export function useCalendarClient({
       setCalendars(allCalendars);
       setCategories(allCategories);
     } catch (err) {
-      if (isLatest()) toast("error", err instanceof Error ? err.message : t("common.error"));
+      if (isLatest()) toast("error", errorToastMessage(err, tr("Couldn't load calendar events.", "캘린더 일정을 불러오지 못했습니다.")));
     } finally {
       if (isLatest()) setLoading(false);
     }
-  }, [accounts, effectiveAccountId, toast, t, currentDate, currentView]);
+  }, [accounts, effectiveAccountId, toast, currentDate, currentView]);
 
   const reloadEvents = useCallback(async () => {
     // Mutations invalidate the TTL cache: without this the next fetchEvents()
@@ -194,7 +195,7 @@ export function useCalendarClient({
           else total += result.events_upserted + result.events_deleted;
         } else {
           const err: unknown = settled.reason;
-          toast("error", t("calendar.refreshError", { error: err instanceof Error ? err.message : String(err) }));
+          toast("error", errorToastMessage(err, tr("Couldn't sync the calendar.", "캘린더를 동기화하지 못했습니다.")));
         }
       }
       if (needsReauth) {
@@ -218,9 +219,9 @@ export function useCalendarClient({
       await reloadEvents();
     } catch (err) {
       setCalendars((prev) => prev.map((c) => (c.id === cal.id ? { ...c, visible: cal.visible } : c)));
-      toast("error", err instanceof Error ? err.message : t("common.error"));
+      toast("error", errorToastMessage(err, tr("Couldn't update calendar visibility.", "캘린더 표시 설정을 변경하지 못했습니다.")));
     }
-  }, [reloadEvents, t, toast]);
+  }, [reloadEvents, toast]);
 
   const handleDuplicateEvent = async (eventId: string) => {
     try {
@@ -228,7 +229,7 @@ export function useCalendarClient({
       toast("success", "Event duplicated!");
       await reloadEvents();
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : String(err));
+      toast("error", errorToastMessage(err, tr("Couldn't duplicate the event.", "일정을 복제하지 못했습니다.")));
     }
   };
 
@@ -247,7 +248,7 @@ export function useCalendarClient({
       URL.revokeObjectURL(url);
       toast("success", "Event exported as .ics");
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : String(err));
+      toast("error", errorToastMessage(err, tr("Couldn't export the event.", "일정을 내보내지 못했습니다.")));
     }
   };
 
@@ -281,7 +282,7 @@ export function useCalendarClient({
         });
         if (scope === "all") await reloadEvents();
       } catch (err) {
-        toast("error", err instanceof Error ? err.message : String(err));
+        toast("error", errorToastMessage(err, tr("Couldn't delete the event.", "일정을 삭제하지 못했습니다.")));
         restoreRemoved();
       }
     }, 8000);
@@ -350,7 +351,7 @@ export function useCalendarClient({
         });
         void reloadEvents();
       } catch (err) {
-        toast("error", err instanceof Error ? err.message : String(err));
+        toast("error", errorToastMessage(err, tr("Couldn't delete the selected events.", "선택한 일정을 삭제하지 못했습니다.")));
         setEvents(prev => mergeRestoredCalendarEvents(prev, eventsToDelete));
       } finally {
         setLoading(false);
@@ -508,7 +509,7 @@ export function useCalendarClient({
       setQuickAddText("");
       await reloadEvents();
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : String(err));
+      toast("error", errorToastMessage(err, tr("Couldn't create the event.", "일정을 만들지 못했습니다.")));
     }
   };
 
@@ -564,14 +565,15 @@ export function useCalendarClient({
       const u1 = await listen<{ event_id: string; rsvp_status: string; summary: string; error: string }>(
         "calendar-rsvp-reply-failed",
         ({ payload }) => {
-          sonnerToast.error(
-            t("calendar.rsvpToast.failedTitle"),
-            { toasterId,
-              description: t("calendar.rsvpToast.failedDescription", {
-                summary: payload.summary,
-                error: payload.error,
-              }),
-            },
+          toast(
+            "error",
+            errorToastMessage(
+              payload.error,
+              tr(
+                `Couldn't send your RSVP for "${payload.summary}".`,
+                `"${payload.summary}" 일정의 참석 응답을 보내지 못했습니다.`,
+              ),
+            ),
           );
         },
       );
@@ -623,7 +625,7 @@ export function useCalendarClient({
       if (unlisten2) unlisten2();
       if (unlisten3) unlisten3();
     };
-  }, [t, toasterId]);
+  }, [t, toast, toasterId]);
 
   return {
     events,

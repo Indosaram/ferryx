@@ -2,7 +2,7 @@ import { useState, useRef, useEffect, useCallback } from "react";
 import { Sparkles, Undo2, Loader2, ChevronDown } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import * as api from "../../api";
-import { useToast } from "../ui/Toast";
+import { errorToastMessage, useToast } from "../ui/Toast";
 
 interface ToneAdjustButtonProps {
   body: string;
@@ -107,7 +107,7 @@ export function ToneAdjustButton({
       }
       toast("success", t("compose.tone.adjusted", { tone: toneLabel(tone) }));
     } catch (err) {
-      toast("error", err instanceof Error ? err.message : t("compose.tone.failed"));
+      toast("error", errorToastMessage(err, t("compose.tone.failed")));
     } finally {
       inFlightRef.current = false;
       setLoading(false);

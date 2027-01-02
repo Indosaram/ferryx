@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useImperativeHandle, useState } from "react";
 import { Plus } from "lucide-react";
+import { ErrorNote } from "../../components/ui/ErrorNote";
 import { useSoftKeyboardOpen } from "../../components/MobileKeyDock";
 import { cn } from "../../lib/cn";
 import type { ChatAttachment } from "./MobileChatComponents";
@@ -473,7 +474,7 @@ export const MobileChatComposer = React.forwardRef<
             aria-live="polite"
             className="mb-1.5 rounded-lg border border-chat-border bg-chat-surface-raised px-3 py-1.5 text-xs text-chat-danger"
           >
-            Attachments can&apos;t be sent while offline. Your message and files are kept.
+            Attachments can't be sent while offline. Your message and files are kept.
           </div>
         )}
 
@@ -599,9 +600,11 @@ export const MobileChatComposer = React.forwardRef<
             </div>
           </div>
           {dictation.error && dictation.error.code !== "unsupported" ? (
-            <p role="status" data-testid="dictation-error" className="px-2 pb-1 text-xs text-chat-foreground-secondary">
-              {dictation.error.message}
-            </p>
+            <ErrorNote
+              error={{ text: dictation.error.message, detail: dictation.error.detail ?? null }}
+              data-testid="dictation-error"
+              className="px-2 pb-1 text-xs text-chat-foreground-secondary"
+            />
           ) : null}
           {cardOverlay}
         </div>

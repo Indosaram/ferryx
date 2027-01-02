@@ -3,14 +3,16 @@ import Markdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { BookOpen, FileText, Loader2, RefreshCw, X } from "lucide-react";
 
-import { browserErrorText, logBrowserError } from "../../lib/browserErrorText";
+import { browserErrorText, isRawBrowserErrorCode, logBrowserError } from "../../lib/browserErrorText";
 import { extractBrowserErrorCode, focusAppWebview } from "../../lib/browserTauri";
 import { readBrowserArticle, readerLinkUrl, readerViewFromRead, type BrowserReaderView as ReaderView } from "../../lib/browserReader";
+import { errorDetail, userFacingError, type PlainError } from "../../lib/userFacingError";
+import { ErrorNote } from "../ui/ErrorNote";
 
 type ReaderState =
   | { readonly phase: "loading" }
   | { readonly phase: "ready"; readonly view: ReaderView }
-  | { readonly phase: "failed"; readonly code: string };
+  | { readonly phase: "failed"; readonly code: string; readonly error: PlainError };
 
 interface BrowserReaderViewProps {
   browserId: string;
@@ -40,7 +42,11 @@ export function BrowserReaderView({ browserId, pageUrl, privateTab = false, onCl
       .catch((error: unknown) => {
         if (!disposed) {
           logBrowserError("reader-view", error, { privateTab });
-          setState({ phase: "failed", code: extractBrowserErrorCode(error) });
+          const code = extractBrowserErrorCode(error);
+          const text = isRawBrowserErrorCode(code)
+            ? browserErrorText(code)
+            : userFacingError(error, { lead: "Couldn't read this page." });
+          setState({ phase: "failed", code, error: { text, detail: errorDetail(error) } });
         }
       });
     return () => {
@@ -102,7 +108,11 @@ export function BrowserReaderView({ browserId, pageUrl, privateTab = false, onCl
           Preparing reader view
         </div>
       ) : state.phase === "failed" ? (
-        <ReaderNotice title="Reader view could not read this page" detail={browserErrorText(state.code)} code={state.code}>
+        <ReaderNotice
+          title="Reader view could not read this page"
+          detail={state.error}
+          code={state.code}
+        >
           <button type="button" onClick={() => setAttempt((current) => current + 1)} className={SECONDARY_BUTTON}>
             <RefreshCw className="size-3.5" /> Try again
           </button>
@@ -210,20 +220,23 @@ function ReaderNotice({
   children,
 }: {
   title: string;
-  detail: string;
+  detail: PlainError | string;
   code?: string;
   testId?: string;
   children: ReactNode;
 }) {
   return (
     <div
-      role={code ? "alert" : undefined}
       data-testid={testId ?? "browser-reader-error"}
       data-error-code={code}
       className="mx-auto flex max-w-[68ch] flex-col items-center px-6 py-20 text-center"
     >
       <h2 className="text-base font-semibold">{title}</h2>
-      <p className="mt-2 text-sm text-muted-foreground">{detail}</p>
+      {typeof detail === "string" ? (
+        <p className="mt-2 text-sm text-muted-foreground">{detail}</p>
+      ) : (
+        <ErrorNote error={detail} className="mt-2 text-sm text-muted-foreground" />
+      )}
       <div className="mt-6 flex w-full flex-wrap items-center justify-center gap-2">{children}</div>
     </div>
   );

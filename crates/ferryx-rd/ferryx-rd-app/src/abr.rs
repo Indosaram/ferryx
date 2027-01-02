@@ -41,6 +41,21 @@ const RECEIVE_RATE_INCREASE_HEADROOM: f64 = 1.5;
 /// through a multi-second loss window is not punished repeatedly.
 const DECREASE_HOLD: Duration = Duration::from_secs(1);
 
+/// What the receiver measured for one evaluation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AbrSignals {
+    /// Worst of frame and chunk loss, `0.0..=1.0`.
+    pub loss_ratio: f64,
+    /// One-way network delay slope; positive means queues are building. Viewer decode and
+    /// presentation waits are not part of it.
+    pub delay_gradient_ms_per_s: f64,
+    /// Measured media receive rate in bits per second.
+    pub receive_rate_bps: Option<f64>,
+    /// The host reported a still screen, so little or no video is expected. Never inferred from
+    /// missing frames, which are also what a congested path looks like.
+    pub video_idle: bool,
+}
+
 /// Transport profile guiding ABR sensitivity to TCP relay jitter and app-limited idle traffic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AbrProfile {
@@ -113,6 +128,27 @@ impl AbrController {
     /// Ceiling that recovery climbs back to before probing higher.
     pub fn last_known_good(&self) -> i32 {
         self.last_known_good
+    }
+
+    /// Evaluates measured signals, freezing adaptation while the video is idle on either
+    /// profile: a receive rate near zero then says nothing about the path, so it neither
+    /// lowers the bitrate nor counts as the quiet period that lets it climb. Loss stays
+    /// evidence of a bad path, but is judged without the meaningless receive rate.
+    pub fn evaluate_stream(&mut self, signals: AbrSignals, now: Instant) -> Option<i32> {
+        if !signals.video_idle {
+            return self.evaluate_signals(
+                signals.loss_ratio,
+                signals.delay_gradient_ms_per_s,
+                signals.receive_rate_bps,
+                now,
+            );
+        }
+        if signals.loss_ratio > LOSS_THRESHOLD {
+            return self.evaluate_signals(signals.loss_ratio, 0.0, None, now);
+        }
+        self.stable_since = None;
+        self.delay_overuse_since = None;
+        None
     }
 
     /// Loss-only evaluation: `evaluate_signals(loss_ratio, 0.0, None, now)`.
@@ -388,6 +424,55 @@ mod tests {
             Some(20 * M)
         );
         assert_eq!(abr.current_bitrate(), 20 * M);
+    }
+
+    #[test]
+    fn idle_video_freezes_both_profiles_and_does_not_count_as_a_clean_period() {
+        for profile in [AbrProfile::Direct, AbrProfile::Relay] {
+            let start = Instant::now();
+            let at = |ms: u64| start + Duration::from_millis(ms);
+            let mut abr = AbrController::with_profile(8 * M, M, 20 * M, profile);
+            assert_eq!(abr.evaluate(0.5, start), Some(6 * M));
+            // Receive rate collapses to zero and the last burst left a steep delay slope.
+            let idle = |rate| AbrSignals {
+                loss_ratio: 0.0,
+                delay_gradient_ms_per_s: 500.0,
+                receive_rate_bps: rate,
+                video_idle: true,
+            };
+            for tick in 0..300 {
+                let rate = (tick % 2 == 0).then_some(0.0);
+                assert_eq!(
+                    abr.evaluate_stream(idle(rate), at(2_000 + tick * 200)),
+                    None
+                );
+            }
+            assert_eq!(abr.current_bitrate(), 6 * M);
+            // Recovery needs its usual second of clean video after the wake.
+            let active = AbrSignals {
+                loss_ratio: 0.0,
+                delay_gradient_ms_per_s: 0.0,
+                receive_rate_bps: Some(6e6),
+                video_idle: false,
+            };
+            assert_eq!(abr.evaluate_stream(active, at(62_000)), None, "{profile:?}");
+            assert!(
+                abr.evaluate_stream(active, at(63_000)).is_some(),
+                "{profile:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn loss_while_idle_backs_off_once_without_the_idle_receive_rate() {
+        let mut abr = AbrController::new(8 * M, M, 20 * M);
+        let signals = AbrSignals {
+            loss_ratio: 0.5,
+            delay_gradient_ms_per_s: 0.0,
+            receive_rate_bps: Some(0.0),
+            video_idle: true,
+        };
+        assert_eq!(abr.evaluate_stream(signals, Instant::now()), Some(6 * M));
     }
 
     #[test]

@@ -7,10 +7,11 @@ import { parseDagRunSnapshot } from "../lib/dagTypes";
 import { resetSessionLifecycleForTests, setSessionSleeping } from "../lib/sessionLifecycle";
 import { PROJECTS_STORAGE_KEY } from "../lib/storageKeys";
 import type { TerminalSession } from "../lib/types";
+import { pairedHostInventory } from "../lib/pairedHostInventory";
 import { dagStore } from "../state/dagStore";
 import { remoteHostStore } from "../state/remoteHostStore";
 import { NativeTerminalPane } from "./NativeTerminalPane";
-import { TerminalPane } from "./TerminalPane";
+import { PANE_RECONNECT_RETRY_DELAYS_MS, TerminalPane } from "./TerminalPane";
 
 const parsedDagSnapshot = parseDagRunSnapshot(dagRunSampleJson);
 if (!parsedDagSnapshot) throw new TypeError("DAG test fixture is invalid");
@@ -737,7 +738,7 @@ describe("TerminalPane native routing contract", () => {
     expect(screen.getByText("Shell exited")).toBeInTheDocument();
   });
 
-  it("explains the stored backend failure on an exited shell pane", () => {
+  it("replaces an unknown stored backend failure on an exited shell pane with a plain sentence", () => {
     const onOpenNewShell = vi.fn();
     render(
       <TerminalPane
@@ -753,7 +754,8 @@ describe("TerminalPane native routing contract", () => {
     );
 
     expect(screen.getByText("Shell exited")).toBeInTheDocument();
-    expect(screen.getByText(/CWD does not exist/)).toBeInTheDocument();
+    expect(screen.getByText("Recovery stopped for an unexpected reason.")).toBeInTheDocument();
+    expect(screen.queryByText(/CWD does not exist/)).toBeNull();
     expect(screen.getByRole("button", { name: /open new shell/i })).toBeInTheDocument();
   });
 
@@ -820,7 +822,7 @@ describe("TerminalPane native routing contract", () => {
     expect(screen.getByText("Shell exited")).toBeInTheDocument();
   });
 
-  it("renders retained recovery without declaring exit and retries only the existing owner", () => {
+  it("renders retained recovery as a reconnecting spinner without declaring exit or offering manual retry", () => {
     const onRefreshSessionIdentity = vi.fn();
     const onOpenNewShell = vi.fn();
     render(
@@ -837,10 +839,9 @@ describe("TerminalPane native routing contract", () => {
     );
 
     expect(screen.getByText("Reconnecting...")).toBeInTheDocument();
-    expect(screen.getAllByText("Owner daemon unavailable")).toHaveLength(1);
+    expect(screen.queryByText("Owner daemon unavailable")).toBeNull();
     expect(screen.queryByText("Shell exited")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Retry session recovery" }));
-    expect(onRefreshSessionIdentity).toHaveBeenCalledWith("session-recovering", expect.any(Function));
+    expect(screen.queryByRole("button", { name: "Retry session recovery" })).toBeNull();
     expect(onOpenNewShell).not.toHaveBeenCalled();
   });
 
@@ -858,7 +859,8 @@ describe("TerminalPane native routing contract", () => {
     );
 
     expect(screen.getByText("Session recovery blocked")).toBeInTheDocument();
-    expect(screen.getByText("Authentication required")).toBeInTheDocument();
+    expect(screen.getByText("Recovery stopped for an unexpected reason.")).toBeInTheDocument();
+    expect(screen.queryByText("Authentication required")).toBeNull();
     // The pane still holds a live backend id, so a replacement shell would be refused with
     // AGENT_RESUME_INVALID; the retry affordance stays and no dead new-shell button is painted.
     expect(screen.queryByRole("button", { name: "Open new shell" })).toBeNull();
@@ -882,9 +884,8 @@ describe("TerminalPane native routing contract", () => {
     );
 
     expect(screen.getByText("Reconnecting...")).toBeInTheDocument();
-    expect(screen.getAllByText("Owner daemon unavailable")).toHaveLength(1);
-    fireEvent.click(screen.getByRole("button", { name: "Retry session recovery" }));
-    expect(onRefreshSessionIdentity).toHaveBeenCalledWith("ssh-recovering", expect.any(Function));
+    expect(screen.queryByText("Owner daemon unavailable")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Retry session recovery" })).toBeNull();
   });
 
   it("renders Open new shell button for exited paired session when machineFeaturesEnabled is true", () => {
@@ -965,26 +966,44 @@ describe("TerminalPane native routing contract", () => {
     remoteHostStore.reset();
   });
 
-  it("names the paired machine and routes Reconnect paired session for a disconnected paired pane", () => {
-    // Given: a paired pane that still owns its backend but whose process view exited.
-    const onReconnect = vi.fn();
-    const pairedSession: TerminalSession = {
-      ...createSession("paired-owned"),
-      workspaceId: "daemon:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
-      backendSessionId: "backend-paired-owned",
-      lifecycle: "exited",
-    };
-    render(<TerminalPane session={pairedSession} active={true} onReconnect={onReconnect} onOpenNewShell={vi.fn()} />);
+  it("shows Reconnecting and auto-retries for a disconnected paired pane", async () => {
+    vi.useFakeTimers();
+    try {
+      // Given: a paired pane that still owns its backend but whose process view exited.
+      const onAutoReconnect = vi.fn().mockResolvedValue(undefined);
+      const onReconnect = vi.fn();
+      const onOpenNewShell = vi.fn();
+      const pairedSession: TerminalSession = {
+        ...createSession("paired-owned"),
+        workspaceId: "daemon:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+        backendSessionId: "backend-paired-owned",
+        lifecycle: "exited",
+      };
+      render(
+        <TerminalPane
+          session={pairedSession}
+          active={true}
+          onAutoReconnect={onAutoReconnect}
+          onReconnect={onReconnect}
+          onOpenNewShell={onOpenNewShell}
+        />,
+      );
 
-    // When: the user reconnects from the status bar.
-    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+      expect(screen.getByTestId("terminal-pane-overlay")).toHaveAttribute("data-paired", "true");
+      expect(screen.getByTestId("terminal-pane-overlay")).toHaveAttribute("data-pane-state", "reconnecting");
+      expect(screen.queryByText("Shell exited")).toBeNull();
+      expect(screen.getByRole("heading", { name: "Reconnecting..." })).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Reconnect" })).toBeNull();
 
-    // Then: the paired copy replaces the local shell copy and the pane's reconnect handler runs.
-    expect(screen.getByTestId("terminal-pane-overlay")).toHaveAttribute("data-paired", "true");
-    expect(screen.getByTestId("terminal-pane-overlay")).toHaveAttribute("data-pane-state", "disconnected");
-    expect(screen.queryByText("Shell exited")).toBeNull();
-    expect(screen.getByRole("button", { name: "Reconnecting" })).toBeDisabled();
-    expect(onReconnect).toHaveBeenCalledExactlyOnceWith("paired-owned");
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_000);
+      });
+      expect(onAutoReconnect).toHaveBeenCalledExactlyOnceWith("paired-owned");
+      expect(onReconnect).not.toHaveBeenCalled();
+      expect(onOpenNewShell).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("says it is reconnecting to the paired machine while a paired pane reconnects", () => {
@@ -1009,7 +1028,6 @@ describe("TerminalPane native routing contract", () => {
     render(<TerminalPane session={reconnectingSession} active={true} />);
 
     expect(screen.getByText("Reconnecting...")).toBeInTheDocument();
-    expect(screen.getByText("Ferryx keeps trying.")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Open new shell" })).toBeNull();
   });
 
@@ -1040,7 +1058,7 @@ describe("TerminalPane native routing contract", () => {
     };
     render(<TerminalPane session={reconnectingShell} active={true} onOpenNewShell={onOpenNewShell} />);
 
-    expect(screen.getByText("Ferryx keeps trying.")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Reconnecting..." })).toBeInTheDocument();
     const button = screen.getByRole("button", { name: "Open new shell" });
     expect(button).not.toBeDisabled();
     fireEvent.click(button);
@@ -1119,7 +1137,8 @@ describe("TerminalPane native routing contract", () => {
       );
 
       expect(screen.getByText("Session recovery blocked")).toBeInTheDocument();
-      expect(screen.getByRole("status")).toHaveTextContent("Identity conflict detected");
+      expect(screen.getByRole("status")).toHaveTextContent("Recovery stopped for an unexpected reason.");
+      expect(screen.queryByText("Identity conflict detected")).toBeNull();
       const retryBtn = screen.getByRole("button", { name: "Retry session recovery" });
       expect(retryBtn).toBeInTheDocument();
       // A blocked pane keeps its real backend session id, so replacement is never admissible:
@@ -1164,7 +1183,8 @@ describe("TerminalPane native routing contract", () => {
     );
 
     expect(screen.getByText("Session recovery blocked")).toBeInTheDocument();
-    expect(screen.getByText("Agent authority revoked")).toBeInTheDocument();
+    expect(screen.getByText("Recovery stopped for an unexpected reason.")).toBeInTheDocument();
+    expect(screen.queryByText("Agent authority revoked")).toBeNull();
     expect(screen.queryByRole("button", { name: "Open new shell" })).toBeNull();
     expect(screen.getByRole("button", { name: "Retry session recovery" })).toBeInTheDocument();
     expect(onOpenNewShell).not.toHaveBeenCalled();
@@ -1316,31 +1336,41 @@ describe("TerminalPane native routing contract", () => {
     expect(status).toHaveTextContent(/Retry didn't reconnect/);
   });
 
-  it("renders actions on Paired terminal unavailable instead of a dead end", () => {
+  it("shows Reconnecting and auto-retries when a paired machine is unreachable, and keeps Machine settings when expired", async () => {
+    vi.useFakeTimers();
+    const refreshSpy = vi.spyOn(pairedHostInventory, "refresh").mockResolvedValue(undefined);
     remoteHostStore.setState(s => ({ ...s, nativeStatus: "ready", machineFeaturesEnabled: false }));
     const received: string[] = [];
     const listener = (e: Event) => received.push((e as CustomEvent<{ section: string }>).detail.section);
     window.addEventListener("ferryx:open-settings", listener);
     try {
-      render(
-        <TerminalPane
-          session={{
-            id: "paired-pane-actions",
-            workspaceId: "daemon:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
-            cwd: "/remote/repo",
-            worktree: null,
-            backendSessionId: null,
-            lifecycle: "exited",
-          }}
-          active={true}
-        />,
-      );
-      expect(screen.getByRole("button", { name: "Check again" })).toBeEnabled();
+      const baseSession: TerminalSession = {
+        id: "paired-pane-actions",
+        workspaceId: "daemon:1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
+        cwd: "/remote/repo",
+        worktree: null,
+        backendSessionId: null,
+        lifecycle: "exited",
+      };
+      const { rerender } = render(<TerminalPane session={baseSession} active={true} />);
+      expect(screen.getByTestId("paired-terminal-unavailable")).toHaveTextContent("Reconnecting...");
+      expect(screen.queryByRole("button", { name: "Check again" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Machine settings" })).toBeNull();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(PANE_RECONNECT_RETRY_DELAYS_MS[0]);
+      });
+      expect(refreshSpy).toHaveBeenCalledTimes(1);
+
+      rerender(<TerminalPane session={{ ...baseSession, remoteConnectionState: "expired" }} active={true} />);
+      expect(screen.getByText("Remote session ended")).toBeInTheDocument();
       fireEvent.click(screen.getByRole("button", { name: "Machine settings" }));
       expect(received).toEqual(["remote"]);
     } finally {
+      refreshSpy.mockRestore();
       window.removeEventListener("ferryx:open-settings", listener);
       remoteHostStore.reset();
+      vi.useRealTimers();
     }
   });
 

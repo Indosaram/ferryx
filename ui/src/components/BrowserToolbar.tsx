@@ -33,7 +33,9 @@ import {
   type BrowserShortcutDomEvent,
   type DesignFeedbackTarget,
 } from "../lib/browserTauri";
-import { describeBrowserError } from "../lib/browserErrorText";
+import { plainBrowserError } from "../lib/browserErrorText";
+import type { PlainError } from "../lib/userFacingError";
+import { ErrorNote } from "./ui/ErrorNote";
 import { UrlSecurityIcon } from "./browser/UrlSecurityIcon";
 import { BrowserHistoryMenu } from "./browser/BrowserHistoryMenu";
 import { BrowserOmniboxList, omniboxSuggestionTarget, useOmniboxSuggestions } from "./browser/BrowserOmniboxSuggestions";
@@ -141,8 +143,12 @@ type ExtensionsStatus = "loading" | "error" | BrowserEngineStatus;
 
 /** Every toolbar failure names the action the user took plus plain-words error text so a
  * failed action can never read as a successful one. */
-function actionFailureMessage(action: string, error: unknown, privateTab = false): string {
-  return `${action} failed: ${describeBrowserError(error, { context: action, privateTab })}`;
+function actionFailureError(action: string, error: unknown, privateTab = false): PlainError {
+  return plainBrowserError(error, {
+    lead: `${action} failed:`,
+    context: action,
+    privateTab,
+  });
 }
 
 export type BrowserPaneDragHandleProps = {
@@ -216,7 +222,7 @@ export function BrowserToolbar({
   const [moreOpen, setMoreOpen] = useState(false);
   const [extensionsOpen, setExtensionsOpen] = useState(false);
   const [extensionsStatus, setExtensionsStatus] = useState<ExtensionsStatus>("loading");
-  const [extensionsErrorCode, setExtensionsErrorCode] = useState<string | null>(null);
+  const [extensionsError, setExtensionsError] = useState<PlainError | null>(null);
   const [inputUrl, setInputUrl] = useState(tab.url);
   // Set while the user has typed into the omnibox and not yet submitted, blurred or escaped, so
   // a live URL update from the page cannot overwrite half-typed text.
@@ -244,13 +250,13 @@ export function BrowserToolbar({
   const actionLastSuccessSeqRef = useRef<Record<string, number>>({});
   // Actions up to this sequence were started for the tab this toolbar showed before.
   const actionFloorRef = useRef(0);
-  const [actionErrorState, setActionErrorState] = useState<{ seq: number; action: string; message: string } | null>(null);
-  const actionError = actionErrorState?.message ?? null;
+  const [actionErrorState, setActionErrorState] = useState<{ seq: number; action: string; error: PlainError } | null>(null);
+  const actionError = actionErrorState?.error ?? null;
   const beginToolbarAction = useCallback(() => ++actionSeqRef.current, []);
   const failToolbarAction = useCallback((action: string, error: unknown, seq = ++actionSeqRef.current) => {
     if (seq <= actionFloorRef.current || seq < (actionLastSuccessSeqRef.current[action] ?? 0)) return;
-    const message = actionFailureMessage(action, error, isPrivateTabRef.current);
-    setActionErrorState((current) => (current && seq < current.seq ? current : { seq, action, message }));
+    const plain = actionFailureError(action, error, isPrivateTabRef.current);
+    setActionErrorState((current) => (current && seq < current.seq ? current : { seq, action, error: plain }));
   }, []);
   const succeedToolbarAction = useCallback((action: string, seq: number) => {
     actionLastSuccessSeqRef.current[action] = Math.max(actionLastSuccessSeqRef.current[action] ?? 0, seq);
@@ -311,7 +317,7 @@ export function BrowserToolbar({
     if (!extensionsOpen || isPrivateTab) return;
     let disposed = false;
     setExtensionsStatus("loading");
-    setExtensionsErrorCode(null);
+    setExtensionsError(null);
     void Promise.resolve()
       .then(() => getBrowserEngineStatus())
       .then((status) => {
@@ -319,8 +325,12 @@ export function BrowserToolbar({
       })
       .catch((error: unknown) => {
         if (disposed) return;
-        setExtensionsErrorCode(
-          describeBrowserError(error, { context: "Browser engine check", privateTab: isPrivateTabRef.current }),
+        setExtensionsError(
+          plainBrowserError(error, {
+            lead: "Couldn't check the browser engine:",
+            context: "Browser engine check",
+            privateTab: isPrivateTabRef.current,
+          }),
         );
         setExtensionsStatus("error");
       });
@@ -846,8 +856,7 @@ export function BrowserToolbar({
         onFocusCapture={paneDragHandle?.onFocusCapture}
         onBlurCapture={paneDragHandle?.onBlurCapture}
         className={`relative flex h-9 items-center gap-1.5 px-2.5 ${
-          paneDragHandle ? "cursor-grab touch-none active:cursor-grabbing" : ""
-        } ${paneDragHandle?.isDragging ? "opacity-30" : ""}`}
+          paneDragHandle ? "cursor-grab touch-none active:cursor-grabbing" : ""} ${paneDragHandle?.isDragging ? "opacity-30" : ""}`}
       >
         <div className="flex shrink-0 items-center gap-0.5" onPointerDown={stopDragPropagation}>
           <ToolbarButton
@@ -880,8 +889,7 @@ export function BrowserToolbar({
           onSubmit={handleSubmit}
           onPointerDown={stopDragPropagation}
           className={`flex min-w-0 items-center gap-1.5 ${
-            addressFocused ? "flex-1" : "max-w-[66%] shrink"
-          }`}
+            addressFocused ? "flex-1" : "max-w-[66%] shrink"}`}
         >
           <UrlSecurityIcon url={tab.url} browserId={tab.browserId} className="size-3.5 shrink-0 text-muted-foreground" />
           <div className="group/addr relative flex min-w-0 flex-1 items-center">
@@ -1161,8 +1169,8 @@ export function BrowserToolbar({
           ) : extensionsStatus === "loading" ? (
             <span role="status">Checking the browser engine…</span>
           ) : extensionsStatus === "error" ? (
-            <span role="alert" className="inline-flex items-center gap-1.5 text-destructive">
-              <span>Couldn't check the browser engine: {extensionsErrorCode}</span>
+            <div className="inline-flex min-w-0 flex-1 items-start gap-1.5">
+              <ErrorNote error={extensionsError} className="min-w-0 flex-1 text-[11px]" />
               <button
                 type="button"
                 aria-label="Dismiss"
@@ -1171,7 +1179,7 @@ export function BrowserToolbar({
               >
                 <X className="size-3" aria-hidden="true" />
               </button>
-            </span>
+            </div>
           ) : extensionsStatus.state === "installed" ? (
             <>
               <span>Manage Chromium (CEF) extensions in Settings &gt; Browser.</span>
@@ -1189,8 +1197,8 @@ export function BrowserToolbar({
       ) : null}
 
       {actionError ? (
-        <div role="alert" data-testid="browser-toolbar-error" className="flex items-center justify-between gap-2 border-t border-border/70 px-3 py-1 text-[10px] text-destructive">
-          <span className="min-w-0 flex-1 truncate">{actionError}</span>
+        <div data-testid="browser-toolbar-error" className="flex items-start justify-between gap-2 border-t border-border/70 px-3 py-1 text-[10px]">
+          <ErrorNote error={actionError} className="min-w-0 flex-1 text-[10px]" />
           <button
             type="button"
             aria-label="Dismiss"

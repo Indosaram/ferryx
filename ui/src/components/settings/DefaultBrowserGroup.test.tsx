@@ -63,7 +63,12 @@ describe("DefaultBrowserGroup", () => {
     await waitFor(() => expect(screen.getByTestId("default-browser-action")).toBeTruthy());
     fireEvent.click(screen.getByTestId("default-browser-action"));
 
-    await waitFor(() => expect(screen.getByRole("alert").textContent).toBe("INTERNAL_ERROR"));
+    await waitFor(() => {
+      const alert = screen.getByRole("alert");
+      expect(alert.querySelector("span")?.textContent).toContain("Couldn't make Ferryx the default browser.");
+      expect(alert.querySelector("span")?.textContent).not.toContain("INTERNAL_ERROR");
+      expect(screen.getByTestId("error-detail").textContent).toContain("INTERNAL_ERROR: reg.exe failed");
+    });
   });
 
   it("renders nothing where the platform cannot register a browser", async () => {

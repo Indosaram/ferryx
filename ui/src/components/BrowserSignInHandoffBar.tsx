@@ -14,7 +14,10 @@ import {
   type SignInProvider,
 } from "../lib/browserTauri";
 import { BROWSER_ENGINE_CHANGED_EVENT } from "../lib/browserExtensions";
+import { plainBrowserError } from "../lib/browserErrorText";
+import { errorDetail, type PlainError } from "../lib/userFacingError";
 import type { BrowserTab } from "../lib/types";
+import { ErrorNote } from "./ui/ErrorNote";
 
 /** Emitted by the backend while the Chromium engine downloads. */
 const INSTALL_PROGRESS_EVENT = "browser_engine_install_progress";
@@ -56,12 +59,36 @@ function idpHostOf(url: string): string | null {
   return null;
 }
 
-function errorText(err: unknown): string {
-  if (err && typeof err === "object" && typeof (err as { message?: unknown }).message === "string") {
-    const message = ((err as { message: string }).message).trim();
-    if (message) return message;
+function engineInstallError(err: unknown): PlainError {
+  const failure = parseBrowserEngineFailure(err);
+  const detail = errorDetail(err);
+  switch (failure.reason) {
+    case "diskFull":
+      return {
+        text: "The Chromium engine couldn't be installed because the disk is full.",
+        detail,
+      };
+    case "network":
+      return {
+        text: "The Chromium engine couldn't be downloaded. Check your connection and try again.",
+        detail,
+      };
+    case "versionMismatch":
+      return {
+        text: "The Chromium engine couldn't be installed because the package version doesn't match.",
+        detail,
+      };
+    case "oversized":
+      return {
+        text: "The Chromium engine package was larger than expected and couldn't be installed.",
+        detail,
+      };
+    default:
+      return plainBrowserError(err, {
+        lead: "The Chromium engine couldn't be installed:",
+        context: "Install Chromium engine",
+      });
   }
-  return String(err);
 }
 
 function progressText(progress: InstallProgress | null): string {
@@ -85,7 +112,7 @@ export function BrowserSignInHandoffBar({ tab }: { tab: BrowserTab }) {
   const [menuOpen, setMenuOpen] = useState(false);
   const [busy, setBusy] = useState<"install" | "authSession" | null>(null);
   const [progress, setProgress] = useState<InstallProgress | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | string | null>(null);
   const [dismissedUrl, setDismissedUrl] = useState<string | null>(null);
   // Bumped on every plan request so a late plan of an earlier page is ignored.
   const generation = useRef(0);
@@ -147,7 +174,7 @@ export function BrowserSignInHandoffBar({ tab }: { tab: BrowserTab }) {
   const stale = () => currentUrl.current !== pageUrl;
 
   /** Shows why `failed` did not work and offers the next action, or the decline menu. */
-  const fail = (failed: HandoffAction, message: string) => {
+  const fail = (failed: HandoffAction, message: PlainError | string) => {
     setError(message);
     // Actions are not offered while one runs, so `offered` is current here.
     const rest = offered.filter((action) => action !== failed);
@@ -190,8 +217,7 @@ export function BrowserSignInHandoffBar({ tab }: { tab: BrowserTab }) {
             },
             (err: unknown) => {
               if (stale()) return;
-              const failure = parseBrowserEngineFailure(err);
-              fail(action, failure.message ?? `The Chromium engine could not be installed (${failure.reason ?? failure.code}).`);
+              fail(action, engineInstallError(err));
             },
           )
           .finally(() => setBusy(null));
@@ -203,11 +229,21 @@ export function BrowserSignInHandoffBar({ tab }: { tab: BrowserTab }) {
             (result) => {
               if (stale()) return;
               if (result.outcome === "completed") hide();
-              else if (result.outcome === "unavailable") fail(action, result.reason);
+              else if (result.outcome === "unavailable") {
+                fail(action, {
+                  text: "macOS sign-in isn't available right now.",
+                  detail: result.reason?.trim() || null,
+                });
+              }
               // Cancelled: the tab stays as it is and the bar stays offered.
             },
             (err: unknown) => {
-              if (!stale()) fail(action, errorText(err));
+              if (!stale()) {
+                fail(action, plainBrowserError(err, {
+                  lead: "macOS sign-in failed:",
+                  context: "Sign in with macOS",
+                }));
+              }
             },
           )
           .finally(() => setBusy(null));
@@ -218,7 +254,12 @@ export function BrowserSignInHandoffBar({ tab }: { tab: BrowserTab }) {
             if (!stale()) hide();
           },
           (err: unknown) => {
-            if (!stale()) setError(errorText(err));
+            if (!stale()) {
+              setError(plainBrowserError(err, {
+                lead: "Couldn't open your default browser:",
+                context: "Open in default browser",
+              }));
+            }
           },
         );
         return;
@@ -290,7 +331,7 @@ export function BrowserSignInHandoffBar({ tab }: { tab: BrowserTab }) {
           </button>
         </>
       )}
-      {error ? <span className="text-destructive">{error}</span> : null}
+      {error ? <ErrorNote error={error} className="basis-full text-[11px]" /> : null}
       {declined && menuOpen ? (
         // Rendered in flow (not as a floating popover) so the bar grows and the native page
         // view, which DOM cannot cover, moves below it.

@@ -168,6 +168,7 @@ mod tests {
             width: 2,
             height: 2,
             is_key_frame: false,
+            screen_idle: false,
             total_chunks: count,
             total_size: u32::from(count) * 3 - 2,
         }

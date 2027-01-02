@@ -23,7 +23,7 @@ if (typeof globalThis.document === "undefined") {
   };
 }
 
-const { act, cleanup, fireEvent, render, screen, waitFor } = await import("@testing-library/react");
+const { act, cleanup, fireEvent, render, screen, waitFor, within } = await import("@testing-library/react");
 await import("@testing-library/jest-dom/vitest");
 
 const getRemoteStatus = vi.fn();
@@ -236,8 +236,10 @@ describe("RemoteAccessSection", () => {
       target: { value: "http://relay.my-domain.example" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Apply relay URL" }));
-    expect(await screen.findAllByRole("alert")).not.toHaveLength(0);
-    expect(screen.getByText("Insecure public relay forbidden")).toBeInTheDocument();
+    const alerts = await screen.findAllByRole("alert");
+    expect(alerts).not.toHaveLength(0);
+    expect(alerts[0]).toHaveTextContent("Couldn't apply the relay URL.");
+    expect(within(alerts[0]).getByTestId("error-detail")).toHaveTextContent("Insecure public relay forbidden");
     expect(screen.getByRole("switch", { name: "Remote Access" })).toBeChecked();
     expect(enableRemoteGateway).toHaveBeenCalledTimes(1);
   });
@@ -269,7 +271,8 @@ describe("RemoteAccessSection", () => {
     fireEvent.click(toggle);
 
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("gateway boom");
+    expect(alert).toHaveTextContent("Couldn't update remote access.");
+    expect(within(alert).getByTestId("error-detail")).toHaveTextContent("gateway boom");
   });
 
   it("displays an alert when revoking a device fails", async () => {
@@ -294,7 +297,8 @@ describe("RemoteAccessSection", () => {
     fireEvent.click(confirmBtn);
 
     const alert = await screen.findByRole("alert");
-    expect(alert).toHaveTextContent("revoke boom");
+    expect(alert).toHaveTextContent("Couldn't revoke the device.");
+    expect(within(alert).getByTestId("error-detail")).toHaveTextContent("revoke boom");
   });
 
   it("revokes a paired device after confirmation", async () => {

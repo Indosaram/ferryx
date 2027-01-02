@@ -6,8 +6,10 @@ import {
   listRemoteDevices,
   type RemoteGatewayStatus,
 } from "../../lib/tauri";
+import { plainError, type PlainError } from "../../lib/userFacingError";
 import { PhoneRelayNotice, phoneRelay } from "../PhoneRelayNotice";
 import { Button } from "../ui/button";
+import { ErrorNote } from "../ui/ErrorNote";
 import { WizardStatus } from "./WizardPrimitives";
 
 /** How often the open step re-reads the device list to notice a freshly paired phone. */
@@ -18,12 +20,6 @@ export type PhoneStepProps = {
   onPaired: () => void;
 };
 
-function errorMessage(error: unknown, fallback: string): string {
-  if (error instanceof Error) return error.message;
-  if (error && typeof error === "object" && "message" in error && typeof error.message === "string") return error.message;
-  return fallback;
-}
-
 /**
  * Optional setup step: pair the Ferryx mobile app with this computer.
  * Never turns the gateway on by itself; the user has to press the button.
@@ -32,7 +28,7 @@ export function PhoneStep({ paired, onPaired }: PhoneStepProps): JSX.Element {
   const [status, setStatus] = useState<RemoteGatewayStatus | null>(null);
   const [statusError, setStatusError] = useState(false);
   const [enabling, setEnabling] = useState(false);
-  const [enableError, setEnableError] = useState<string | null>(null);
+  const [enableError, setEnableError] = useState<PlainError | null>(null);
   const baselineRef = useRef<Set<string> | null>(null);
   const onPairedRef = useRef(onPaired);
   onPairedRef.current = onPaired;
@@ -77,7 +73,7 @@ export function PhoneStep({ paired, onPaired }: PhoneStepProps): JSX.Element {
         relayUrl: phoneRelay(status?.relayUrl).url,
       }));
     } catch (error: unknown) {
-      setEnableError(errorMessage(error, "Failed to turn on remote access"));
+      setEnableError(plainError(error, "Couldn't turn on remote access."));
     } finally {
       setEnabling(false);
     }
@@ -88,7 +84,7 @@ export function PhoneStep({ paired, onPaired }: PhoneStepProps): JSX.Element {
       <div data-testid="onboarding-phone-connected" className="space-y-2">
         <WizardStatus tone="success" label="Phone connected" />
         <p className="text-[12px] text-muted-foreground">
-          Manage paired devices any time in Settings &gt; Remote.
+          {"Manage paired devices any time in Settings > Remote."}
         </p>
       </div>
     );
@@ -97,12 +93,14 @@ export function PhoneStep({ paired, onPaired }: PhoneStepProps): JSX.Element {
   return (
     <div className="space-y-4">
       {statusError ? (
-        <p role="alert" className="text-[12px] text-status-warning">Remote access status is unavailable.</p>
+        <p role="alert" className="text-[12px] text-status-warning">
+          Remote access status is unavailable.
+        </p>
       ) : null}
       {status && !status.enabled ? (
         <div className="space-y-2">
           <p className="text-[12px] text-muted-foreground">
-            Remote access is off. Turn it on so your phone can reach this computer. The connection goes through {phoneRelay(status.relayUrl).name}.
+            {`Remote access is off. Turn it on so your phone can reach this computer. The connection goes through ${phoneRelay(status.relayUrl).name}.`}
           </p>
           <Button
             type="button"
@@ -118,7 +116,7 @@ export function PhoneStep({ paired, onPaired }: PhoneStepProps): JSX.Element {
       {status?.enabled && status.mode !== "relay" ? (
         <PhoneRelayNotice relayUrl={status.relayUrl} disabled={enabling} onSwitch={() => void turnOnRelay()} />
       ) : null}
-      {enableError ? <p role="alert" className="text-[12px] text-destructive">{enableError}</p> : null}
+      {enableError ? <ErrorNote error={enableError} /> : null}
       {status?.enabled && status.mode === "relay" ? (
         <p data-testid="onboarding-phone-sign-in" className="text-[12px] text-foreground">
           Open the Ferryx app on your phone and sign in with the same email as on this computer. No code is needed.

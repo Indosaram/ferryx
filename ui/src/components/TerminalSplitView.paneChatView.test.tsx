@@ -305,7 +305,7 @@ describe("TerminalSplitView remote pane chat binding", () => {
       <TerminalSplitView layout={layout("chat")} sessions={{ "session-1": pairedSession({ backendSessionId, lifecycle: "starting" }) }} {...remote} />,
     );
     expect(notice()).toHaveAttribute("data-chat-binding", "connecting");
-    expect(notice()).toHaveTextContent("Connecting chat to Host A...");
+    expect(notice()).toHaveTextContent("Connecting chat to Host A…");
     expect(notice()).not.toHaveTextContent("Reopen this pane");
     expect(screen.queryByTestId("chat-pane")).toBeNull();
     expect(screen.getByTestId("pane-terminal-layer")).not.toHaveClass("invisible");
@@ -328,7 +328,7 @@ describe("TerminalSplitView remote pane chat binding", () => {
     expect(notice()).toHaveAttribute("data-chat-binding", "connecting");
     act(() => { vi.advanceTimersByTime(1); });
     expect(notice()).toHaveAttribute("data-chat-binding", "failed");
-    expect(notice()).toHaveTextContent("Could not connect chat to Host A.");
+    expect(notice()).toHaveTextContent("Couldn't connect chat to Host A.");
     expect(screen.getByTestId("pane-terminal-layer")).not.toHaveClass("invisible");
 
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
@@ -348,7 +348,7 @@ describe("TerminalSplitView remote pane chat binding", () => {
     render(<TerminalSplitView layout={layout("chat")} sessions={sessions} onReconnectAgentSession={onReconnectAgentSession} {...remote} />);
 
     expect(notice()).toHaveAttribute("data-chat-binding", "failed");
-    expect(notice()).toHaveTextContent("Could not connect chat to Host A.");
+    expect(notice()).toHaveTextContent("Couldn't connect chat to Host A.");
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(onReconnectAgentSession).toHaveBeenCalledWith("session-1");
   });

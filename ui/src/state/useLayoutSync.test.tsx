@@ -52,6 +52,7 @@ vi.mock("./layoutSync", async (importOriginal) => {
         stop: syncMocks.stop,
         localChanged: syncMocks.localChanged,
         panesChanged: () => undefined,
+        readAgain: () => undefined,
         memory: () => ({ known: null, seen: null, unanswered: [], doubted: new Set<string>(), mine: [], named: new Set<string>() }),
       };
     },

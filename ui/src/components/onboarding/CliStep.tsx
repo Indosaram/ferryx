@@ -2,7 +2,9 @@ import { useEffect, useRef, useState } from "react";
 
 import { getCliLauncherStatus, installCliLauncher } from "../../lib/tauri";
 import type { CliLauncherStatus } from "../../lib/types";
+import { plainError, type PlainError } from "../../lib/userFacingError";
 import { Button } from "../ui/button";
+import { ErrorNote } from "../ui/ErrorNote";
 import {
   WizardRow,
   WizardRowList,
@@ -16,19 +18,22 @@ export type CliStepProps = {
   onInstalled?: (status: CliLauncherStatus) => void;
 };
 
-const INSTALL_FAILED_MESSAGE = "Installing the Ferryx CLI failed.";
-
-const CORE_EXAMPLES: ReadonlyArray<{ command: string; description: string }> = [
-  {
-    command: "ferryx open src/main.rs:42",
-    description: "Open a file in Ferryx, optionally at a line and column.",
-  },
-];
-
-const BROWSER_EXAMPLE = {
-  command: "ferryx browser list",
-  description: "List built-in browser tabs; scripts and agents drive them with ferryx browser.",
-};
+function cliExamples(advancedFeatures: boolean | undefined): ReadonlyArray<{ command: string; description: string }> {
+  const core = [
+    {
+      command: "ferryx open src/main.rs:42",
+      description: "Open a file in Ferryx, optionally at a line and column.",
+    },
+  ];
+  if (advancedFeatures === false) return core;
+  return [
+    ...core,
+    {
+      command: "ferryx browser list",
+      description: "List built-in browser tabs; scripts and agents drive them with ferryx browser.",
+    },
+  ];
+}
 
 function isDmgExecutablePath(exe: string | null | undefined): boolean {
   if (!exe) return false;
@@ -39,7 +44,7 @@ export function CliStep(props: CliStepProps): JSX.Element {
   const [cliStatus, setCliStatus] = useState<CliLauncherStatus | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [installing, setInstalling] = useState(false);
-  const [installError, setInstallError] = useState<string | null>(null);
+  const [installError, setInstallError] = useState<PlainError | null>(null);
 
   const mountedRef = useRef(true);
   const loadCliStatusRef = useRef(props.loadCliStatus ?? getCliLauncherStatus);
@@ -81,19 +86,8 @@ export function CliStep(props: CliStepProps): JSX.Element {
       }
     } catch (err) {
       if (mountedRef.current) {
-        const structuredMessage =
-          typeof err === "object" &&
-          err !== null &&
-          "message" in err &&
-          typeof (err as { message?: unknown }).message === "string"
-            ? (err as { message: string }).message
-            : null;
         setInstallError(
-          err instanceof Error
-            ? err.message
-            : structuredMessage && structuredMessage.trim().length > 0
-              ? structuredMessage
-              : INSTALL_FAILED_MESSAGE,
+          plainError(err, "Installing the Ferryx CLI failed."),
         );
       }
     } finally {
@@ -102,10 +96,7 @@ export function CliStep(props: CliStepProps): JSX.Element {
   }
 
   const cli = cliStatus;
-  const examples =
-    props.advancedFeatures === false
-      ? CORE_EXAMPLES
-      : [...CORE_EXAMPLES, BROWSER_EXAMPLE];
+  const examples = cliExamples(props.advancedFeatures);
   const runningFromDmg = isDmgExecutablePath(cli?.activeExecutable);
 
   return (
@@ -184,14 +175,12 @@ export function CliStep(props: CliStepProps): JSX.Element {
 
           {runningFromDmg ? (
             <p role="alert" data-testid="onboarding-cli-dmg-warning" className="mt-2 text-[12px] text-status-warning">
-              Ferryx appears to be running from a mounted disk image ({cli.activeExecutable}). Drag Ferryx.app to Applications before installing the CLI so the symlink does not break when the volume is ejected.
+              {`Ferryx appears to be running from a mounted disk image (${cli.activeExecutable}). Drag Ferryx.app to Applications before installing the CLI so the symlink does not break when the volume is ejected.`}
             </p>
           ) : null}
 
           {installError ? (
-            <p role="alert" className="mt-2 text-[12px] text-status-warning">
-              {installError}
-            </p>
+            <ErrorNote error={installError} className="mt-2 text-status-warning" />
           ) : null}
         </>
       ) : (

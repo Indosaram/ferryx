@@ -1,4 +1,5 @@
 import { toast } from "sonner";
+import { toastError } from "../../../lib/toastError";
 import { requestBrowserAgentAction, type BrowserAgentAttachment } from "../../../lib/browserAgentAttach";
 import { isPrivateBrowserProfileId } from "../../../lib/browserSettings";
 import { copyTextToClipboard } from "../../../lib/clipboard";
@@ -187,7 +188,7 @@ export function openMahoTabContextMenu(options: OpenMahoTabContextMenuOptions): 
       } else if (id === "favorite") {
         addTabToFavorites(store, tab.browserId);
       } else if (id === "unload") {
-        void suspendMahoTab(store, tab.browserId).catch(() => toast.error("Could not unload tab"));
+        void suspendMahoTab(store, tab.browserId).catch((error: unknown) => toastError(error, "Couldn't unload the tab."));
       } else if (id === "view-live-on-machine" && liveViewOffer && onViewLive) {
         onViewLive(tab.browserId, liveViewOffer);
       } else if (id.startsWith(SEND_LOGIN_PREFIX) && onSendLogin) {
@@ -204,9 +205,9 @@ export function openMahoTabContextMenu(options: OpenMahoTabContextMenuOptions): 
         void copyTextToClipboard(tab.url).then(
           (ok) => {
             if (ok) toast.success("Copied URL");
-            else toast.error("Failed to copy URL");
+            else toast.error("Couldn't copy the URL.");
           },
-          () => toast.error("Failed to copy URL"),
+          (error: unknown) => toastError(error, "Couldn't copy the URL."),
         );
       } else if (id === "agent-attach") {
         requestBrowserAgentAction({ browserId: tab.browserId, action: "attach" });

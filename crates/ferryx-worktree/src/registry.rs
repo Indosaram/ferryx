@@ -44,26 +44,6 @@ impl WorkspaceRegistry {
         Ok(workspace_id)
     }
 
-    /// Registers (or updates idempotently) a plain-directory workspace pinned to `dir` without
-    /// walking up to an ancestor Git repository.
-    pub fn register_plain_dir(
-        &self,
-        workspace_id: impl AsRef<str>,
-        dir: impl AsRef<Path>,
-    ) -> Result<(), WorktreeError> {
-        let workspace_id = Self::validate_workspace_id(workspace_id.as_ref())?.to_string();
-        let manager = WorktreeManager::try_new_plain_dir(dir.as_ref().to_path_buf())?;
-        let mut workspaces = self.workspaces.write();
-        if let Some(existing) = workspaces.get(&workspace_id) {
-            if existing.repo_root() == manager.repo_root() {
-                return Ok(());
-            }
-        }
-        workspaces.insert(workspace_id, manager);
-        self.note_membership_change();
-        Ok(())
-    }
-
     pub fn register(
         &self,
         workspace_id: impl AsRef<str>,

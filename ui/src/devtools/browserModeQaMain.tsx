@@ -16,8 +16,6 @@ import { browserMediaStore } from "../lib/browserMedia";
 import { BROWSER_MODE_SHORTCUT_EVENT, useMahoBrowserShell } from "../components/browser/maho/MahoBrowserShell";
 import type { BrowserAgentActivity } from "../components/browser/maho/MahoAgentControl";
 import { MahoLibraryMode, type MahoLibraryCategory } from "../components/browser/maho/MahoLibraryMode";
-import { spacePaletteStyle } from "../components/browser/maho/mahoSpacePalette";
-import { useMahoThemeBase } from "../components/browser/maho/mahoThemeBase";
 import { APPEARANCE_SETTINGS_STORAGE_KEY } from "../lib/storageKeys";
 import { browserStore } from "../state/browserStore";
 import type { DownloadRecord } from "../lib/browserTauri";
@@ -147,11 +145,10 @@ mockIPC((command) => {
 function seedFullBrowserStore() {
   const defaultSpaceId = browserStore.getState().activeSpaceId;
   browserStore.renameSpace(defaultSpaceId, "Workspace");
-  browserStore.recolorSpace(defaultSpaceId, "#2e8de6");
   browserStore.setSpaceIcon(defaultSpaceId, "Code");
 
-  const research = browserStore.createSpace({ name: "Research", color: "#8a2ee6", icon: "BookOpen" });
-  const personal = browserStore.createSpace({ name: "Personal", color: "#e62e86", icon: "House" });
+  const research = browserStore.createSpace({ name: "Research", icon: "BookOpen" });
+  const personal = browserStore.createSpace({ name: "Personal", icon: "House" });
 
   // Favorites (4 tiles)
   const favs = [
@@ -525,17 +522,15 @@ function Harness() {
     };
   }, []);
 
-  const themeBase = useMahoThemeBase(theme);
   const libCat = libraryCategoryForView(view);
   if (libCat) {
     return (
       <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
-        <div className="w-12 shrink-0 border-r border-border bg-sidebar" data-testid="harness-activity-rail" />
+        <div className="w-12 shrink-0 border-r border-border bg-card" data-testid="harness-activity-rail" />
         <div
-          className="relative flex h-full w-[472px] shrink-0 border-r border-border"
+          className="relative flex h-full w-[472px] shrink-0 border-r border-border bg-worktree-sidebar text-worktree-sidebar-foreground"
           data-maho-space="space-default"
           data-maho-scheme={theme}
-          style={spacePaletteStyle("#2e8de6", theme, themeBase) as React.CSSProperties}
         >
           <MahoLibraryMode
             store={browserStore}
@@ -557,7 +552,7 @@ function Harness() {
       {view === "mini-media" ? (
         <style>{`.qa-expand-now-playing .maho-now-playing__metadata { display: block !important; }`}</style>
       ) : null}
-      <div className="w-12 shrink-0 border-r border-border bg-sidebar" data-testid="harness-activity-rail" />
+      <div className="w-12 shrink-0 border-r border-border bg-card" data-testid="harness-activity-rail" />
       {shell.drawer}
       {shell.canvas}
       {shell.overlays}

@@ -5,9 +5,10 @@ import { useTranslation } from "react-i18next";
 import * as api from "../../api";
 import type { ScreenedSender } from "../../types";
 import { Avatar } from "../ui/Avatar";
-import { useToast } from "../ui/Toast";
-import { cn, getErrorMessage } from "../../lib/utils";
+import { errorToastMessage, useToast } from "../ui/Toast";
+import { cn } from "../../lib/utils";
 import { listen } from "../../events";
+import { tr } from "../../i18n/language";
 
 export interface GatekeeperBannerProps {
   accountId?: string;
@@ -96,7 +97,13 @@ export function GatekeeperBanner({
       toast("success", t("gatekeeper.approved", "Sender approved"), sender.sender_email);
       onDecision?.("approved", sender);
     } catch (err) {
-      toast("error", getErrorMessage(err, "Failed to approve sender"));
+      toast(
+        "error",
+        errorToastMessage(
+          err,
+          t("gatekeeper.approveFailed", tr("Couldn't approve the sender.", "보낸 사람을 승인하지 못했습니다.")),
+        ),
+      );
     } finally {
       setBusyKey(null);
     }
@@ -116,7 +123,13 @@ export function GatekeeperBanner({
       toast("success", t("gatekeeper.blocked", "Sender blocked"), sender.sender_email);
       onDecision?.("blocked", sender);
     } catch (err) {
-      toast("error", getErrorMessage(err, "Failed to block sender"));
+      toast(
+        "error",
+        errorToastMessage(
+          err,
+          t("gatekeeper.blockFailed", tr("Couldn't block the sender.", "보낸 사람을 차단하지 못했습니다.")),
+        ),
+      );
     } finally {
       setBusyKey(null);
     }

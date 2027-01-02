@@ -10,6 +10,10 @@ const registeredUpdaterCommands = new Set(
     [...(handler[1] ?? "").matchAll(/crate::ipc::updater::(\w+)\s*,/g)].map((entry) => entry[1]),
   ),
 );
+const defaultCapability = JSON.parse(
+  readFileSync(resolve(__dirname, "../../../src-tauri/capabilities/default.json"), "utf8"),
+) as { webviews?: string[]; permissions?: string[] };
+const defaultPermissions = new Set(defaultCapability.permissions ?? []);
 
 // Fake backend for `cmd_updater_check`: resolves to an offer or null.
 const check = vi.fn();
@@ -48,6 +52,32 @@ const UPDATER_COMMANDS: Record<string, (args: unknown) => Promise<unknown>> = {
 
 vi.mock("@tauri-apps/plugin-process", () => ({ relaunch: (...args: unknown[]) => relaunch(...args) }));
 vi.mock("@tauri-apps/api/app", () => ({ getVersion: (...args: unknown[]) => getVersion(...args) }));
+type CloseRequestedHandler = (event: { preventDefault: () => void }) => void;
+let closeRequestedHandler: CloseRequestedHandler | null = null;
+const windowUnlisten = vi.fn();
+const defaultWindowDestroy = async () => {
+  if (!defaultPermissions.has("core:window:allow-destroy")) {
+    throw new Error("window.destroy not allowed without core:window:allow-destroy in capabilities/default.json");
+  }
+};
+const defaultWindowClose = async () => {
+  if (!defaultPermissions.has("core:window:allow-close")) {
+    throw new Error("window.close not allowed without core:window:allow-close in capabilities/default.json");
+  }
+};
+const windowDestroy = vi.fn(defaultWindowDestroy);
+const windowClose = vi.fn(defaultWindowClose);
+const onCloseRequested = vi.fn(async (handler: CloseRequestedHandler) => {
+  closeRequestedHandler = handler;
+  return windowUnlisten;
+});
+vi.mock("@tauri-apps/api/window", () => ({
+  getCurrentWindow: () => ({
+    onCloseRequested,
+    destroy: windowDestroy,
+    close: windowClose,
+  }),
+}));
 vi.mock("@tauri-apps/api/core", () => ({
   isTauri: () => isTauri(),
   Channel: class {
@@ -928,6 +958,20 @@ describe("non-Tauri runtime", () => {
 });
 
 describe("window close guards", () => {
+  beforeEach(() => {
+    closeRequestedHandler = null;
+    onCloseRequested.mockClear();
+    windowUnlisten.mockClear();
+    windowDestroy.mockReset();
+    windowDestroy.mockImplementation(defaultWindowDestroy);
+    windowClose.mockReset();
+    windowClose.mockImplementation(defaultWindowClose);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it("keeps running every registered guard", async () => {
     const updater = await freshModule();
     const first = vi.fn();
@@ -940,5 +984,93 @@ describe("window close guards", () => {
 
     expect(first).toHaveBeenCalledTimes(1);
     expect(second).not.toHaveBeenCalled();
+  });
+
+  it("flushes registered guards on plain window close before destroying the window", async () => {
+    const updater = await freshModule();
+    let finishGuard!: () => void;
+    const guard = vi.fn(() => new Promise<void>((resolve) => { finishGuard = resolve; }));
+    const preventDefault = vi.fn();
+
+    const remove = updater.registerWindowCloseGuard(guard);
+    await Promise.resolve();
+    expect(onCloseRequested).toHaveBeenCalledTimes(1);
+
+    closeRequestedHandler!({ preventDefault });
+    expect(preventDefault).toHaveBeenCalledTimes(1);
+    expect(guard).toHaveBeenCalledTimes(1);
+    expect(windowDestroy).not.toHaveBeenCalled();
+
+    finishGuard();
+    await vi.waitFor(() => expect(windowDestroy).toHaveBeenCalledTimes(1));
+    remove();
+    expect(windowUnlisten).toHaveBeenCalledTimes(1);
+  });
+
+  it("times out a hanging close guard and still destroys the window", async () => {
+    vi.useFakeTimers();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const updater = await freshModule();
+    const hangingGuard = vi.fn(() => new Promise<void>(() => {}));
+    const preventDefault = vi.fn();
+
+    const remove = updater.registerWindowCloseGuard(hangingGuard);
+    await Promise.resolve();
+
+    closeRequestedHandler!({ preventDefault });
+    expect(preventDefault).toHaveBeenCalledTimes(1);
+    expect(windowDestroy).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(updater.CLOSE_GUARD_FLUSH_TIMEOUT_MS);
+    expect(windowDestroy).toHaveBeenCalledTimes(1);
+    expect(warn).toHaveBeenCalled();
+
+    remove();
+    warn.mockRestore();
+  });
+
+  it("flushes only once when close is requested repeatedly while flushing", async () => {
+    const updater = await freshModule();
+    let finishGuard!: () => void;
+    const guard = vi.fn(() => new Promise<void>((resolve) => { finishGuard = resolve; }));
+    const preventDefault = vi.fn();
+
+    const remove = updater.registerWindowCloseGuard(guard);
+    await Promise.resolve();
+
+    closeRequestedHandler!({ preventDefault });
+    closeRequestedHandler!({ preventDefault });
+    expect(preventDefault).toHaveBeenCalledTimes(2);
+    expect(guard).toHaveBeenCalledTimes(1);
+
+    finishGuard();
+    await vi.waitFor(() => expect(windowDestroy).toHaveBeenCalledTimes(1));
+    remove();
+  });
+
+  it("grants core:window:allow-destroy in capabilities/default.json for main and ws-* windows", () => {
+    expect(defaultCapability.webviews).toEqual(expect.arrayContaining(["main", "ws-*"]));
+    expect(defaultPermissions.has("core:window:allow-destroy")).toBe(true);
+  });
+
+  it("detaches the close listener and logs when destroy() fails so the next native close works", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    windowDestroy.mockRejectedValueOnce(new Error("window.destroy refused"));
+    const updater = await freshModule();
+    const guard = vi.fn();
+    const preventDefault = vi.fn();
+
+    const remove = updater.registerWindowCloseGuard(guard);
+    await Promise.resolve();
+
+    closeRequestedHandler!({ preventDefault });
+    await vi.waitFor(() => expect(windowUnlisten).toHaveBeenCalledTimes(1));
+    expect(guard).toHaveBeenCalledTimes(1);
+    expect(windowDestroy).toHaveBeenCalledTimes(1);
+    expect(windowClose).not.toHaveBeenCalled();
+    expect(error).toHaveBeenCalled();
+
+    remove();
+    error.mockRestore();
   });
 });

@@ -42,4 +42,15 @@ describe("PhoneSupervisorSettings", () => {
     await screen.findByTestId("phone-supervisor-settings-unavailable");
     expect(paths).toEqual(["/api/v1/capabilities"]);
   });
+
+  it("shows update instructions without a desktop settings button when capabilities fail with SUPERVISOR_HOLDER_OUTDATED", async () => {
+    const fetchLike: SupervisorFetch = async () =>
+      json({ error: { code: "SUPERVISOR_HOLDER_OUTDATED", message: "old", details: { hostLabel: "Mini" } } }, 503);
+    render(<PhoneSupervisorSettings fetchLike={fetchLike} />);
+
+    const note = await screen.findByTestId("supervisor-reconnecting");
+    expect(note).toHaveAttribute("data-action", "update");
+    expect(note).toHaveTextContent("Update Ferryx on Mini.");
+    expect(screen.queryByTestId("supervisor-open-machine-settings")).toBeNull();
+  });
 });

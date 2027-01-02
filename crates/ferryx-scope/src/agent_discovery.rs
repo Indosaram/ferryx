@@ -957,6 +957,27 @@ fn lsof_session_id(pid: u32, _agent_type: &str) -> Option<String> {
     None
 }
 
+/// Returns the session id only when every matched open path belongs to one conversation.
+/// Multiple distinct session ids open on the same process are ambiguous and return `None`.
+#[cfg(any(not(windows), test))]
+fn unique_session_id_from_paths<S: AsRef<str>>(
+    agent_type: &str,
+    paths: impl IntoIterator<Item = S>,
+) -> Option<String> {
+    let mut found: Option<String> = None;
+    for path in paths {
+        let Some(id) = extract_session_id_from_path(agent_type, path.as_ref()) else {
+            continue;
+        };
+        match &found {
+            Some(existing) if existing != &id => return None,
+            Some(_) => {}
+            None => found = Some(id),
+        }
+    }
+    found
+}
+
 #[cfg(not(windows))]
 fn lsof_session_id(pid: u32, agent_type: &str) -> Option<String> {
     // Linux can name a process's open files without lsof, which minimal hosts (Arch, containers)
@@ -980,20 +1001,21 @@ fn lsof_session_id(pid: u32, agent_type: &str) -> Option<String> {
             "-Fn",
         ]),
     )?;
-    String::from_utf8(stdout)
-        .ok()?
-        .lines()
-        .filter_map(|line| line.strip_prefix('n'))
-        .find_map(|path| extract_session_id_from_path(agent_type, path))
+    let stdout = String::from_utf8(stdout).ok()?;
+    unique_session_id_from_paths(
+        agent_type,
+        stdout.lines().filter_map(|line| line.strip_prefix('n')),
+    )
 }
 
 /// The session named by any open file of a process, read from its `/proc/<pid>/fd` symlinks.
 #[cfg(any(target_os = "linux", all(test, unix)))]
 fn proc_fd_session_id(fd_dir: &std::path::Path, agent_type: &str) -> Option<String> {
-    std::fs::read_dir(fd_dir)
+    let targets = std::fs::read_dir(fd_dir)
         .ok()?
         .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
-        .find_map(|target| extract_session_id_from_path(agent_type, &target.to_string_lossy()))
+        .map(|target| target.to_string_lossy().into_owned());
+    unique_session_id_from_paths(agent_type, targets)
 }
 
 pub fn extract_session_id_from_path(agent_type: &str, path: &str) -> Option<String> {
@@ -2271,6 +2293,65 @@ mod tests {
             Some("01a16459-7484-7793-9e7d-90f67df3379f".to_string())
         );
         assert_eq!(proc_fd_session_id(fd_dir.path(), "droid"), None);
+    }
+
+    #[test]
+    fn open_file_discovery_rejects_multiple_distinct_sessions_and_accepts_same_session_handles() {
+        let first = "76a07aec-16fc-4700-9d83-0726bad9de7f";
+        let second = "88b18bfd-270d-4811-ae94-1837cbe0ef80";
+        // Same conversation across .db / .db-wal / .db-shm resolves cleanly.
+        assert_eq!(
+            unique_session_id_from_paths(
+                "antigravity",
+                [
+                    "/dev/null".to_string(),
+                    format!("/Users/indo/.gemini/antigravity-cli/conversations/{first}.db"),
+                    format!("/Users/indo/.gemini/antigravity-cli/conversations/{first}.db-wal"),
+                    format!("/Users/indo/.gemini/antigravity-cli/conversations/{first}.db-shm"),
+                ],
+            ),
+            Some(first.to_string())
+        );
+        // Two distinct open conversation DBs are ambiguous and must return None rather than
+        // binding whichever fd came first.
+        assert_eq!(
+            unique_session_id_from_paths(
+                "antigravity",
+                [
+                    format!("/Users/indo/.gemini/antigravity-cli/conversations/{first}.db"),
+                    format!("/Users/indo/.gemini/antigravity-cli/conversations/{second}.db"),
+                ],
+            ),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proc_fd_walk_rejects_multiple_distinct_open_sessions() {
+        let fd_dir = tempfile::tempdir().expect("fd dir");
+        let first = "76a07aec-16fc-4700-9d83-0726bad9de7f";
+        let second = "88b18bfd-270d-4811-ae94-1837cbe0ef80";
+        std::os::unix::fs::symlink(
+            format!("/Users/indo/.gemini/antigravity-cli/conversations/{first}.db"),
+            fd_dir.path().join("5"),
+        )
+        .expect("first link");
+        std::os::unix::fs::symlink(
+            format!("/Users/indo/.gemini/antigravity-cli/conversations/{first}.db-wal"),
+            fd_dir.path().join("6"),
+        )
+        .expect("first wal link");
+        assert_eq!(
+            proc_fd_session_id(fd_dir.path(), "antigravity"),
+            Some(first.to_string())
+        );
+        std::os::unix::fs::symlink(
+            format!("/Users/indo/.gemini/antigravity-cli/conversations/{second}.db"),
+            fd_dir.path().join("7"),
+        )
+        .expect("second link");
+        assert_eq!(proc_fd_session_id(fd_dir.path(), "antigravity"), None);
     }
 
     #[test]

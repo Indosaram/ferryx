@@ -21,8 +21,12 @@ function nodeMachineId(machineKey: string | undefined): string | null {
   return machineKey?.startsWith("machine:") ? machineKey.slice("machine:".length) : null;
 }
 
+const REMOTE_LANE_RANK_TIER = 2 ** 24;
+
 /**
- * Applies complete lifecycle rows to the remote's existing sidebar, with no network read.
+ * Applies complete lifecycle rows to the remote's existing sidebar, with no network read, and
+ * re-sorts each project's rows using the same section-tier rules desktop `laneOrderScope` uses
+ * (unless any matched row in the project regressed in revision).
  *
  * A row keeps the key its desktop published. One from an older snapshot without a key gets one
  * here: machine-qualified when the frame says the holder stores key format 2 and the row names its
@@ -32,20 +36,99 @@ export function applyLaneLifecycleModel(sidebar: SidebarModel, model: LaneLifecy
   const rows = new Map([...model.sections.flatMap((section) => section.rows), ...(model.archived ?? [])]
     .map((row) => [row.worktreeKey, row] as const));
   const qualified = model.keyFormat === QUALIFIED_LANE_KEY_FORMAT;
+  const sectionKeyIndex = new Map<string, Map<string, number>>();
+  for (const section of model.sections) {
+    sectionKeyIndex.set(
+      section.workspaceId,
+      new Map(section.rows.map((row, index) => [row.worktreeKey, index] as const)),
+    );
+  }
   return {
     ...sidebar,
-    projects: sidebar.projects.map((project) => ({
-      ...project,
-      worktrees: project.worktrees.map((node) => {
+    projects: sidebar.projects.map((project) => {
+      let regressed = false;
+      const patched = project.worktrees.map((node) => {
         const key = node.lifecycleKey ?? laneLifecycleKey({
           workspaceId: node.workspaceId, path: node.path, worktreeSlug: node.worktreeSlug,
           machineId: qualified ? nodeMachineId(node.machineKey) : null,
         });
         const row = rows.get(key);
-        if (!row || (row.revision ?? -Infinity) < (node.lifecycleRevision ?? -Infinity)) return node;
+        if (!row) return node;
+        if ((row.revision ?? -Infinity) < (node.lifecycleRevision ?? -Infinity)) {
+          regressed = true;
+          return node;
+        }
         return { ...node, lifecycleKey: key, lifecycleRevision: row.revision, lifecycle: row.effectiveState, pinnedTabs: row.pinnedTabs, pullRequest: row.pullRequest ?? null };
-      }),
-    })),
+      });
+      if (regressed || patched.length < 2) {
+        return { ...project, worktrees: patched };
+      }
+      const projectKeys = new Set(patched.map((node) => node.lifecycleKey));
+      const isPrimary = (id: string) => id === project.primaryWorkspaceId || id === project.groupId;
+      const hasQualifiedMember = qualified && (
+        project.members.some((member) => member.machineId !== null) ||
+        patched.some((node) => node.lifecycleKey.includes("~") || node.machineKey?.startsWith("machine:"))
+      );
+      // Match desktop `laneOrderScope`:
+      // - under key format 2, groups with any qualified member read ONLY qualified `<machine>~<ws>`
+      //   sections (ordered lexicographically), never falling back to stray unqualified `ssh:` sections;
+      // - under legacy format, groups read ONLY their primary/group section.
+      const matchingSectionIds = model.sections
+        .filter((section) => {
+          if (hasQualifiedMember && !section.workspaceId.includes("~")) return false;
+          if (!qualified && !isPrimary(section.workspaceId)) return false;
+          return section.rows.some((row) => projectKeys.has(row.worktreeKey));
+        })
+        .map((section) => section.workspaceId);
+      if (matchingSectionIds.length === 0) {
+        return { ...project, worktrees: patched };
+      }
+      matchingSectionIds.sort((left, right) => {
+        if (qualified) {
+          const leftQual = left.includes("~");
+          const rightQual = right.includes("~");
+          if (leftQual !== rightQual) return leftQual ? -1 : 1;
+          if (!leftQual && !rightQual) {
+            const leftPrimary = isPrimary(left);
+            const rightPrimary = isPrimary(right);
+            if (leftPrimary !== rightPrimary) return leftPrimary ? -1 : 1;
+          }
+        } else {
+          const leftPrimary = isPrimary(left);
+          const rightPrimary = isPrimary(right);
+          if (leftPrimary !== rightPrimary) return leftPrimary ? -1 : 1;
+        }
+        return left < right ? -1 : left > right ? 1 : 0;
+      });
+      const rankByKey = new Map<string, number>();
+      for (let tier = 0; tier < matchingSectionIds.length; tier += 1) {
+        const indexMap = sectionKeyIndex.get(matchingSectionIds[tier]!);
+        if (!indexMap) continue;
+        for (const [worktreeKey, idx] of indexMap) {
+          if (!rankByKey.has(worktreeKey)) {
+            rankByKey.set(worktreeKey, tier * REMOTE_LANE_RANK_TIER + idx);
+          }
+        }
+      }
+      let alreadyOrdered = true;
+      let prevRank = -1;
+      for (const node of patched) {
+        const rank = rankByKey.get(node.lifecycleKey) ?? Number.MAX_SAFE_INTEGER;
+        if (rank < prevRank) {
+          alreadyOrdered = false;
+          break;
+        }
+        prevRank = rank;
+      }
+      const worktrees = alreadyOrdered
+        ? patched
+        : [...patched].sort(
+            (left, right) =>
+              (rankByKey.get(left.lifecycleKey) ?? Number.MAX_SAFE_INTEGER) -
+              (rankByKey.get(right.lifecycleKey) ?? Number.MAX_SAFE_INTEGER),
+          );
+      return { ...project, worktrees };
+    }),
   };
 }
 

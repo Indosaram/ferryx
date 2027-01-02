@@ -9,6 +9,8 @@ import {
   type ArchiveEntryPreview,
   type FilePreviewStructuredPayload,
 } from "../lib/filePreviewExtras";
+import type { PlainError } from "../lib/userFacingError";
+import { ErrorNote } from "./ui/ErrorNote";
 
 type ArchivePayload = Extract<FilePreviewStructuredPayload, { kind: "archive" }>;
 
@@ -21,7 +23,7 @@ export function FilePreviewArchive({
 }: {
   readonly payload: ArchivePayload;
   readonly loadingEntry?: boolean;
-  readonly entryError?: string | null;
+  readonly entryError?: PlainError | string | null;
   readonly onSelectEntry?: (entryPath: string) => void;
   readonly onClearEntry?: () => void;
 }) {
@@ -236,7 +238,7 @@ export function FilePreviewArchive({
                 Reading entry…
               </div>
             ) : entryError ? (
-              <div className="p-4 text-xs text-muted-foreground">{entryError}</div>
+              <ErrorNote error={entryError} className="p-4 text-xs" />
             ) : entryPreview ? (
               <pre className="selectable min-h-0 flex-1 overflow-auto p-3 font-mono text-[12px] leading-5 whitespace-pre-wrap break-words">
                 {entryPreview.text}

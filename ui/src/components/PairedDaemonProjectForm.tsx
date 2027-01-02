@@ -10,15 +10,17 @@ import { RemoteDirectoryPicker } from "./RemoteDirectoryPicker";
 import { useModalDialog } from "./useModalDialog";
 import { pairedMachineStatus } from "../lib/machineStatus";
 import { getPairedHostReachability, subscribePairedHostReachability } from "../lib/pairedHostReachability";
+import { plainError, type PlainError } from "../lib/userFacingError";
+import { ErrorNote } from "./ui/ErrorNote";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select";
 
 function unavailable(host: HostEndpoint | undefined, nativeReady: boolean): string | null {
-  if (!nativeReady) return "Native machine access is unavailable. Upgrade the desktop and local daemon.";
-  if (!host) return "Pair a daemon in Settings > Remote, then select a machine.";
+  if (!nativeReady) return "Remote computers aren't available yet. Update Ferryx on this computer and try again.";
+  if (!host) return "Add a computer in Settings > Remote, then choose it here.";
   // Signing in pairs every machine of the account, so an unpaired row is mid-pairing, not a
   // state the user has to register. Never point at a manual connect step that no longer exists.
-  if (host.authStatus !== "paired" || host.grantScope !== "machine") return "This machine is still pairing with your Ferryx account. It becomes available on its own.";
-  if (!host.generation || !host.machineId) return "Upgrade the desktop and daemon, then pair this machine again.";
+  if (host.authStatus !== "paired" || host.grantScope !== "machine") return "This computer is still pairing with your Ferryx account. It becomes available on its own.";
+  if (!host.generation || !host.machineId) return "Update Ferryx on this computer and that computer, then pair it again.";
   const status = pairedMachineStatus({ host, nativeReady, accountEnrolled: false,
     reachability: getPairedHostReachability(host.hostId) });
   return status.primaryEnabled ? null : status.reason;
@@ -54,19 +56,19 @@ export function PairedDaemonProjectForm({ onBack, onClose, onRegistered, initial
   const hostId = initialTarget?.hostId ?? selectedHostId;
   const host = state.hosts[hostId];
   const issue = initialTarget && host?.generation !== initialTarget.generation
-    ? "Machine credentials changed. Return to Settings and check this machine again."
+    ? "This computer's sign-in changed. Go to Settings > Remote and check it again."
     : unavailable(host, nativeReady);
   const key = JSON.stringify([hostId, host?.generation, issue]);
   // Remounting discards selected paths, cached listings, negotiated capabilities and pending UI adoption.
   return <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/45 p-6" role="presentation">
-    <div ref={setDialogNode} role="dialog" aria-modal="true" aria-label="Add Paired Daemon Project" className="w-full max-w-[480px] space-y-3 rounded-lg border border-border bg-popover p-3 shadow-elevation-4">
-      <h2 className="text-[13px] font-medium">Add Paired Daemon Project</h2>
-      <p className="text-xs text-muted-foreground">Browse folders on the paired machine without SSH. Pair or manage machines in Settings &gt; Remote.</p>
+    <div ref={setDialogNode} role="dialog" aria-modal="true" aria-label="Add Project from Computer" className="w-full max-w-[480px] space-y-3 rounded-lg border border-border bg-popover p-3 shadow-elevation-4">
+      <h2 className="text-[13px] font-medium">Add Project from Computer</h2>
+      <p className="text-xs text-muted-foreground">{"Browse folders on that computer without SSH. Add or manage computers in Settings > Remote."}</p>
       <PairedFolder key={key} host={host} issue={issue} onClose={onClose} onBack={onBack} onRegistered={onRegistered} onBusyChange={setRegistering}
         hostSelector={(busy) => <label className="block text-xs">Paired machine
           <Select value={hostId} disabled={busy || !!initialTarget} onValueChange={setHostId}>
             <SelectTrigger aria-label="Paired machine" className="mt-1 h-8 text-xs">
-              <SelectValue placeholder="Select a paired machine">{host?.displayName ?? host?.name}</SelectValue>
+              <SelectValue placeholder="Select a paired computer">{host?.displayName ?? host?.name}</SelectValue>
             </SelectTrigger>
             <SelectContent container={dialogContainer}>
               {hosts.map(row => <SelectItem key={row.hostId} value={row.hostId}
@@ -86,7 +88,7 @@ function PairedFolder({ host, issue, hostSelector, onClose, onBack, onRegistered
   const adapter = useMemo(() => host && !issue ? createPairedDaemonProjectAdapter({ hostId: host.hostId, generation: host.generation! }) : null, [host?.hostId, host?.generation, issue]);
   const [ready, setReady] = useState(false);
   const [discovery, setDiscovery] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | string | null>(null);
   const [path, setPath] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const alive = useRef(false);
@@ -101,12 +103,12 @@ function PairedFolder({ host, issue, hostSelector, onClose, onBack, onRegistered
     if (adapter) void adapter.capabilities().then(result => {
       if (!alive.current) return;
       if (!result.capabilities.includes("directoryBrowseV1") || !result.capabilities.includes("machineWorkspaceV1")) {
-        setError("Upgrade the paired daemon and relay to support machine folders and project registration.");
+        setError("Update Ferryx on that computer to browse folders and add projects.");
       } else {
         setDiscovery(result.capabilities.includes("repoDiscoveryV1"));
         setReady(true);
       }
-    }).catch(cause => { if (alive.current) setError(`Machine access unavailable (${cause instanceof Error ? cause.message : "PAIRED_HOST_UNAVAILABLE"}). Upgrade or re-pair in Settings > Remote.`); });
+    }).catch(cause => { if (alive.current) setError(plainError(cause, "Couldn't reach that computer.")); });
     return () => { alive.current = false; };
   }, [adapter]);
   const source = useMemo<DirectorySource | undefined>(() => adapter ? {
@@ -129,9 +131,10 @@ function PairedFolder({ host, issue, hostSelector, onClose, onBack, onRegistered
       onRegistered(project);
       onClose();
     } catch (cause) {
-      if (alive.current) setError(`Could not add the paired project (${cause instanceof Error ? cause.message : "PAIRED_HOST_UNAVAILABLE"}).`);
+      if (alive.current) setError(plainError(cause, "Couldn't add the project."));
     } finally { submitting.current = false; if (alive.current) setBusy(false); }
   };
+  const visibleError = issue ?? error;
   return <form className="space-y-3" onSubmit={async event => {
     event.preventDefault();
     if (!adapter || !ready || !path || submitting.current) return;
@@ -142,19 +145,19 @@ function PairedFolder({ host, issue, hostSelector, onClose, onBack, onRegistered
       onRegistered(project);
       onClose();
     } catch (cause) {
-      if (alive.current) setError(`Could not add the paired project (${cause instanceof Error ? cause.message : "PAIRED_HOST_UNAVAILABLE"}).`);
+      if (alive.current) setError(plainError(cause, "Couldn't add the project."));
     } finally { submitting.current = false; if (alive.current) setBusy(false); }
   }}>
     {hostSelector(busy)}
-    {issue || error ? <p role="alert" className="text-xs text-destructive">{issue ?? error}</p> : null}
-    {!issue && !ready && !error ? <p role="status" className="text-xs">Checking machine capabilities...</p> : null}
+    {visibleError ? <ErrorNote error={visibleError} className="text-xs" /> : null}
+    {!issue && !ready && !error ? <p role="status" className="text-xs">Checking that computer…</p> : null}
     {ready && discovery && discover ? <DiscoveredRepositoriesList discover={discover} disabled={busy} onOpen={openDiscovered} /> : null}
     {ready && source ? <RemoteDirectoryPicker source={source} disabled={busy} onSelect={select} /> : null}
     <div className="flex justify-end gap-2 border-t border-border pt-2">
       <button type="button" disabled={busy} onClick={onBack} className="rounded border px-3 py-1 text-xs">Back</button>
       <button type="button" disabled={busy} onClick={onClose} className="rounded border px-3 py-1 text-xs disabled:opacity-50">Cancel</button>
       <button type="submit" data-testid="add-project-confirm-paired" disabled={busy || !ready || !path || !!issue}
-        className="rounded bg-primary px-3 py-1 text-xs text-primary-foreground disabled:opacity-50">{busy ? "Adding..." : "Add Project"}</button>
+        className="rounded bg-primary px-3 py-1 text-xs text-primary-foreground disabled:opacity-50">{busy ? "Adding…" : "Add Project"}</button>
     </div>
   </form>;
 }
@@ -163,18 +166,18 @@ function DiscoveredRepositoriesList({ discover, disabled, onOpen }: {
   discover: () => Promise<DiscoveredRepositories>; disabled: boolean; onOpen: (repo: DiscoveredRepository) => void;
 }) {
   const [result, setResult] = useState<DiscoveredRepositories | null>(null);
-  const [failed, setFailed] = useState<string | null>(null);
+  const [failed, setFailed] = useState<PlainError | null>(null);
   useEffect(() => {
     let current = true;
     void discover().then(value => { if (current) setResult(value); })
-      .catch(cause => { if (current) setFailed(cause instanceof Error ? cause.message : "PAIRED_HOST_UNAVAILABLE"); });
+      .catch(cause => { if (current) setFailed(plainError(cause, "Couldn't scan for repositories.")); });
     return () => { current = false; };
   }, [discover]);
   return <section aria-label="Discovered repositories" className="space-y-1">
     <h3 className="text-xs font-medium">Discovered repositories</h3>
-    {failed ? <p className="text-xs text-muted-foreground">Could not scan for repositories ({failed}).</p>
-      : !result ? <p role="status" className="text-xs text-muted-foreground">Scanning for repositories...</p>
-      : result.repos.length === 0 ? <p className="text-xs text-muted-foreground">No repositories found under {result.path}.</p>
+    {failed ? <ErrorNote error={failed} className="text-xs text-muted-foreground" />
+      : !result ? <p role="status" className="text-xs text-muted-foreground">Scanning for repositories…</p>
+      : result.repos.length === 0 ? <p className="text-xs text-muted-foreground">{`No repositories found under ${result.path}.`}</p>
       : <ul className="max-h-40 space-y-1 overflow-y-auto">
         {result.repos.map(repo => <li key={repo.repoRoot} data-testid="discovered-repo" className="flex items-center gap-2 rounded border border-border px-2 py-1 text-xs">
           <span className="min-w-0 flex-1 truncate" title={repo.repoRoot}>{repo.repoRoot}</span>

@@ -5,6 +5,9 @@
 import {useCallback, useEffect, useState} from 'react';
 import {useTranslation} from 'react-i18next';
 import {Select, SelectContent, SelectItem, SelectTrigger, SelectValue} from '../common/ui/select';
+import {ErrorNote} from '../../components/ui/ErrorNote';
+import type {PlainError} from '../../lib/userFacingError';
+import {mailPlainError} from '../app/mail_errors';
 import {callMail} from '../app/mojo_client';
 
 export const AGENT_SEND_DELAY_KEY = 'agent.mail_send_delay_seconds';
@@ -30,7 +33,7 @@ export function AgentSendDelaySetting() {
   const {t} = useTranslation();
   const [delay, setDelay] = useState<number>(AGENT_SEND_DELAY_DEFAULT);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState<PlainError | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -51,16 +54,16 @@ export function AgentSendDelaySetting() {
     const previous = delay;
     setDelay(next);
     setSaving(true);
-    setError('');
+    setError(null);
     try {
       const written = await callMail('SetAppSetting', [AGENT_SEND_DELAY_KEY, String(next)]);
       if (!written.ok) {
         setDelay(previous);
-        setError(written.error?.message || t('mailSettings.behavior.agentSendDelaySaveFailed'));
+        setError(mailPlainError(written.error, t('mailSettings.behavior.agentSendDelaySaveFailed')));
       }
-    } catch {
+    } catch (failure) {
       setDelay(previous);
-      setError(t('mailSettings.behavior.agentSendDelaySaveFailed'));
+      setError(mailPlainError(failure, t('mailSettings.behavior.agentSendDelaySaveFailed')));
     } finally {
       setSaving(false);
     }
@@ -71,7 +74,7 @@ export function AgentSendDelaySetting() {
       <div>
         <h4 className="font-semibold text-sm">{t('mailSettings.behavior.agentSendDelay')}</h4>
         <p className="text-xs text-muted-foreground">{t('mailSettings.behavior.agentSendDelayDescription')}</p>
-        {error && <p className="mt-1 text-xs text-destructive" role="alert">{error}</p>}
+        <ErrorNote error={error} className="mt-1" />
       </div>
       <Select disabled={saving} value={String(delay)} onValueChange={(val) => void update(Number(val))}>
         <SelectTrigger className="w-[180px]" aria-label={t('mailSettings.behavior.agentSendDelay')}>

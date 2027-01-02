@@ -9,6 +9,23 @@ use tokio::sync::broadcast;
 /// The desktop event of one changed layout document.
 const WORKSPACE_LAYOUT_CHANGED_EVENT: &str = "workspace_layout_changed";
 
+/// The event for one changed layout document (or all worktrees of `workspace_id` when
+/// `worktree_key` is `None`).
+pub(crate) fn workspace_layout_changed_event(
+    workspace_id: &str,
+    worktree_key: Option<&str>,
+    revision: u64,
+) -> DaemonRemoteEvent {
+    DaemonRemoteEvent {
+        event: WORKSPACE_LAYOUT_CHANGED_EVENT.into(),
+        payload: serde_json::json!({
+            "workspaceId": workspace_id,
+            "worktreeKey": worktree_key,
+            "revision": revision.to_string(),
+        }),
+    }
+}
+
 /// The event for a window that may have missed a change: it reads every document again.
 pub fn read_layouts_again_event() -> DaemonRemoteEvent {
     DaemonRemoteEvent {
@@ -56,14 +73,11 @@ impl DaemonSessionService {
                         "revision": revision,
                     }),
                 );
-                DaemonRemoteEvent {
-                    event: WORKSPACE_LAYOUT_CHANGED_EVENT.into(),
-                    payload: serde_json::json!({
-                        "workspaceId": workspace_id,
-                        "worktreeKey": change.worktree_key,
-                        "revision": revision,
-                    }),
-                }
+                workspace_layout_changed_event(
+                    &workspace_id,
+                    change.worktree_key.as_deref(),
+                    change.revision,
+                )
             }
             None => {
                 machine_events.publish("inventoryInvalidated", None, None, serde_json::json!({}));

@@ -293,7 +293,8 @@ impl DaemonServer {
             DaemonRequest::AgentMemoryBlock { .. }
             | DaemonRequest::Mail { .. }
             | DaemonRequest::Browser { .. }
-            | DaemonRequest::RemoteDesktopAgent { .. } => false,
+            | DaemonRequest::RemoteDesktopAgent { .. }
+            | DaemonRequest::RemoteDesktopShare { .. } => false,
             _ => request_session_id(request).is_some_and(barred),
         }
     }
@@ -1524,8 +1525,8 @@ impl DaemonServer {
                     if self.session_router.is_local_session(&session_id) {
                         // Prefer a conversation this daemon already learned for the same agent
                         // family before walking the process table; if none is stored yet, fall
-                        // back to launch-argv / CWD discovery so a resumed idle pane is still
-                        // recoverable rather than returning None.
+                        // back to launch-argv discovery so a resumed idle pane is still
+                        // recoverable without binding a CWD-guessed conversation from another pane.
                         let existing_learned = self
                             .agent_states
                             .current(&session_id)
@@ -1551,21 +1552,6 @@ impl DaemonServer {
                             .terminal_service
                             .get_session(&session_id)
                             .and_then(|session| session.pid());
-                        let claimed_elsewhere: std::collections::HashSet<String> = self
-                            .agent_states
-                            .continue_sources()
-                            .into_iter()
-                            .filter(|other| {
-                                other.session_id != session_id
-                                    && other.agent.as_deref().is_some_and(|other_agent| {
-                                        crate::terminal::foreground::same_agent_family(
-                                            other_agent,
-                                            &agent_type,
-                                        )
-                                    })
-                            })
-                            .filter_map(|other| other.provider_session.map(|p| p.id))
-                            .collect();
                         let provider_session_id = match maybe_pid {
                             Some(pid) => {
                                 let agent_type = agent_type.clone();
@@ -1574,13 +1560,9 @@ impl DaemonServer {
                                     let (id, source) =
                                         ferryx_scope::agent_discovery::discover_agent_session(pid, &agent_type)?;
                                     binding_discovery(&agent_type, id.clone(), source).or_else(|| {
-                                        if !allow_fallback {
-                                            return None;
-                                        }
-                                        if source
-                                            == ferryx_scope::agent_discovery::DiscoverySource::CwdFallback
-                                            && (agent_type.trim().eq_ignore_ascii_case("pi")
-                                                || claimed_elsewhere.contains(&id))
+                                        if !allow_fallback
+                                            || source
+                                                == ferryx_scope::agent_discovery::DiscoverySource::CwdFallback
                                         {
                                             return None;
                                         }
@@ -2765,10 +2747,13 @@ impl DaemonServer {
                         error: crate::paired_host::service::ServiceError::unavailable(),
                     },
                 },
-                Ok(DaemonRequest::PairedHostForget { host_id, expected_generation }) => match self.paired_hosts.forget(host_id, expected_generation).await {
-                    Ok(()) => DaemonResponse::PairedHostForgetOk,
-                    Err(error) => DaemonResponse::PairedHostError { error },
-                },
+                Ok(DaemonRequest::PairedHostForget { host_id, expected_generation }) => {
+                    tracing::info!(%host_id, generation = expected_generation.0, "a local client asked to forget a paired host");
+                    match self.paired_hosts.forget(host_id, expected_generation).await {
+                        Ok(()) => DaemonResponse::PairedHostForgetOk,
+                        Err(error) => DaemonResponse::PairedHostError { error },
+                    }
+                }
                 Ok(DaemonRequest::PairedHostRevoke { host_id, generation }) => {
                     // Sent only after an operation answered UNAUTHORIZED: revoked only when a
                     // fresh Capabilities re-check confirms the rejection.
@@ -2797,6 +2782,10 @@ impl DaemonServer {
                 }) => {
                     self.handle_remote_desktop_agent(host, controller_id, controller_label, op)
                         .await
+                }
+                // Boxed like the pane gates: this loop's poll frame holds every arm's future.
+                Ok(DaemonRequest::RemoteDesktopShare { host, op }) => {
+                    Box::pin(self.handle_remote_desktop_share(host, op)).await
                 }
                 Ok(DaemonRequest::GetAgentIntegration) => DaemonResponse::AgentIntegrationOk {
                     enabled: self.agent_integration.enabled(),
@@ -3490,18 +3479,18 @@ impl DaemonServer {
                                                 self.handover_manager.note_transferred_local(&session_id);
                                                 // The successor can only take ownership of a session
                                                 // with the record that proves who owns it, so the
-                                                // owner's own record travels with the export. A
-                                                // session exported without one is refused by the
-                                                // successor, which keeps it here instead of losing it.
+                                                // owner's own record travels with the export. The
+                                                // successor takes a session without one only if it
+                                                // belongs to no project.
                                                 let owner = {
                                                     let metadata = self.session_metadata.read();
                                                     metadata.get(&session_id)
                                                         .and_then(|meta| serde_json::to_value(meta).ok())
                                                 };
                                                 if owner.is_none() {
-                                                    tracing::error!(
+                                                    tracing::warn!(
                                                         session_id = %session_id,
-                                                        "No authoritative owner record for this session; the successor will refuse it"
+                                                        "No authoritative owner record for this session; the successor takes it only if it belongs to no project"
                                                     );
                                                 }
                                                 match crate::daemon::handover_socket::send_session(&stream, &transfer_id, seq, export, owner) {

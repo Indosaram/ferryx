@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { focusAppWebview, type BrowserDesignSnapshot, type DesignFeedbackTarget } from "../lib/browserTauri";
+import type { PlainError } from "../lib/userFacingError";
+import { ErrorNote } from "./ui/ErrorNote";
 
 export interface BrowserDesignFeedbackPopoverProps {
   snapshot: BrowserDesignSnapshot;
   targets: DesignFeedbackTarget[];
   sending: boolean;
-  error: string | null;
+  error: PlainError | string | null;
   onSend: (request: { sessionId: string; workspaceId: string; memo: string }) => void;
   onCancel: () => void;
 }
@@ -125,11 +127,7 @@ export function BrowserDesignFeedbackPopover({
           />
         </div>
 
-        {error ? (
-          <div role="alert" className="text-destructive">
-            {error}
-          </div>
-        ) : null}
+        {error ? <ErrorNote error={error} /> : null}
 
         <div className="flex items-center justify-end gap-2 pt-1">
           <button

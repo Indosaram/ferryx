@@ -6,6 +6,7 @@ import { toast } from "./ui/sonner";
 import { cn } from "../lib/cn";
 import { copyPreviewImageToClipboard, formatPreviewBytes, rasterizeElementToPngBase64 } from "../lib/filePreviewExtras";
 import type { FilePreviewFailure, FilePreviewVideoProps } from "../lib/filePreviewTypes";
+import { toastError } from "../lib/toastError";
 
 const MEDIA_ERR_ABORTED = 1;
 const MEDIA_ERR_NETWORK = 2;
@@ -181,8 +182,8 @@ export function FilePreviewVideo({
       setCopiedFrame(true);
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => setCopiedFrame(false), 1500);
-    } catch {
-      toast.error("Could not copy frame to clipboard.");
+    } catch (error) {
+      toastError(error, "Could not copy frame to clipboard.");
     }
   }, []);
 

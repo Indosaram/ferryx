@@ -3,14 +3,29 @@ import { invoke } from "@tauri-apps/api/core";
 import { Copy, Download, ExternalLink, FileText, FolderOpen, Globe, X } from "lucide-react";
 
 import { copyTextToClipboard } from "../lib/clipboard";
-import { extractIpcErrorMessage } from "../lib/sshHosts";
 import { revealPath } from "../lib/tauri";
+import { toastError } from "../lib/toastError";
+import { errorDetail } from "../lib/userFacingError";
 import {
   remoteFileFetchErrorMessage,
   TERMINAL_FILE_LINK_ACTION_EVENT,
   type TerminalLinkOpenOverrides,
 } from "../lib/terminalLinkTarget";
 import { toast } from "./ui/sonner";
+
+function showLinkToastError(error: unknown, lead: string, specific?: string | null): void {
+  if (specific) {
+    const detail = errorDetail(error);
+    toast.error(
+      specific,
+      detail
+        ? { action: { label: "Copy details", onClick: () => void copyTextToClipboard(detail) } }
+        : undefined,
+    );
+    return;
+  }
+  toastError(error, lead);
+}
 
 export type TerminalFileLinkToken =
   | { type: "file"; path: string; absolutePath?: string; line?: number; col?: number }
@@ -54,7 +69,11 @@ export function TerminalFileLinkActions() {
             try {
               await (overrides ? detail.open(shiftKey, overrides) : detail.open(shiftKey));
             } catch (error) {
-              toast.error(remoteFileFetchErrorMessage(error) ?? extractIpcErrorMessage(error, "Could not open terminal link."));
+              showLinkToastError(
+                error,
+                "Could not open terminal link.",
+                remoteFileFetchErrorMessage(error),
+              );
             }
           };
 
@@ -72,7 +91,7 @@ export function TerminalFileLinkActions() {
                 editor: "system",
               });
             } catch (error) {
-              toast.error(extractIpcErrorMessage(error, "Could not open terminal link."));
+              toastError(error, "Could not open terminal link.");
             }
           };
 
@@ -96,7 +115,11 @@ export function TerminalFileLinkActions() {
             try {
               await detail.download();
             } catch (error) {
-              toast.error(remoteFileFetchErrorMessage(error) ?? extractIpcErrorMessage(error, "Could not download the remote file."));
+              showLinkToastError(
+                error,
+                "Could not download the remote file.",
+                remoteFileFetchErrorMessage(error),
+              );
             }
           };
 
@@ -105,7 +128,7 @@ export function TerminalFileLinkActions() {
             try {
               await revealPath(path);
             } catch (error) {
-              toast.error(extractIpcErrorMessage(error, "Could not reveal the file."));
+              toastError(error, "Could not reveal the file.");
             }
           };
 

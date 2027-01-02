@@ -45,6 +45,11 @@ pub use receiver_trace::*;
 #[path = "session_recovery.rs"]
 mod recovery;
 
+#[path = "stream_path.rs"]
+mod stream_path;
+use stream_path::StreamPathCollector;
+pub use stream_path::{StreamLink, StreamPathReason, StreamPathState};
+
 #[path = "session_parity.rs"]
 mod parity;
 pub use parity::{ReconnectState, SessionInfo, SessionStats};
@@ -106,7 +111,8 @@ impl SessionConfig {
             | Capabilities::CLIPBOARD_TEXT_CHUNK
             | Capabilities::UNICODE_TEXT
             | Capabilities::WHEEL_UNIT
-            | Capabilities::INPUT_STATUS;
+            | Capabilities::INPUT_STATUS
+            | Capabilities::CONTROL_OWNERSHIP;
         if mic_uplink_advertised() {
             capabilities | Capabilities::MIC_UPLINK
         } else {
@@ -203,6 +209,54 @@ pub fn should_reconnect(error: &SessionError) -> bool {
         || matches!(error, SessionError::Tls(TlsPskError::Io(e)) if e.kind() == io::ErrorKind::Other)
 }
 
+/// What an agent is told about a session failure outside an agent backend (CLI startup and run).
+pub fn agent_error_reason(error: &SessionError) -> crate::AgentErrorReason {
+    use crate::AgentErrorReason as Reason;
+    match error {
+        SessionError::PairingRejected(_)
+        | SessionError::PairingNotFound(_)
+        | SessionError::Tls(TlsPskError::Handshake(_)) => Reason::PairingRequired,
+        SessionError::HandshakeAckTimeout => Reason::Timeout,
+        SessionError::Io(e) | SessionError::Tls(TlsPskError::Io(e))
+            if e.kind() == io::ErrorKind::TimedOut =>
+        {
+            Reason::Timeout
+        }
+        SessionError::Io(e) | SessionError::Tls(TlsPskError::Io(e))
+            if matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::HostUnreachable
+                    | io::ErrorKind::NetworkUnreachable
+            ) =>
+        {
+            Reason::HostUnreachable
+        }
+        SessionError::NoAddress => Reason::HostUnreachable,
+        SessionError::PermissionDenied => Reason::PermissionDenied,
+        SessionError::OtherViewerInControl => Reason::HumanInControl,
+        SessionError::Unsupported | SessionError::MissingAuthenticatedRegistration => {
+            Reason::Unsupported
+        }
+        error if should_reconnect(error) => Reason::SessionClosed,
+        _ => Reason::BackendError,
+    }
+}
+
+/// The message an agent backend returns for a session failure, with the `RD_*` code that
+/// [`crate::AgentFailure`] reads its reason from.
+pub fn backend_error_message(error: &SessionError) -> String {
+    if should_reconnect(error) {
+        format!("RD_SESSION_DISCONNECTED: {error}")
+    } else if matches!(error, SessionError::PermissionDenied) {
+        format!("RD_PERMISSION_DENIED: {error}")
+    } else if matches!(error, SessionError::OtherViewerInControl) {
+        format!("RD_HUMAN_IN_CONTROL: {error}")
+    } else {
+        error.to_string()
+    }
+}
+
 /// A UDP receive error that rejects one datagram and leaves the session intact:
 /// replays and late duplicates (routine on Wi-Fi), forged or corrupt packets.
 /// Receive loops drop the packet and keep reading instead of ending the stream.
@@ -262,6 +316,8 @@ pub enum SessionError {
     Unsupported,
     #[error("operation denied by effective guest permissions")]
     PermissionDenied,
+    #[error("another viewer took control of this desktop; input is refused until it is released")]
+    OtherViewerInControl,
     #[error("invalid clipboard image transfer")]
     InvalidClipboardImage,
     #[error("clipboard text exceeds negotiated limit ({actual} bytes > {limit} bytes)")]
@@ -352,28 +408,6 @@ fn split_utf8_chunks(text: &str, max_bytes: usize) -> Vec<&str> {
     chunks
 }
 
-fn split_utf16_unit_chunks(text: &str, max_units: usize) -> Vec<&str> {
-    if text.is_empty() || max_units == 0 {
-        return Vec::new();
-    }
-    let mut chunks = Vec::new();
-    let mut start = 0;
-    let mut units = 0;
-    for (idx, ch) in text.char_indices() {
-        let ch_units = ch.len_utf16();
-        if units > 0 && units + ch_units > max_units {
-            chunks.push(&text[start..idx]);
-            start = idx;
-            units = 0;
-        }
-        units += ch_units;
-    }
-    if start < text.len() {
-        chunks.push(&text[start..]);
-    }
-    chunks
-}
-
 struct SessionStateInner {
     state: SessionState,
     next_tcp_sequence: u32,
@@ -397,6 +431,15 @@ struct SessionStateInner {
 }
 
 impl SessionStateInner {
+    fn abr_signals(&mut self, now: std::time::Instant) -> crate::AbrSignals {
+        crate::AbrSignals {
+            loss_ratio: self.frames.congestion_loss_ratio(now),
+            delay_gradient_ms_per_s: self.frames.delay_gradient_ms_per_s(now),
+            receive_rate_bps: self.receiver.abr_receive_bps(now),
+            video_idle: self.frames.video_idle(),
+        }
+    }
+
     fn confirm_abr(&mut self, bitrate: u32) {
         let bitrate = bitrate.min(i32::MAX as u32) as i32;
         if bitrate <= 0 {
@@ -535,6 +578,7 @@ pub struct ClientSession {
     direct_path: Arc<Mutex<direct_path::DirectPathClient>>,
     /// Set while a switched direct path is watched by `check_direct_path`.
     direct_path_watched: Arc<AtomicBool>,
+    stream_path: Arc<StreamPathCollector>,
     trace: ReceiverTrace,
     #[cfg(test)]
     tcp_wait: Arc<Mutex<Option<mpsc::Sender<()>>>>,
@@ -580,6 +624,7 @@ impl ClientSession {
             relay_worker: Arc::new(Mutex::new(None)),
             direct_path: Arc::new(Mutex::new(direct_path::DirectPathClient::default())),
             direct_path_watched: Arc::new(AtomicBool::new(false)),
+            stream_path: Arc::new(StreamPathCollector::default()),
             trace: std::env::var_os("MAHO_RECEIVER_TRACE_PATH")
                 .map(|path| ReceiverTrace::at_path(path.into()))
                 .unwrap_or_default(),
@@ -617,6 +662,19 @@ impl ClientSession {
             client_us,
             &*self.clock.lock().map_err(|_| SessionError::Poisoned)?,
         );
+        Ok(())
+    }
+
+    /// A renderer calls this with [`Self::frame_presented`] to say how long it held the frame.
+    /// Shown in the receiver snapshot only; bitrate control reads arrival times instead.
+    pub fn viewer_timing(
+        &self,
+        report: ferryx_rd_proto::ViewerTimingReport,
+    ) -> Result<(), SessionError> {
+        let mut state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
+        state
+            .receiver
+            .record_viewer_timing(report, std::time::Instant::now());
         Ok(())
     }
 
@@ -787,6 +845,46 @@ impl ClientSession {
             && self
                 .permissions_locked(&state)
                 .is_some_and(|p| !(p.keyboard && p.mouse)))
+    }
+
+    /// Who owns input. `None` when the host does not know control ownership.
+    pub fn control_owner(
+        &self,
+    ) -> Result<Option<ferryx_rd_proto::ControlOwnerChanged>, SessionError> {
+        let state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
+        Ok(state.parity.info.control_owner.clone())
+    }
+
+    /// Whether the host refuses this viewer's input because another viewer owns it.
+    pub fn other_viewer_in_control(&self) -> Result<bool, SessionError> {
+        let state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
+        Ok(Self::owned_by_other(&state))
+    }
+
+    fn owned_by_other(state: &SessionStateInner) -> bool {
+        state
+            .parity
+            .info
+            .control_owner
+            .as_ref()
+            .is_some_and(|control| !control.owner_id.is_empty() && !control.is_you)
+    }
+
+    /// Asks the host to make this viewer the only one that sends input. The answer arrives as a
+    /// `TakeControlResponse`, every change of owner as a `ControlOwnerChanged`. A host that does
+    /// not know control ownership is never asked: that is `Unsupported`.
+    pub fn take_control(&self) -> Result<(), SessionError> {
+        self.send_control(ControlMessage::TakeControlRequest(
+            ferryx_rd_proto::TakeControlRequest {},
+        ))
+    }
+
+    /// Hands input to the other viewer connected longest; answered by a
+    /// `ReleaseControlResponse`. The only viewer that may drive keeps it.
+    pub fn release_control(&self) -> Result<(), SessionError> {
+        self.send_control(ControlMessage::ReleaseControlRequest(
+            ferryx_rd_proto::ReleaseControlRequest {},
+        ))
     }
 
     /// Single clipboard gate for every client push path. Negotiated
@@ -1048,10 +1146,7 @@ impl ClientSession {
             let Some(endpoint) = endpoint else {
                 return Err(direct_error);
             };
-            *self
-                .relay_endpoint
-                .lock()
-                .map_err(|_| SessionError::Poisoned)? = Some(endpoint);
+            self.use_relay(endpoint, StreamPathReason::DirectConnectFailed)?;
             self.connect_with_psk(psk, SessionState::AwaitingPairing)?;
         }
         self.send_packet(
@@ -1155,6 +1250,7 @@ impl ClientSession {
             .relay_endpoint
             .lock()
             .map_err(|_| SessionError::Poisoned)? = pinned.clone();
+        self.stream_path.dialing_relay(None);
 
         // Pinned endpoints or pairings without a relay URL connect straight to the target.
         if pinned.is_some() || pairing.relay_url.is_none() {
@@ -1169,10 +1265,7 @@ impl ClientSession {
         // dial relay immediately (0 ms stagger) while DirectPathClient upgrades in the background.
         if self.last_connected_via_relay.load(Ordering::SeqCst) {
             if let Some(endpoint) = self.open_relay_fallback(&pairing) {
-                *self
-                    .relay_endpoint
-                    .lock()
-                    .map_err(|_| SessionError::Poisoned)? = Some(endpoint);
+                self.use_relay(endpoint, StreamPathReason::RelayResumed)?;
                 match self.connect_with_psk(psk.clone(), SessionState::AwaitingHandshakeAck) {
                     Ok(()) => {
                         self.last_connected_via_relay.store(true, Ordering::SeqCst);
@@ -1204,10 +1297,7 @@ impl ClientSession {
                     return Err(SessionError::Cancelled);
                 }
                 if let Some(endpoint) = self.open_relay_fallback(&pairing) {
-                    *self
-                        .relay_endpoint
-                        .lock()
-                        .map_err(|_| SessionError::Poisoned)? = Some(endpoint);
+                    self.use_relay(endpoint, StreamPathReason::DirectConnectFailed)?;
                     self.connect_with_psk(psk, SessionState::AwaitingHandshakeAck)?;
                     self.last_connected_via_relay.store(true, Ordering::SeqCst);
                     return self.begin_handshake(pairing);
@@ -1243,10 +1333,7 @@ impl ClientSession {
                             return Err(SessionError::Cancelled);
                         }
                         if let Some(endpoint) = self.open_relay_fallback(&pairing) {
-                            *self
-                                .relay_endpoint
-                                .lock()
-                                .map_err(|_| SessionError::Poisoned)? = Some(endpoint);
+                            self.use_relay(endpoint, StreamPathReason::DirectConnectFailed)?;
                             self.connect_with_psk(psk, SessionState::AwaitingHandshakeAck)?;
                             self.last_connected_via_relay.store(true, Ordering::SeqCst);
                             self.begin_handshake(pairing)
@@ -1256,11 +1343,13 @@ impl ClientSession {
                     }
                 }
             }
-            HappyEyeballsOutcome::Relay(endpoint) => {
-                *self
-                    .relay_endpoint
-                    .lock()
-                    .map_err(|_| SessionError::Poisoned)? = Some(endpoint);
+            HappyEyeballsOutcome::Relay(endpoint, direct_failed) => {
+                let reason = if direct_failed {
+                    StreamPathReason::DirectConnectFailed
+                } else {
+                    StreamPathReason::DirectConnectSlow
+                };
+                self.use_relay(endpoint, reason)?;
                 self.connect_with_psk(psk, SessionState::AwaitingHandshakeAck)?;
                 self.last_connected_via_relay.store(true, Ordering::SeqCst);
                 self.begin_handshake(pairing)
@@ -1296,6 +1385,7 @@ impl ClientSession {
         if let Ok(mut endpoint) = self.relay_endpoint.lock() {
             *endpoint = None;
         }
+        self.stream_path.dialing_relay(None);
     }
 
     fn open_relay_fallback(&self, pairing: &PairingRecord) -> Option<(String, u16, u16)> {
@@ -1405,12 +1495,26 @@ impl ClientSession {
     }
 
     pub fn send_inputs(&self, events: &[InputEvent]) -> Result<(), SessionError> {
+        self.send_inputs_counted(events, &mut 0)
+    }
+
+    /// Same as [`Self::send_inputs`], adding every event handed to the transport to `sent`,
+    /// so a caller knows after an error which events still have to go.
+    pub fn send_inputs_counted(
+        &self,
+        events: &[InputEvent],
+        sent: &mut usize,
+    ) -> Result<(), SessionError> {
         // One state lock per batch for the permission and capability gates;
         // it is released before the journal lock and any socket I/O.
         let (negotiated, input_echo) = {
             let state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
             let permissions = self.permissions_locked(&state);
+            let owned_by_other = Self::owned_by_other(&state);
             for event in events {
+                if owned_by_other && event.event_type != ferryx_rd_proto::InputEventType::Reset {
+                    return Err(SessionError::OtherViewerInControl);
+                }
                 Self::check_input_permission(permissions, event)?;
             }
             (
@@ -1437,6 +1541,7 @@ impl ClientSession {
                 self.record_input_send(batch.sequence)?;
                 self.send_udp(PacketType::InputBatch, &batch.encode()?)?;
                 offset += count;
+                *sent += count;
             } else {
                 let mut payload = events[offset].encode()?;
                 if negotiated {
@@ -1448,6 +1553,7 @@ impl ClientSession {
                 }
                 self.send_ready_packet(PacketType::InputEvent, &payload)?;
                 offset += 1;
+                *sent += 1;
             }
         }
         Ok(())
@@ -1497,6 +1603,9 @@ impl ClientSession {
         }
         if matches!(control, ControlMessage::UnicodeText(_)) {
             let state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
+            if Self::owned_by_other(&state) {
+                return Err(SessionError::OtherViewerInControl);
+            }
             if self.permissions_locked(&state).is_some_and(|p| !p.keyboard) {
                 return Err(SessionError::PermissionDenied);
             }
@@ -1564,15 +1673,11 @@ impl ClientSession {
         abr: &mut crate::AbrController,
         now: std::time::Instant,
     ) -> Result<Option<i32>, SessionError> {
-        let (loss_ratio, delay_gradient, receive_bps) = {
+        let signals = {
             let mut state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
-            (
-                state.frames.congestion_loss_ratio(now),
-                state.frames.delay_gradient_ms_per_s(now),
-                state.receiver.abr_receive_bps(now),
-            )
+            state.abr_signals(now)
         };
-        let target = abr.evaluate_signals(loss_ratio, delay_gradient, receive_bps, now);
+        let target = abr.evaluate_stream(signals, now);
         if let Some(target) = target {
             self.send_bitrate_adjust(target)?;
         }
@@ -1607,6 +1712,7 @@ impl ClientSession {
         if let Some(controller) = state.abr.as_mut() {
             controller.set_profile(profile);
         }
+        self.stream_path.tunnel_route(profile);
         Ok(())
     }
 
@@ -1620,12 +1726,11 @@ impl ClientSession {
                 return Ok(None);
             }
             state.abr_tick = Some(now);
-            let receive_bps = state.receiver.abr_receive_bps(now);
-            let loss = state.frames.congestion_loss_ratio(now);
-            let delay_gradient = state.frames.delay_gradient_ms_per_s(now);
-            if receive_bps.is_none()
-                && loss <= 0.05
-                && delay_gradient <= 10.0
+            let signals = state.abr_signals(now);
+            if !signals.video_idle
+                && signals.receive_rate_bps.is_none()
+                && signals.loss_ratio <= 0.05
+                && signals.delay_gradient_ms_per_s <= 10.0
                 && state.abr_profile == crate::AbrProfile::Direct
             {
                 return Ok(None);
@@ -1633,7 +1738,7 @@ impl ClientSession {
             let Some(controller) = state.abr.as_mut() else {
                 return Ok(None);
             };
-            controller.evaluate_signals(loss, delay_gradient, receive_bps, now)
+            controller.evaluate_stream(signals, now)
         };
         if let Some(target) = target {
             self.send_bitrate_adjust(target)?;
@@ -1716,6 +1821,18 @@ impl ClientSession {
     /// Same as [`Self::send_unicode_text`], preserving pointer coordinates for legacy
     /// `InputEvent::unicode_char` fallback.
     pub fn send_unicode_text_at(&self, text: &str, x: f32, y: f32) -> Result<(), SessionError> {
+        self.send_unicode_text_counted(text, x, y, &mut 0)
+    }
+
+    /// Same as [`Self::send_unicode_text_at`], adding the UTF-16 units handed to the transport
+    /// to `sent`.
+    pub fn send_unicode_text_counted(
+        &self,
+        text: &str,
+        x: f32,
+        y: f32,
+        sent: &mut usize,
+    ) -> Result<(), SessionError> {
         if text.is_empty() {
             return Ok(());
         }
@@ -1724,17 +1841,16 @@ impl ClientSession {
                 self.send_control(ControlMessage::UnicodeText(ferryx_rd_proto::UnicodeText {
                     text: chunk.to_owned(),
                 }))?;
+                *sent += chunk.encode_utf16().count();
             }
             return Ok(());
         }
-        for chunk in split_utf16_unit_chunks(text, 64) {
+        for chunk in crate::agent_input::split_utf16_unit_chunks(text, 64) {
             let events: Vec<InputEvent> = chunk
                 .encode_utf16()
                 .map(|unit| InputEvent::unicode_char(unit, x, y))
                 .collect();
-            if !events.is_empty() {
-                self.send_inputs(&events)?;
-            }
+            self.send_inputs_counted(&events, sent)?;
         }
         Ok(())
     }
@@ -1817,11 +1933,18 @@ impl ClientSession {
         let worker = thread::spawn(move || {
             let mut next_probe = std::time::Instant::now();
             loop {
-                if stopped.try_recv().is_ok()
-                    || (session.is_cancelled()
-                        && session
-                            .session_info()
-                            .map_or(true, |info| info.ended.is_none()))
+                if stopped.try_recv().is_ok() {
+                    // What the connection reported before the stop still belongs to the caller.
+                    let _ = generation.stop();
+                    while let Ok(event) = generation.events().try_recv() {
+                        output.push(event);
+                    }
+                    break;
+                }
+                if session.is_cancelled()
+                    && session
+                        .session_info()
+                        .map_or(true, |info| info.ended.is_none())
                 {
                     break;
                 }
@@ -1867,10 +1990,12 @@ impl ClientSession {
                                 p.trust == ferryx_rd_proto::PairingTrust::GuestOnce
                             })
                         {
+                            session.stream_path.set_link(StreamLink::Closed);
                             output.push(Err(error));
                             break;
                         }
                         let pairing = pairing.expect("eligible stored pairing");
+                        session.stream_path.set_link(StreamLink::Reconnecting);
                         tracing::warn!(%error, ?error, "remote desktop session lost; reconnecting");
                         worker_reconnecting.store(true, Ordering::SeqCst);
                         let deadline = std::time::Instant::now() + Duration::from_secs(60);
@@ -1949,6 +2074,7 @@ impl ClientSession {
                         }
                         if !recovered {
                             tracing::warn!(%reason, "remote desktop reconnect gave up");
+                            session.stream_path.set_link(StreamLink::Closed);
                             output.push(Err(error));
                             break;
                         }
@@ -2287,6 +2413,7 @@ impl ClientSession {
     pub fn disconnect(&self) -> Result<(), SessionError> {
         self.stop_relay_bridge();
         self.interrupt();
+        self.stream_path.set_link(StreamLink::Closed);
         let trace_result = self
             .receiver_snapshot()
             .and_then(|snapshot| self.trace.write(&snapshot).map_err(SessionError::Io));
@@ -2401,6 +2528,7 @@ impl ClientSession {
         if self.cancelled.load(Ordering::SeqCst) {
             return Err(SessionError::Cancelled);
         }
+        self.stream_path.set_link(StreamLink::Reconnecting);
         {
             self.mic_lane.store(false, Ordering::Release);
             let mut state = self.state.lock().map_err(|_| SessionError::Poisoned)?;
@@ -2413,6 +2541,7 @@ impl ClientSession {
             state.parity.info.permissions = None;
             state.parity.info.host_status = None;
             state.parity.info.input_unavailable = false;
+            state.parity.info.control_owner = None;
             state.parity.sas_pending = None;
             state.parity.images = parity::ImageAssembly::default();
             state.clipboard_text_chunks = ClipboardTextAssembly::default();
@@ -2750,6 +2879,10 @@ impl ClientSession {
         state.server = Some(server);
         state.state = SessionState::Ready;
         self.mic_lane.store(mic_lane, Ordering::Release);
+        // Under the state lock, so a concurrent `set_abr_profile` is either read here or
+        // reported after it.
+        self.stream_path
+            .connected(udp_address.ip().is_loopback(), state.abr_profile);
         drop(state);
         self.emit_progress(ConnectPhase::StartingVideo);
         self.offer_direct_path(udp_address);
@@ -3023,6 +3156,16 @@ impl ClientSession {
                             status,
                         )))
                     }
+                    ControlMessage::ControlOwnerChanged(change) => {
+                        state.parity.info.control_owner = Some(change.clone());
+                        Ok(SessionEvent::StreamConfig(
+                            ControlMessage::ControlOwnerChanged(change),
+                        ))
+                    }
+                    response @ (ControlMessage::TakeControlResponse(_)
+                    | ControlMessage::ReleaseControlResponse(_)) => {
+                        Ok(SessionEvent::StreamConfig(response))
+                    }
                     ControlMessage::GuestPermissions(permissions) => {
                         let removed = state.parity.info.permissions.is_some_and(|old| {
                             (old.keyboard && !permissions.keyboard)
@@ -3068,6 +3211,7 @@ impl ClientSession {
                             ..InputEvent::unicode_char(0, 0.0, 0.0)
                         });
                         self.interrupt();
+                        self.stream_path.set_link(StreamLink::Closed);
                         self.state.lock().map_err(|_| SessionError::Poisoned)?.state =
                             SessionState::Disconnected;
                         Ok(SessionEvent::StreamConfig(ControlMessage::SessionEnded(
@@ -3913,7 +4057,8 @@ impl Drop for SessionRuntime {
 
 enum HappyEyeballsOutcome<D, R> {
     Direct(D),
-    Relay(R),
+    /// The relay won; whether direct had already failed rather than being slower.
+    Relay(R, bool),
     Failed(io::Error),
     Cancelled,
 }
@@ -4038,7 +4183,7 @@ where
                 direct_err = Some(err);
             }
             Ok(RaceMsg::Relay(Some(relay))) => {
-                return HappyEyeballsOutcome::Relay(relay);
+                return HappyEyeballsOutcome::Relay(relay, direct_done);
             }
             Ok(RaceMsg::Relay(None)) => {
                 relay_done = true;
@@ -4201,6 +4346,7 @@ mod owned_abr_tests {
                             width: 2,
                             height: 2,
                             is_key_frame: false,
+                            screen_idle: false,
                             total_chunks: 1,
                             total_size: 1,
                         },
@@ -4242,6 +4388,89 @@ mod owned_abr_tests {
             Some((500_000, 8_000_000))
         );
         assert_eq!(session.tick_abr(std::time::Instant::now()).unwrap(), None);
+    }
+
+    /// A second of 60 fps video whose queueing delay grows by 3 ms per frame; returns the
+    /// arrival of its last frame, which carries the host's `screen_idle` flag.
+    fn feed_growing_delay(
+        state: &mut SessionStateInner,
+        start: std::time::Instant,
+        screen_idle: bool,
+    ) -> std::time::Instant {
+        let mut now = start;
+        for id in 0..60_u32 {
+            let sent_ms = id * 16;
+            now = start + Duration::from_millis(u64::from(sent_ms + id * 3));
+            let header = FrameHeader {
+                frame_id: id,
+                width: 2,
+                height: 2,
+                is_key_frame: id == 0,
+                screen_idle: screen_idle && id == 59,
+                total_chunks: 1,
+                total_size: 1,
+            };
+            state.receiver.observe_datagram(id, 16_000, now);
+            state.frames.push_header(header, sent_ms, now).unwrap();
+            let chunk = ferryx_rd_proto::FrameChunk {
+                frame_id: id,
+                chunk_index: 0,
+                data: vec![0],
+            };
+            assert!(state.frames.push_chunk(chunk, now).unwrap().is_some());
+        }
+        now
+    }
+
+    #[test]
+    fn a_congested_stall_backs_off_and_only_the_host_signal_freezes_the_bitrate() {
+        let start = std::time::Instant::now();
+        for (screen_idle, expect_backoff) in [(false, true), (true, false)] {
+            let mut state = SessionStateInner::default();
+            state.confirm_abr(8_000_000);
+            let last = feed_growing_delay(&mut state, start, screen_idle);
+            // The path then stalls: nothing arrives and nothing counts as lost.
+            let stalled = last + Duration::from_millis(400);
+            let signals = state.abr_signals(stalled);
+            assert_eq!(signals.video_idle, screen_idle);
+            assert_eq!(signals.loss_ratio, 0.0);
+            assert!(signals.delay_gradient_ms_per_s > 15.0, "{signals:?}");
+            let abr = state.abr.as_mut().unwrap();
+            assert_eq!(
+                abr.evaluate_stream(signals, stalled).is_some(),
+                expect_backoff
+            );
+        }
+    }
+
+    #[test]
+    fn viewer_timing_reaches_the_snapshot_and_no_abr_signal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = SessionConfig::direct("127.0.0.1", "viewer-timing");
+        config.pairing_store_path = Some(dir.path().join("pairing.json"));
+        let session = ClientSession::new(config).unwrap();
+        let start = std::time::Instant::now();
+        let now = {
+            let mut state = session.state.lock().unwrap();
+            state.confirm_abr(8_000_000);
+            feed_growing_delay(&mut state, start, false)
+        };
+        let before = session.state.lock().unwrap().abr_signals(now);
+        session
+            .viewer_timing(ferryx_rd_proto::ViewerTimingReport {
+                frame_id: 59,
+                decode_wait_us: 900_000,
+                presentation_hold_us: 700_000,
+            })
+            .unwrap();
+        assert_eq!(session.state.lock().unwrap().abr_signals(now), before);
+        let snapshot = session.receiver_snapshot().unwrap();
+        assert_eq!(snapshot.viewer_decode_wait_us.unwrap().max_us, 900_000);
+        assert_eq!(
+            snapshot.viewer_presentation_hold_us.unwrap().max_us,
+            700_000
+        );
+        assert_eq!(snapshot.abr_target_bitrate, Some(8_000_000));
     }
 
     #[test]
@@ -4338,6 +4567,87 @@ mod cancellation_tests {
         assert!(matches!(
             session.send_input(InputEvent::unicode_char(65, 0.0, 0.0)),
             Err(SessionError::PermissionDenied)
+        ));
+    }
+
+    #[test]
+    fn input_is_refused_while_another_viewer_owns_control() {
+        let session = parity_session();
+        let receive = |message: ControlMessage| {
+            let header = PacketHeader::new(PacketType::Control, 0, 0, 0);
+            session
+                .handle_packet_slice(header, &message.encode().unwrap(), None)
+                .unwrap()
+        };
+        let owner = |owner_id: &str, is_you| {
+            ControlMessage::ControlOwnerChanged(ferryx_rd_proto::ControlOwnerChanged {
+                owner_id: owner_id.into(),
+                is_you,
+            })
+        };
+        let key = InputEvent::unicode_char(65, 0.0, 0.0);
+        receive(ControlMessage::GuestPermissions(
+            ferryx_rd_proto::GuestPermissions {
+                keyboard: true,
+                mouse: true,
+                gamepad: false,
+                clipboard: true,
+                audio: true,
+            },
+        ));
+        assert_eq!(session.control_owner().unwrap(), None);
+
+        assert!(matches!(
+            receive(owner("human", false)),
+            SessionEvent::StreamConfig(ControlMessage::ControlOwnerChanged(_))
+        ));
+        let error = session.send_input(key).unwrap_err();
+        assert!(matches!(error, SessionError::OtherViewerInControl));
+        let failure = crate::AgentFailure::from(backend_error_message(&error));
+        let body = serde_json::to_value(failure.body(crate::AgentSurface::Mcp)).unwrap();
+        assert_eq!(body["reason"], "human_in_control");
+        assert!(!body["next"].as_array().unwrap().is_empty());
+        assert!(matches!(
+            session.send_control(ControlMessage::UnicodeText(ferryx_rd_proto::UnicodeText {
+                text: "a".into()
+            })),
+            Err(SessionError::OtherViewerInControl)
+        ));
+        // Ownership is not a refusal by the host: this viewer may still take control.
+        assert!(!session.input_refused().unwrap());
+
+        for (owner_id, is_you) in [("me", true), ("", false)] {
+            receive(owner(owner_id, is_you));
+            assert!(!session.other_viewer_in_control().unwrap());
+            // Past the gate, only the missing connection stops it.
+            assert!(!matches!(
+                session.send_input(key),
+                Err(SessionError::OtherViewerInControl | SessionError::PermissionDenied)
+            ));
+        }
+    }
+
+    #[test]
+    fn a_host_without_control_ownership_is_never_asked_for_it() {
+        let session = parity_session();
+        session
+            .state
+            .lock()
+            .unwrap()
+            .server
+            .as_mut()
+            .unwrap()
+            .capabilities = Capabilities::from_bits_retain(
+            SessionConfig::implemented_capabilities().bits()
+                & !Capabilities::CONTROL_OWNERSHIP.bits(),
+        );
+        assert!(matches!(
+            session.take_control(),
+            Err(SessionError::Unsupported)
+        ));
+        assert!(matches!(
+            session.release_control(),
+            Err(SessionError::Unsupported)
         ));
     }
 
@@ -5150,6 +5460,7 @@ mod receiver_clock_tests {
                     width: 1,
                     height: 1,
                     is_key_frame: true,
+                    screen_idle: false,
                     total_chunks: 1,
                     total_size: 1,
                 }
@@ -5577,7 +5888,11 @@ mod input_clipboard_overhaul_tests {
 
         // Legacy host without UNICODE_TEXT falls back to InputEvent::UnicodeChar.
         let (legacy, frame_rx, host) = connected_session_with_caps(Capabilities::GUEST_PERMISSIONS);
-        legacy.send_unicode_text("한").unwrap();
+        let mut sent = 0;
+        legacy
+            .send_unicode_text_counted("한", 0.0, 0.0, &mut sent)
+            .unwrap();
+        assert_eq!(sent, 1);
         let frame = frame_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let header = PacketHeader::decode(&frame[..PacketHeader::SIZE]).unwrap();
         assert_eq!(header.packet_type, PacketType::InputEvent);
@@ -5688,7 +6003,7 @@ mod input_clipboard_overhaul_tests {
             || {},
         );
         let elapsed = t0.elapsed();
-        assert!(matches!(out, HappyEyeballsOutcome::Relay(_)));
+        assert!(matches!(out, HappyEyeballsOutcome::Relay(_, false)));
         assert!(
             elapsed < Duration::from_millis(500),
             "relay fallback should win right after stagger, took {elapsed:?}"
@@ -5706,7 +6021,7 @@ mod input_clipboard_overhaul_tests {
         );
         assert!(matches!(
             out,
-            HappyEyeballsOutcome::Relay("relay-immediate")
+            HappyEyeballsOutcome::Relay("relay-immediate", true)
         ));
         assert!(t1.elapsed() < Duration::from_millis(500));
 

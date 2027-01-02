@@ -35,15 +35,16 @@ export function pairedRecoveryStatus(sessionId: string, paired: PairedSessionSta
 }
 
 /**
- * Consecutive failed automatic attempts after which SSH recovery stops fast-dialing a session.
- * A changed remote status, the browser coming back online/focused, the pane's Reconnect button,
- * or the low-frequency background probe (`slowProbeIntervalMs`) resumes it.
+ * Consecutive failed automatic attempts after which SSH recovery switches from fast backoff
+ * to a capped low-frequency background probe (`SSH_PAUSED_PROBE_INTERVAL_MS`) that keeps
+ * retrying indefinitely until the session reconnects, ends, or hits a blocked outcome.
+ * A changed remote status or the browser coming back online/focused resumes fast retries.
  */
 export const SSH_AUTO_RETRY_LIMIT = 12;
 
 /**
- * Low-frequency background probe cadence once fast SSH retries pause, so hosts taking 60–120 s
- * to reboot still reconnect automatically without requiring manual intervention.
+ * Default low-frequency background probe cadence once fast SSH retries settle, so hosts
+ * taking a long time to reboot or recover still reconnect automatically without manual action.
  */
 export const SSH_PAUSED_PROBE_INTERVAL_MS = 30_000;
 
@@ -93,7 +94,7 @@ export function startSshRecovery(options: {
   maxDelayMs?: number;
   backoffFactor?: number;
   attemptDeadlineMs?: number;
-  /** Optional low-frequency probe interval once fast retries pause (e.g. `SSH_PAUSED_PROBE_INTERVAL_MS`). */
+  /** Low-frequency probe interval once fast retries settle; defaults to `SSH_PAUSED_PROBE_INTERVAL_MS`. */
   slowProbeIntervalMs?: number;
   onOutcome?: (outcome: RecoveryOutcome & { readonly backendSessionId?: string }) => void;
   /** Observes completion of the actual session attempt, including cancelled continuations. */
@@ -404,8 +405,10 @@ export function startSshRecovery(options: {
   };
 
   const scheduleSlowProbe = (backendId: string) => {
-    const interval = options.slowProbeIntervalMs;
-    if (!interval || interval <= 0) return;
+    const interval =
+      options.slowProbeIntervalMs && options.slowProbeIntervalMs > 0
+        ? options.slowProbeIntervalMs
+        : SSH_PAUSED_PROBE_INTERVAL_MS;
     if (stopped || !paused.has(backendId) || !ids.has(backendId) || terminalFences.has(backendId)) return;
     if (slowProbeTimers.has(backendId)) return;
     const timer = clock.setTimeout(() => {

@@ -58,8 +58,6 @@ impl FsStamp {
 pub struct ProjectProbeFingerprint {
     pub root: Option<FsStamp>,
     pub dot_git: Option<FsStamp>,
-    pub ancestor_dot_git_path: Option<PathBuf>,
-    pub ancestor_dot_git: Option<FsStamp>,
     pub head: Option<FsStamp>,
     pub resolved_ref_path: Option<PathBuf>,
     pub resolved_ref: Option<FsStamp>,
@@ -226,8 +224,8 @@ pub struct DaemonWorkspaceService {
 pub type TransactionProbe = parking_lot::RwLock<Option<std::sync::Arc<dyn Fn(&str) + Send + Sync>>>;
 
 /// Availability of one catalog row from its root on disk, and the manager to publish in the
-/// mirror registry when the row is mirror-exposed and ready. Runs `git rev-parse` for mirror
-/// rows, so it is blocking work.
+/// mirror registry when the row is mirror-exposed and ready. Probes `git rev-parse` when a
+/// mirror row holds its own `.git`, so it is blocking work.
 fn probe_catalog_row(row: &CatalogRow) -> (Availability, Option<WorktreeManager>) {
     match fs::metadata(&row.repo_root) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (Availability::Missing, None),
@@ -672,11 +670,7 @@ impl DaemonWorkspaceService {
                 return Ok(manager);
             }
         }
-        let manager = if crate::worktree::is_internal_workspace_id(workspace) {
-            WorktreeManager::try_new_plain_dir(&row.repo_root).map_err(|_| "INVALID_PATH")?
-        } else {
-            WorktreeManager::try_new(&row.repo_root).map_err(|_| "INVALID_PATH")?
-        };
+        let manager = WorktreeManager::try_new(&row.repo_root).map_err(|_| "INVALID_PATH")?;
         if manager.repo_root() != row.repo_root {
             return Err("INVALID_PATH".into());
         }
@@ -684,34 +678,20 @@ impl DaemonWorkspaceService {
     }
 
     /// Whether `workspace_id` is already registered at `canonical` exactly as `register`
-    /// would leave it, decided without the gates or a `git` subprocess. The root still has to
-    /// be its own repository top level: either it carries the `.git` marker itself or no
-    /// ancestor does, so a repository that appeared above it falls through to the full check.
+    /// would leave it, decided without the gates or a `git` subprocess.
     /// The catalog guard is held across the registry read because `register` and
     /// `unregister` publish both under it, so the answer is one consistent state.
     fn registered_unchanged(&self, workspace_id: &str, canonical: &Path) -> bool {
+        let state = self.catalog_state();
+        let Ok(catalog) = state.as_ref() else {
+            return false;
+        };
         if crate::worktree::is_internal_workspace_id(workspace_id) {
-            let state = self.catalog_state();
-            let Ok(catalog) = state.as_ref() else {
-                return false;
-            };
             return catalog
                 .workspaces
                 .get(workspace_id)
                 .is_some_and(|row| row.repo_root == canonical && !row.mirror_exposed);
         }
-        let top_level = canonical.join(".git").exists()
-            || !canonical
-                .ancestors()
-                .skip(1)
-                .any(|dir| dir.join(".git").exists());
-        if !top_level {
-            return false;
-        }
-        let state = self.catalog_state();
-        let Ok(catalog) = state.as_ref() else {
-            return false;
-        };
         catalog
             .workspaces
             .get(workspace_id)
@@ -751,8 +731,7 @@ impl DaemonWorkspaceService {
         let _workspace_gate = workspace_gate.write();
         let _gate = self.mutation_gate.lock();
         if crate::worktree::is_internal_workspace_id(workspace_id) {
-            let _manager =
-                WorktreeManager::try_new_plain_dir(&canonical).map_err(|e| e.to_string())?;
+            let _manager = WorktreeManager::try_new(&canonical).map_err(|e| e.to_string())?;
             let mut state = self.catalog_state();
             let mut candidate = state.as_ref().map_err(Clone::clone)?.clone();
             candidate.workspaces.insert(
@@ -779,13 +758,6 @@ impl DaemonWorkspaceService {
             return Ok(());
         }
         let manager = WorktreeManager::try_new(&canonical).map_err(|e| e.to_string())?;
-        if manager.repo_root() != canonical {
-            return Err(format!(
-                "repo_root '{}' must be the canonical repository root '{}'",
-                path.display(),
-                manager.repo_root().display()
-            ));
-        }
         let mut state = self.catalog_state();
         let mut candidate = state.as_ref().map_err(Clone::clone)?.clone();
         if let Some(existing) = candidate.workspaces.get(workspace_id) {
@@ -882,10 +854,10 @@ impl DaemonWorkspaceService {
                 return Err("INVALID_REQUEST".into());
             }
             // Membership is the desktop's list; validation only decides which root is
-            // recorded. A member that cannot be validated now (offline volume, a Git
-            // parent appearing above a folder, an I/O error) stays a member under its
-            // last trusted root and is reported unavailable by the inventory probe, so
-            // one bad project can never freeze the whole list.
+            // recorded. A member that cannot be validated now (offline volume, symlink
+            // replacement, an I/O error) stays a member under its last trusted root and is
+            // reported unavailable by the inventory probe, so one bad project can never
+            // freeze the whole list.
             let validated_root = fs::canonicalize(&project.repo_root).ok().filter(|root| {
                 WorktreeManager::try_new(root).is_ok_and(|manager| manager.repo_root() == root)
                     && candidate
@@ -1962,6 +1934,64 @@ mod catalog_tests {
             .projects()
             .iter()
             .any(|p| p.workspace_id == legacy_id));
+        root.close().unwrap();
+    }
+
+    #[test]
+    fn nested_plain_folder_inside_enclosing_git_repo_stays_ready_and_opens_worktree_manager() {
+        let root = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(root.path()).unwrap();
+        let parent_repo = home.join("project");
+        let nested_plain = parent_repo.join("lectures");
+        fs::create_dir_all(&nested_plain).unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .arg(&parent_repo)
+            .status()
+            .unwrap()
+            .success());
+
+        // Simulate an existing catalog row that an earlier build persisted as `Invalid`.
+        let catalog_path = home.join("data/machine-workspaces.v1.json");
+        let mut catalog = Catalog::default();
+        catalog.workspaces.insert(
+            "lectures".into(),
+            CatalogRow {
+                repo_root: nested_plain.clone(),
+                mirror_exposed: true,
+                availability: Availability::Invalid,
+                internal: false,
+            },
+        );
+        workspace_catalog::persist(&catalog_path, &catalog).unwrap();
+
+        let registry = WorkspaceRegistry::new();
+        let service = DaemonWorkspaceService::new(registry.clone(), catalog_path);
+        assert_eq!(
+            service.catalog().unwrap().workspaces["lectures"].availability,
+            Availability::Ready
+        );
+        assert!(registry.contains("lectures"));
+
+        // Re-registering and resolving the worktree manager both succeed without walking up.
+        assert!(service.registered_unchanged("lectures", &nested_plain));
+        service
+            .register("lectures", nested_plain.to_str().unwrap())
+            .unwrap();
+        let manager = service.worktree_manager("lectures", false).unwrap();
+        assert_eq!(manager.repo_root(), nested_plain);
+        assert!(!manager.is_git_backed());
+
+        // A freshly registered sibling plain folder under the same parent repo also succeeds.
+        let sibling = parent_repo.join("notes");
+        fs::create_dir_all(&sibling).unwrap();
+        service
+            .register("notes", sibling.to_str().unwrap())
+            .unwrap();
+        let sibling_mgr = service.worktree_manager("notes", false).unwrap();
+        assert_eq!(sibling_mgr.repo_root(), sibling);
+        assert!(!sibling_mgr.is_git_backed());
+
         root.close().unwrap();
     }
 }

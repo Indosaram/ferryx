@@ -175,7 +175,8 @@ describe("OrchestrationPanel", () => {
     );
     render(<OrchestrationPanel client={client} changed={0} surface="desktop" />);
 
-    expect((await screen.findByRole("alert")).textContent).toContain("database is locked");
+    expect((await screen.findByRole("alert")).textContent).toContain("Couldn't load agents.");
+    expect(screen.getByTestId("error-detail").textContent).toContain("database is locked");
     fail = false;
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByTestId("orchestration-goal")).toBeTruthy();
@@ -313,7 +314,7 @@ describe("OrchestrationPanel backlog", () => {
     expect((screen.getByLabelText("Priority of Write docs") as HTMLSelectElement).disabled).toBe(true);
     refuse({ kind: "error", code: "INVALID", message: "The item changed.", status: 400 });
 
-    expect((await row.findByRole("alert")).textContent).toBe("The item changed.");
+    expect((await row.findByRole("alert")).textContent).toContain("Couldn't update that item.");
     expect(screen.getAllByRole("alert")).toHaveLength(1);
     expect(answer.value).toBe("8080");
     expect(send.disabled).toBe(false);
@@ -474,7 +475,7 @@ describe("OrchestrationPanel delivery", () => {
     refuse({ kind: "error", code: "INVALID", message: "Already delivered.", status: 400 });
 
     const row = retry.closest("li") as HTMLElement;
-    expect((await within(row).findByRole("alert")).textContent).toBe("Already delivered.");
+    expect((await within(row).findByRole("alert")).textContent).toContain("Couldn't update that item.");
     expect(screen.getAllByRole("alert")).toHaveLength(1);
   });
 

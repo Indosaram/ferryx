@@ -3,7 +3,9 @@ import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { cn } from "../lib/cn";
 import { listRemoteDirectories, type RemoteDirectoryListing, type DirectorySource } from "../lib/remoteDirectories";
 import { toIpcError } from "../lib/tauri";
+import { errorDetail, plainError, type PlainError } from "../lib/userFacingError";
 import { Button } from "./ui/button";
+import { ErrorNote } from "./ui/ErrorNote";
 import { Input } from "./ui/input";
 import { Switch } from "./ui/switch";
 
@@ -81,11 +83,39 @@ function resolveTypedPath(value: string, home: string | null): TypedPath {
   return { absolute: null, directory: null, fragment: value, browseHome: false };
 }
 
+function remoteDirectoryError(failure: { readonly code: string; readonly message: string }): PlainError {
+  switch (failure.code) {
+    case "NOT_FOUND":
+    case "DIRECTORY_NOT_FOUND":
+      return {
+        text: "That folder wasn't found on that computer.",
+        detail: errorDetail(failure),
+      };
+    case "PERMISSION_DENIED":
+      return {
+        text: "Ferryx doesn't have permission to open that folder.",
+        detail: errorDetail(failure),
+      };
+    case "INVALID_PATH":
+      return {
+        text: "That folder path isn't valid.",
+        detail: errorDetail(failure),
+      };
+    case "PATH_OUTSIDE_WORKSPACE":
+      return {
+        text: "That folder is outside the allowed area.",
+        detail: errorDetail(failure),
+      };
+    default:
+      return plainError(failure, "Couldn't open that folder.");
+  }
+}
+
 export function RemoteDirectoryPicker({ hostId, source, disabled, onSelect }: RemoteDirectoryPickerProps) {
   const [pathInput, setPathInput] = useState("");
   const [listing, setListing] = useState<RemoteDirectoryListing | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
   const [prefix, setPrefix] = useState("");
   const [open, setOpen] = useState(true);
   const [active, setActive] = useState(-1);
@@ -167,7 +197,7 @@ export function RemoteDirectoryPicker({ hostId, source, disabled, onSelect }: Re
       if (cache.current.get(cacheKey(request.path)) === pending) cache.current.delete(cacheKey(request.path));
       if (id !== requestId.current) return;
       const failure = toIpcError(cause);
-      setError(failure.message);
+      setError(remoteDirectoryError(failure));
       setLoading(false);
       // A path the remote explicitly rejected must not stay submittable; transient errors keep it.
       if (REJECTED_PATH_CODES.has(failure.code)) onSelect(null);
@@ -354,8 +384,8 @@ export function RemoteDirectoryPicker({ hostId, source, disabled, onSelect }: Re
               <LoaderCircle className="size-3.5 animate-spin motion-reduce:animate-none" />Loading folders...
             </div>
           ) : error ? (
-            <div role="alert" className="space-y-2 break-words p-3 text-xs text-destructive">
-              <p>{error}</p>
+            <div className="space-y-2 p-3">
+              <ErrorNote error={error} />
               <Button type="button" size="sm" variant="outline"
                 onClick={refresh}>Retry</Button>
             </div>

@@ -6,6 +6,7 @@ import { AlertCircle, ChevronDown, Sparkles, X } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { cn } from "../../lib/cn";
+import { errorDetail, type PlainError } from "../../lib/userFacingError";
 import { SetupChecklist } from "./SetupChecklist";
 import {
   actionFor,
@@ -23,7 +24,11 @@ import {
 } from "../../lib/supervisorSetupModel";
 
 import { tr } from "../../mail/app/i18n/language";
-export const MEMORY_IMPORT_LABEL = "Learn from my recent Claude, Codex and Ferryx sessions (only what I typed)";
+import { ErrorNote } from "../ui/ErrorNote";
+
+export function memoryImportLabel(): string {
+  return "Learn from my recent Claude, Codex and Ferryx sessions (only what I typed)";
+}
 
 export type SupervisorSetupBannerProps = {
   readonly status: SetupStatus | null;
@@ -41,7 +46,7 @@ export type SupervisorSetupBannerProps = {
   readonly className?: string;
 };
 
-type Notice = { tone: "error" | "info"; text: string };
+type Notice = { tone: "error"; error: PlainError } | { tone: "info"; text: string };
 
 function useDismissedKinds(): readonly SetupNextAction[] {
   const [kinds, setKinds] = useState<readonly SetupNextAction[]>(() => loadDismissedSetupKinds());
@@ -85,10 +90,18 @@ export function SupervisorSetupBanner({
     setNotice(null);
     if (action.primary === "adopt") {
       const result = await actions.adopt();
-      setNotice(result.kind === "ok" ? { tone: "info", text: adoptSummary(result) } : { tone: "error", text: setupErrorText(result) });
+      setNotice(
+        result.kind === "ok"
+          ? { tone: "info", text: adoptSummary(result) }
+          : { tone: "error", error: { text: setupErrorText(result), detail: errorDetail(result) } },
+      );
     } else {
       const result = await actions.run({ importMemory, projects: [...projects] });
-      setNotice(result.kind === "error" ? { tone: "error", text: setupErrorText(result) } : null);
+      setNotice(
+        result.kind === "error"
+          ? { tone: "error", error: { text: setupErrorText(result), detail: errorDetail(result) } }
+          : null,
+      );
     }
     setBusy(false);
   };
@@ -118,7 +131,11 @@ export function SupervisorSetupBanner({
         <div className="min-w-0 flex-1">
           <p data-testid="supervisor-setup-label" className="font-medium text-foreground">
             {action.label}
-            {hostLabel ? <span className="font-normal text-muted-foreground"> on {hostLabel}</span> : null}
+            {hostLabel ? (
+              <span className="font-normal text-muted-foreground">
+                {` on ${hostLabel}`}
+              </span>
+            ) : null}
           </p>
           <p data-testid="supervisor-setup-description" className="mt-0.5 break-words text-muted-foreground">
             {action.description}
@@ -166,7 +183,7 @@ export function SupervisorSetupBanner({
                 onChange={(event) => setImportMemory(event.target.checked)}
                 className={cn("mt-0.5 shrink-0 accent-primary", touch ? "size-5" : "size-3.5")}
               />
-              <span className="min-w-0">{MEMORY_IMPORT_LABEL}</span>
+              <span className="min-w-0">{memoryImportLabel()}</span>
             </label>
           ) : null}
           <button
@@ -192,14 +209,21 @@ export function SupervisorSetupBanner({
       ) : null}
 
       {notice ? (
-        <p
-          data-testid="supervisor-setup-notice"
-          data-tone={notice.tone}
-          role={notice.tone === "error" ? "alert" : undefined}
-          className={cn("break-words", touch ? "pl-6" : "pl-[22px]", notice.tone === "error" ? "text-destructive" : "text-muted-foreground")}
-        >
-          {notice.text}
-        </p>
+        notice.tone === "error" ? (
+          <ErrorNote
+            error={notice.error}
+            data-testid="supervisor-setup-notice"
+            className={cn(touch ? "pl-6 text-[14px]" : "pl-[22px]")}
+          />
+        ) : (
+          <p
+            data-testid="supervisor-setup-notice"
+            data-tone={notice.tone}
+            className={cn("break-words text-muted-foreground", touch ? "pl-6" : "pl-[22px]")}
+          >
+            {notice.text}
+          </p>
+        )
       ) : null}
     </section>
   );

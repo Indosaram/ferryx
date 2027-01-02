@@ -39,8 +39,12 @@ export function clipForSpeech(text: string, limit = 600): string {
 }
 
 export function conversationAvailability(status: VoiceCallStatus | null): string | null {
-  if (!status) return "Checking whether this device can record…";
-  if (!status.available) return status.reason ?? "Voice is not configured on this hub.";
+  if (!status) {
+    return "Checking whether this device can record…";
+  }
+  if (!status.available) {
+    return "Voice is not configured on this computer.";
+  }
   return null;
 }
 

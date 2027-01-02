@@ -9,6 +9,7 @@ import { useOverlayHistory } from '../../remote/home/usePhoneNavigation';
 import type { PanelActionResult, PanelActions } from '../../lib/supervisorPanel/actions';
 import type { LegacyGoal } from '../../lib/supervisorPanel/legacyGoals';
 import { isSupervisorConnectionFailure } from '../../lib/supervisorConnection';
+import { ErrorNote } from '../ui/ErrorNote';
 import { stoppedNotice, SUPERVISOR_COPY } from './copy';
 
 import { tr } from "../../mail/app/i18n/language";
@@ -238,9 +239,11 @@ export function useActionFeedback(noticeMs = 4000): ActionFeedback {
 export function FeedbackLine({ feedback, touch, className }: { feedback: ActionFeedback; touch?: boolean; className?: string }) {
   if (feedback.error) {
     return (
-      <p role="alert" data-testid="supervisor-panel-error" className={cn('text-status-warning', touch ? 'px-1 text-sm' : 'text-xs', className)}>
-        {feedback.error}
-      </p>
+      <ErrorNote
+        error={feedback.error}
+        data-testid="supervisor-panel-error"
+        className={cn('text-status-warning', touch ? 'px-1 text-sm' : 'text-xs', className)}
+      />
     );
   }
   return (

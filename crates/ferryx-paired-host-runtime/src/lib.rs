@@ -26,6 +26,7 @@ pub mod host_ref;
 pub mod inventory;
 pub mod platform_view;
 pub mod projects;
+pub mod rd_share;
 pub mod reachability;
 pub mod secure_http;
 pub mod service;

@@ -256,8 +256,12 @@ describe("AccountLoginPage", () => {
       });
 
       const banner = await screen.findByTestId("account-login-error");
-      expect(banner.textContent).toContain("Couldn't reach Ferryx");
-      expect(banner.textContent).not.toContain("Failed to fetch");
+      expect(banner.querySelector("span")?.textContent).toContain("Couldn't reach Ferryx");
+      expect(banner.querySelector("span")?.textContent).not.toContain("Failed to fetch");
+      const details = banner.querySelector("details");
+      expect(details).not.toBeNull();
+      expect(details?.open).toBe(false);
+      expect(screen.getByTestId("error-detail").textContent).toContain("Failed to fetch");
     });
 
     it("maps a used sign-in link by its code instead of showing the code", async () => {
@@ -278,8 +282,12 @@ describe("AccountLoginPage", () => {
       });
 
       const banner = screen.getByTestId("account-login-error");
-      expect(banner.textContent).toContain("already used");
-      expect(banner.textContent).not.toContain("LOGIN_CODE_USED");
+      expect(banner.querySelector("span")?.textContent).toContain("already used");
+      expect(banner.querySelector("span")?.textContent).not.toContain("LOGIN_CODE_USED");
+      const details = banner.querySelector("details");
+      expect(details).not.toBeNull();
+      expect(details?.open).toBe(false);
+      expect(screen.getByTestId("error-detail").textContent).toContain("LOGIN_CODE_USED");
     });
 
     it("enables resending the link when the 30-second cooldown ends", async () => {

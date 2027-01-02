@@ -82,6 +82,15 @@ export interface ChattyPrompt {
   readonly muted: boolean;
 }
 
+/**
+ * Per-episode session keys for dismissed chatty banners. A snapshot's
+ * chattyPrompt reappears only while its sessionRef is not in this set, so a
+ * new chatty episode (a cleared or re-keyed session) prompts again.
+ */
+export interface ChattyDismissedState {
+  readonly keys: readonly string[];
+}
+
 export interface AttentionItem {
   readonly key: AttentionKey;
   readonly kind: AttentionKind;

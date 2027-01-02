@@ -61,4 +61,18 @@ describe("DaemonConnectionBanner update pending", () => {
       "cmd_daemon_update_pending_status",
     ]);
   });
+
+  it("refused: shows plain notice and keeps refusal code behind Details", async () => {
+    invoke.mockResolvedValueOnce({ outcome: "refused", code: "BUSY_HANDOVER" });
+    render(<DaemonConnectionBanner error={pendingError(2)} onRetry={vi.fn()} />);
+    fireEvent.click(screen.getByTestId("daemon-restart-terminals"));
+    fireEvent.click(screen.getByTestId("daemon-restart-confirm"));
+    expect(
+      await screen.findByText("The previous version couldn't restart right now, so nothing was closed."),
+    ).toBeInTheDocument();
+    const details = screen.getAllByTestId("error-detail");
+    const refusalDetail = details.find((el) => el.textContent === "BUSY_HANDOVER");
+    expect(refusalDetail).toBeDefined();
+    expect(refusalDetail?.closest("details")).not.toHaveAttribute("open");
+  });
 });

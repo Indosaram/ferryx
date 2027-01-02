@@ -289,10 +289,12 @@ describe("answerVoiceTurn", () => {
     expect(result.mutated).toBe(false);
   });
 
-  it("speaks a refusal code rather than pretending the work started", async () => {
+  it("speaks a plain refusal rather than raw error codes or pretending the work started", async () => {
     const { stub } = client([{ kind: "error", code: "ADMISSION_REFUSED", message: "no grant", status: 403 }]);
     const result = await answerVoiceTurn({ transcript: "Delete the repo", client: stub, view: view([]), projectId: null });
-    expect(result.speech).toContain("ADMISSION_REFUSED");
+    expect(result.speech).not.toContain("ADMISSION_REFUSED");
+    expect(result.speech).not.toContain("no grant");
+    expect(result.speech).toContain("Couldn't send that request to the supervisor.");
     expect(result.mutated).toBe(false);
   });
 
@@ -324,7 +326,9 @@ describe("answerVoiceTurn", () => {
     const { stub } = client([{ kind: "error", code: "REVISION_CONFLICT", message: "moved", status: 409 }]);
     const result = await answerVoiceTurn({ transcript: "resume", client: stub, view: view([goal()]), projectId: "p1" });
     expect(result.mutated).toBe(true);
-    expect(result.speech).toContain("REVISION_CONFLICT");
+    expect(result.speech).not.toContain("REVISION_CONFLICT");
+    expect(result.speech).not.toContain("moved");
+    expect(result.speech).toContain("That goal changed");
   });
 
   it("says nothing for an empty transcript", async () => {

@@ -2046,6 +2046,14 @@ pub enum DaemonRequest {
         controller_label: String,
         op: RdAgentOp,
     },
+    /// Runs one remote desktop share operation locally (`host: None`) or on a paired host.
+    /// Gated by `remoteDesktopShareV1`.
+    #[serde(rename_all = "camelCase")]
+    RemoteDesktopShare {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        op: RdShareOp,
+    },
     /// Mints a local loopback remote desktop pairing for an authenticated SSH `rd-bridge` session.
     #[serde(rename_all = "camelCase")]
     RemoteDesktopLocalPair {
@@ -2879,6 +2887,10 @@ pub enum DaemonResponse {
     },
     #[serde(rename_all = "camelCase")]
     RemoteDesktopAgentOk {
+        value: serde_json::Value,
+    },
+    #[serde(rename_all = "camelCase")]
+    RemoteDesktopShareOk {
         value: serde_json::Value,
     },
     #[serde(rename_all = "camelCase")]

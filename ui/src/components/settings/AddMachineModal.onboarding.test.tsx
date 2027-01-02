@@ -264,7 +264,7 @@ describe("AddMachineModal - SSH install and enroll", () => {
       />,
     );
     expect(screen.getByTestId("ssh-install-stage-waiting")).toHaveAttribute("data-state", "done");
-    expect(screen.getByRole("status")).toHaveTextContent(/joined your account\. Not supervised: no systemd user manager\./);
+    expect(screen.getByRole("status")).toHaveTextContent(/joined your account\. It will need to be started again after a reboot\./);
   });
 
   it("times out after 60 s when the machine never comes online", async () => {
@@ -287,8 +287,10 @@ describe("AddMachineModal - SSH install and enroll", () => {
     await saveSshHost({ onIssueInstallKey: vi.fn().mockResolvedValue(issued), accountMachines: [] });
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Install Ferryx and add to account" })); });
 
-    expect(await screen.findByRole("alert")).toHaveTextContent("Installing Ferryx failed during download (exit 22).");
-    expect(screen.getByTestId("ssh-install-stderr")).toHaveTextContent("curl: (22) 404");
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't install Ferryx on that computer.");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("stage=download");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("exit=22");
+    expect(screen.getByTestId("error-detail")).toHaveTextContent("curl: (22) 404");
     expect(screen.getByTestId("ssh-install-stage-issuing")).toHaveAttribute("data-state", "done");
     expect(screen.getByTestId("ssh-install-stage-installing")).toHaveAttribute("data-state", "failed");
   });

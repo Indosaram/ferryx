@@ -619,6 +619,6 @@ describe("useMailClient aggregate pagination with per-account offsets", () => {
     await act(async () => { await result.current.syncCurrentFolder(); });
 
     expect(result.current.emails.map((email) => email.id).sort()).toEqual(["a1", "a2", "b1"]);
-    expect(result.current.error).toBe("IMAP server closed the connection");
+    expect(result.current.error).toBe("Failed to sync folder");
   });
 });

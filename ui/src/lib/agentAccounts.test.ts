@@ -7,6 +7,7 @@ import {
   effectiveQuotaSnapshot,
   formatAccountMenuLabel,
   notifyAgentAccountsChanged,
+  quotaBadge,
   useAgentAccountProfiles,
   type AgentAccountProfile,
 } from "./agentAccounts";
@@ -224,5 +225,44 @@ describe("useAgentAccountProfiles", () => {
     const { result } = renderHook(() => useAgentAccountProfiles(false, loadProfiles));
     expect(result.current).toEqual([]);
     expect(loadProfiles).not.toHaveBeenCalled();
+  });
+});
+
+describe("quotaBadge", () => {
+  it("returns plain text labels and details for blocked and error states without raw codes", () => {
+    const blocked = quotaBadge({
+      fiveHourRemainingPct: null,
+      weeklyRemainingPct: null,
+      resetsAtMs: null,
+      sampledAtMs: 1,
+      status: { state: "probeBlocked", reason: "INTERACTIVE_PROMPT_REQUIRED" },
+    });
+    expect(blocked.label).toBe("Probe blocked · Sign-in needed");
+    expect(blocked.detail).toBe("Sign in to this account to check quota.");
+    expect(blocked.detail).not.toContain("INTERACTIVE_PROMPT_REQUIRED");
+    expect(blocked.code).toBe("INTERACTIVE_PROMPT_REQUIRED");
+
+    const timedOut = quotaBadge({
+      fiveHourRemainingPct: null,
+      weeklyRemainingPct: null,
+      resetsAtMs: null,
+      sampledAtMs: 1,
+      status: { state: "probeError", code: "PROBE_TIMEOUT" },
+    });
+    expect(timedOut.label).toBe("Probe error · Timed out");
+    expect(timedOut.detail).toBe("Quota check timed out. Try again in a moment.");
+    expect(timedOut.detail).not.toContain("PROBE_TIMEOUT");
+    expect(timedOut.code).toBe("PROBE_TIMEOUT");
+
+    const unknownErr = quotaBadge({
+      fiveHourRemainingPct: null,
+      weeklyRemainingPct: null,
+      resetsAtMs: null,
+      sampledAtMs: 1,
+      status: { state: "probeError", code: "WEIRD_BACKEND_ERR" },
+    });
+    expect(unknownErr.label).toBe("Probe error");
+    expect(unknownErr.detail).toBe("Couldn't check quota right now.");
+    expect(unknownErr.detail).not.toContain("WEIRD_BACKEND_ERR");
   });
 });

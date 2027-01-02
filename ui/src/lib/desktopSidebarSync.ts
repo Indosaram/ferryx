@@ -12,7 +12,7 @@ import { groupProjects } from "./projectGrouping";
 import { useSshHosts } from "./sshHosts";
 import { remoteHostStore } from "../state/remoteHostStore";
 import { useWorkspaceViews } from "../state/workspaceViewSync";
-import { loadCollapsedProjects, loadWorktreeOrder, subscribeSidebarPersistence, type LaneOwner, type SidebarLaneLifecycle } from "./sidebarPersistence";
+import { loadCollapsedProjects, loadWorktreeOrder, subscribeSidebarPersistence, type LaneOwner, type SidebarLaneLifecycle, type WorktreeOrder } from "./sidebarPersistence";
 import { syncDesktopSidebar, toIpcError, type RegisteredProject } from "./tauri";
 import type { ActiveAgent, Worktree } from "./types";
 import type { ActivitySummary } from "./activity";
@@ -113,6 +113,8 @@ export type DesktopSidebarInput = {
   readonly laneLifecycles?: Readonly<Record<string, SidebarLaneLifecycle>>;
   /** Each project's lane owner once the holder answered with key format 2; keys the rows as the Sidebar does. */
   readonly laneOwners?: Readonly<Record<string, LaneOwner>>;
+  /** Local fallback worktree order held in app state before server import or when hub IPC is absent. */
+  readonly localWorktreeOrder?: WorktreeOrder;
   /** Why the sidebar is not synced; published as the snapshot's optional `syncStatus`. */
   readonly syncStatus?: SidebarSyncStatus;
   /**
@@ -133,7 +135,7 @@ export function useDesktopSidebarPublisher(input: DesktopSidebarInput) {
   const publish = (model: SidebarModel, resend = false) => {
     void send(model, resend).catch((error) => console.error("Desktop sidebar publish failed:", error));
   };
-  const { enabled, projects, activeProjectId, worktrees, inactiveProjectWorktrees, laneOrder, laneLifecycles, laneOwners, syncStatus, collapsedGroupIds, protectedWorkspaceIds } = input;
+  const { enabled, projects, activeProjectId, worktrees, inactiveProjectWorktrees, laneOrder, laneLifecycles, laneOwners, localWorktreeOrder, syncStatus, collapsedGroupIds, protectedWorkspaceIds } = input;
   const { hosts } = useSshHosts();
   const remoteState = useSyncExternalStore(remoteHostStore.subscribe, remoteHostStore.getState);
   const dedupedProjects = useMemo(
@@ -159,7 +161,7 @@ export function useDesktopSidebarPublisher(input: DesktopSidebarInput) {
   const persisted = useMemo(() => {
     const emptyGroupIds = emptyProjectGroupIds(groupProjects(dedupedProjects), emptyKey === "" ? [] : emptyKey.split("\n"));
     return {
-      worktreeOrder: loadWorktreeOrder(),
+      worktreeOrder: localWorktreeOrder ?? loadWorktreeOrder(),
       ownerOrders,
       ...(accountKeyOf ? { accountKeyOf } : {}),
       collapsedGroupIds: collapsedGroupIds ??
@@ -169,7 +171,7 @@ export function useDesktopSidebarPublisher(input: DesktopSidebarInput) {
       ...(laneOwners ? { laneOwners } : {}),
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- persistenceVersion invalidates the storage reads inside
-  }, [dedupedProjects, activeProjectId, emptyKey, persistenceVersion, laneOrder, laneLifecycles, laneOwners, collapsedGroupIds, ownerOrders, accountKeyOf]);
+  }, [dedupedProjects, activeProjectId, emptyKey, persistenceVersion, laneOrder, laneLifecycles, laneOwners, localWorktreeOrder, collapsedGroupIds, ownerOrders, accountKeyOf]);
   const built = useSidebarModel({ projects, activeProjectId, worktrees, inactiveProjectWorktrees, ...(syncStatus ? { syncStatus } : {}), ...(protectedWorkspaceIds ? { protectedWorkspaceIds } : {}) }, persisted).model;
   const { activityByWorktreePath, activityByWorktreeKey, unreadWorktreePaths, agents } = input;
   const model = useMemo(() => enabled

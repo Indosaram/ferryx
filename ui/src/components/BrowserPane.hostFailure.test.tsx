@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { BROWSER_ENGINE_CHANGED_EVENT } from "../lib/browserExtensions";
@@ -97,7 +97,8 @@ describe("BrowserPane host failure states", () => {
     const panel = await screen.findByTestId("browser-load-error");
     expect(panel).toHaveAttribute("data-load-error-code", "connection-refused");
     expect(panel).toHaveTextContent("The site refused to connect");
-    expect(panel).toHaveTextContent("Could not connect to the server.");
+    expect(panel.querySelector("[role='alert'] > span")).not.toHaveTextContent("Could not connect to the server.");
+    expect(within(panel).getByTestId("error-detail")).toHaveTextContent("Could not connect to the server.");
     expect(browserMocks.setBrowserVisible).toHaveBeenLastCalledWith("browser-1", false);
   });
 
@@ -134,7 +135,8 @@ describe("BrowserPane host failure states", () => {
     await fire("browser_state_changed", state({ loadError: "Weird failure", loadErrorCode: "brand-new-code" }));
     const panel = screen.getByTestId("browser-load-error");
     expect(panel).toHaveTextContent("This page could not be loaded");
-    expect(panel).toHaveTextContent("Weird failure");
+    expect(panel.querySelector("[role='alert'] > span")).not.toHaveTextContent("Weird failure");
+    expect(within(panel).getByTestId("error-detail")).toHaveTextContent("Weird failure");
     await fire("browser_state_changed", state({}));
     expect(screen.queryByTestId("browser-load-error")).toBeNull();
   });

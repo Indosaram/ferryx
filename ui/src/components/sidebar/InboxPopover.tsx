@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { createPortal } from "react-dom";
 import { ChevronDown, ChevronRight, Ellipsis, X } from "lucide-react";
 
-import { useAttentionStore } from "../../lib/attentionStore";
+import { dismissChattyPrompt, isChattyPromptDismissed, useAttentionStore } from "../../lib/attentionStore";
 import {
   attentionKeyString,
   attentionLocationLabel,
@@ -22,8 +22,10 @@ import type { PanelEvent, PanelSnapshot } from "../../lib/supervisorPanel/contra
 import { desktopPanelActions } from "../../lib/supervisorPanel/desktopActions";
 import { desktopSessionTriagePort } from "../../lib/supervisorPanel/desktopTriagePort";
 import { buildPanelView } from "../../lib/supervisorPanel/model";
+import { backendSessionIdOf, hostIdOf } from "../../lib/supervisorPanel/sessionAttention";
 import { type SessionTriagePort } from "../../lib/supervisorPanel/usePanelAttention";
 import { dispatchAttentionAction } from "../../lib/tauri";
+import { userFacingError } from "../../lib/userFacingError";
 import { requestOpenMailEmail } from "../../mail/shellTransport";
 import { PromptActionControls, type PromptActionRespondResult } from "../notification/PromptActionControls";
 import { LiveDecision } from "../supervisorPanel/LiveDecision";
@@ -66,18 +68,12 @@ function nextMorning0900Ms(nowMs: number): number {
 function toPromptActionRespondError(
   error: unknown,
 ): Extract<PromptActionRespondResult, { readonly ok: false }> {
-  const message =
-    error instanceof Error
-      ? error.message
-      : typeof error === "object" &&
-          error !== null &&
-          "message" in error &&
-          typeof (error as { message?: unknown }).message === "string"
-        ? (error as { message: string }).message
-        : String(error);
   return {
     ok: false,
-    error: { reason: "ipcError", message: message || "Could not submit action." },
+    error: {
+      reason: "ipcError",
+      message: userFacingError(error, { lead: "Couldn't send that response." }),
+    },
   };
 }
 
@@ -205,7 +201,9 @@ export function InboxPopover({
     return new Map(decisions.map((decision) => [decision.sessionRef, decision]));
   }, [shown, tick]);
 
-  const chattyPrompt = providedChattyPrompt !== undefined ? providedChattyPrompt : (attention.chattyPrompt ?? null);
+  const liveChattyPrompt = attention.chattyPrompt ?? null;
+  const chattyPrompt = (providedChattyPrompt !== undefined ? providedChattyPrompt : liveChattyPrompt) ?? null;
+  const hideChattyBanner = chattyPrompt !== null && chattyPrompt === liveChattyPrompt && isChattyPromptDismissed(chattyPrompt.sessionRef);
   const effectiveMutedSessions = useMemo(() => {
     const next = new Set<string>(attention.mutedSessions);
     if (mutedSessionIds) {
@@ -218,6 +216,17 @@ export function InboxPopover({
   const isChattyMuted = chattyPrompt
     ? chattyPrompt.muted || effectiveMutedSessions.has(chattyPrompt.sessionRef)
     : false;
+  const chattySessionLabel = useMemo(() => {
+    if (!chattyPrompt) return "";
+    const hostId = hostIdOf(chattyPrompt.sessionRef);
+    const backendId = backendSessionIdOf(chattyPrompt.sessionRef);
+    if (!hostId || hostId === "local") return backendId || chattyPrompt.sessionRef;
+    const match = shown.sessions.find(
+      (session) => session.hostId === hostId || session.sessionRef === chattyPrompt.sessionRef,
+    );
+    const hostLabel = match?.hostLabel?.trim();
+    return hostLabel ? `${hostLabel}:${backendId}` : chattyPrompt.sessionRef;
+  }, [chattyPrompt, shown.sessions]);
 
   const toggleChattyMute = async () => {
     if (!chattyPrompt) return;
@@ -472,17 +481,22 @@ export function InboxPopover({
         </IconButton>
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto px-2.5 pb-3 pt-2 text-[12px] scrollbar-sleek">
-        {chattyPrompt ? (
+        {chattyPrompt && !hideChattyBanner ? (
           <div
             role="status"
             data-testid="chatty-mute-banner"
             className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-border bg-card px-2.5 py-2 text-[11px] text-foreground"
           >
-            <span className="min-w-0 leading-snug text-status-warning">
+            <button
+              type="button"
+              data-testid="chatty-mute-focus"
+              onClick={() => onFocusSession(chattyPrompt.sessionRef)}
+              className="min-w-0 flex-1 rounded text-left leading-snug text-status-warning hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
               {isChattyMuted
-                ? `Background alerts muted for ${chattyPrompt.sessionRef}.`
-                : "This session sent 10+ background alerts — Mute?"}
-            </span>
+                ? `Background alerts muted for ${chattySessionLabel}.`
+                : `${chattySessionLabel} sent ${chattyPrompt.count} background alerts — Mute?`}
+            </button>
             <button
               type="button"
               data-testid="chatty-mute-toggle"
@@ -492,6 +506,13 @@ export function InboxPopover({
             >
               {isChattyMuted ? "Unmute" : "Mute"}
             </button>
+            <IconButton
+              label="Dismiss chatty alert banner"
+              size="sm"
+              onClick={() => dismissChattyPrompt(chattyPrompt.sessionRef)}
+            >
+              <X className="size-3.5" />
+            </IconButton>
           </div>
         ) : null}
         {reconcileNotice ? (

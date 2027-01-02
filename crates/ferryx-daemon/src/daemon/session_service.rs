@@ -2441,21 +2441,26 @@ impl DaemonSessionService {
                     .position(|stored| is_layout_of(stored, &key));
                 if position.is_some_and(|index| file.layouts[index] == layout) {
                     touch_layout(&recency, key.clone());
-                    return Ok::<_, std::convert::Infallible>((false, None));
+                    return Ok::<_, std::convert::Infallible>(((false, None), None));
                 }
                 let eviction =
                     eviction_for(file, position, &store, &recency, &metadata, &terminals);
                 let evicted = store_as_is(file, position, layout, eviction, &recency);
                 touch_layout(&recency, key.clone());
-                Ok((true, evicted))
+                Ok(((true, evicted.clone()), evicted))
             });
-            if matches!(written, Ok(Ok(true))) {
+            if matches!(written, Ok(Ok((true, _)))) {
                 bump_layout_generation(&generation);
             }
             written
         })
         .await;
         match written {
+            Ok(Ok(Ok((_, Some((workspace_id, Some(worktree_key))))))) => {
+                self.ssh_documents
+                    .lock()
+                    .forget_worktree(&workspace_id, &worktree_key);
+            }
             Ok(Ok(_)) => {}
             Ok(Err(error)) => tracing::warn!(%error, "Could not keep a forwarded layout"),
             Err(error) => tracing::error!(%error, "The forwarded layout write task failed"),
@@ -8300,6 +8305,7 @@ impl DaemonSessionService {
                                 agent_type,
                                 provider_session,
                                 &requested,
+                                &default_cwd,
                                 pane_options
                                     .resolved_account_home
                                     .as_ref()

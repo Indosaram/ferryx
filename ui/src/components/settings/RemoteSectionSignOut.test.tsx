@@ -110,7 +110,7 @@ describe("RemoteSection Sign-out & Auth Error Handling", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByText(/Failed to list account machines/i)).toBeInTheDocument();
+      expect(screen.getByText(/Couldn't load your computers/i)).toBeInTheDocument();
     });
 
     expect(accountSessionModule.getStoredAccountSessionToken(customOrigin)).toBe("test-session-tok");

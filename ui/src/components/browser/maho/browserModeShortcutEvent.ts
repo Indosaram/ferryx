@@ -1,6 +1,5 @@
-import { describeBrowserError } from "../../../lib/browserErrorText";
 import type { MahoBrowserShortcutAction } from "../../../lib/shortcuts";
-import { toast } from "../../ui/sonner";
+import { toastError } from "../../../lib/toastError";
 
 /**
  * A Browser-mode chord that arrived as a DOM event instead of a keydown: the shell's keydown
@@ -22,6 +21,6 @@ export type BrowserModeShortcutDetail = {
  */
 export function reportMahoActionFailure(action: string): (error: unknown) => void {
   return (error) => {
-    toast.error(`${action} failed`, { description: describeBrowserError(error) });
+    toastError(error, `${action} failed.`);
   };
 }

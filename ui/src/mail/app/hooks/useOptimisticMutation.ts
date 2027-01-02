@@ -1,6 +1,6 @@
 import { useCallback, useState, useRef } from "react";
-import { useTranslation } from "react-i18next";
-import { useToast } from "../components/ui/Toast";
+import { errorToastMessage, useToast } from "../components/ui/Toast";
+import { tr } from "../i18n/language";
 
 export interface OptimisticMutationOptions<TVariables, TData> {
   mutate: (variables: TVariables) => Promise<TData>;
@@ -16,7 +16,6 @@ export function useOptimisticMutation<TVariables = void, TData = void>(
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   const { toast } = useToast();
-  const { t } = useTranslation();
 
   const optionsRef = useRef(options);
   optionsRef.current = options;
@@ -50,14 +49,20 @@ export function useOptimisticMutation<TVariables = void, TData = void>(
         }
 
         // 4. Show error toast
-        toast("error", t("app.actionFailed", { error: actualError.message }));
+        toast(
+          "error",
+          errorToastMessage(
+            err,
+            tr("That action couldn't be completed.", "작업을 완료하지 못했습니다."),
+          ),
+        );
         optionsRef.current.onError?.(actualError, variables);
         return undefined;
       } finally {
         setIsLoading(false);
       }
     },
-    [toast, t]
+    [toast]
   );
 
   return {

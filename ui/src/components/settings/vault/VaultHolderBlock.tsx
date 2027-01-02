@@ -1,13 +1,15 @@
 import { useEffect, useState } from "react";
 
-import { AlertText, SubsectionHeading } from "../primitives";
-import { describeVaultError, getVaultHolder, setVaultHolder, type VaultHolderStatus } from "../../../lib/vault";
+import { ErrorNote } from "../../ui/ErrorNote";
+import { SubsectionHeading } from "../primitives";
+import { errorDetail, plainError, type PlainError } from "../../../lib/userFacingError";
+import { extractVaultError, getVaultHolder, setVaultHolder, type VaultHolderStatus } from "../../../lib/vault";
 
 /** Chooses which machine's vault the agents on this machine use. */
 export function VaultHolderBlock() {
   const [status, setStatus] = useState<VaultHolderStatus | null>(null);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -16,7 +18,14 @@ export function VaultHolderBlock() {
         if (!cancelled) setStatus(next);
       },
       (failure: unknown) => {
-        if (!cancelled) setError(describeVaultError(failure));
+        if (!cancelled) {
+          setError(
+            holderError(
+              failure,
+              "Couldn't load which computer's vault is used.",
+            ),
+          );
+        }
       },
     );
     return () => {
@@ -28,7 +37,14 @@ export function VaultHolderBlock() {
     setBusy(true);
     setError(null);
     void setVaultHolder(hostId)
-      .then(setStatus, (failure: unknown) => setError(describeVaultError(failure)))
+      .then(setStatus, (failure: unknown) =>
+        setError(
+          holderError(
+            failure,
+            "Couldn't change which computer's vault is used.",
+          ),
+        ),
+      )
       .finally(() => setBusy(false));
   };
 
@@ -63,7 +79,24 @@ export function VaultHolderBlock() {
           ? "Requests are approved and carried out on that machine. This machine keeps no copy of its items."
           : "Pick a paired machine to approve requests there, for example when this one has no screen."}
       </p>
-      {error ? <AlertText>{error}</AlertText> : null}
+      {error ? <ErrorNote error={error} className="text-[13px]" /> : null}
     </div>
   );
+}
+
+function holderError(failure: unknown, lead: string): PlainError {
+  switch (extractVaultError(failure).code) {
+    case "BROKER_UNAVAILABLE":
+      return {
+        text: "The vault service is not available right now.",
+        detail: errorDetail(failure),
+      };
+    case "VAULT_UNAVAILABLE":
+      return {
+        text: "The vault needs the desktop app.",
+        detail: errorDetail(failure),
+      };
+    default:
+      return plainError(failure, lead);
+  }
 }

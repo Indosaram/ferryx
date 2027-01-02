@@ -34,7 +34,7 @@ describe("Sidebar worktree listing failure badge", () => {
     act(() => failureStore.set({ qa: "Connection reset by peer" }));
     expect(within(qa).getByTestId("project-worktrees-unavailable")).toHaveAttribute(
       "title",
-      "Couldn't load worktrees: Connection reset by peer",
+      "Couldn't load worktrees.",
     );
     expect(within(defaultProject).queryByTestId("project-worktrees-unavailable")).not.toBeInTheDocument();
 

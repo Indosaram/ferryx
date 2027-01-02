@@ -2,8 +2,10 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { adoptAccountSession } from "../../lib/accountPairing";
 import { getAccountEnrollmentStatus, type AccountEnrollmentStatus } from "../../lib/tauri";
+import { plainError, type PlainError } from "../../lib/userFacingError";
 import { getConfiguredAccountOrigin, getStoredAccountSessionToken } from "../../remote/accountSession";
 import { AccountSignIn } from "../settings/AccountSignIn";
+import { ErrorNote } from "../ui/ErrorNote";
 import { WizardRow, WizardRowList, WizardStatus } from "./WizardPrimitives";
 
 /**
@@ -34,7 +36,7 @@ type Phase =
   | { kind: "linking" }
   | { kind: "linked" }
   | { kind: "signed-out" }
-  | { kind: "error"; message: string };
+  | { kind: "error"; error: PlainError };
 
 export function AccountStep({ origin, deps, onLinked }: AccountStepProps): JSX.Element {
   const accountOrigin = origin ?? getConfiguredAccountOrigin();
@@ -53,13 +55,10 @@ export function AccountStep({ origin, deps, onLinked }: AccountStepProps): JSX.E
       onLinkedRef.current?.();
     } catch (error) {
       if (!mountedRef.current) return;
-      const message =
-        error instanceof Error
-          ? error.message
-          : typeof error === "object" && error !== null && "message" in error && typeof error.message === "string"
-            ? error.message
-            : "Could not link this computer to your account.";
-      setPhase({ kind: "error", message });
+      setPhase({
+        kind: "error",
+        error: plainError(error, "Could not link this computer to your account."),
+      });
     }
   }, [accountOrigin]);
 
@@ -116,8 +115,8 @@ export function AccountStep({ origin, deps, onLinked }: AccountStepProps): JSX.E
         />
       </WizardRowList>
       {phase.kind === "error" ? (
-        <div role="alert" className="flex items-center justify-between gap-2 text-[12px] text-status-warning">
-          <span>{phase.message}</span>
+        <div className="flex items-start justify-between gap-2 text-[12px] text-status-warning">
+          <ErrorNote error={phase.error} className="text-status-warning" />
           <button
             type="button"
             className="shrink-0 underline hover:text-foreground"

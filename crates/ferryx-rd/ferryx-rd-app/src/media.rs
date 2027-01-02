@@ -293,6 +293,8 @@ pub struct FrameAssembler {
     delay_base: Option<(Instant, u32)>,
     completed_frames: u64,
     completed_started_at: Option<Instant>,
+    /// Newest frame header's id and its `screen_idle` flag.
+    newest_header: Option<(u32, bool)>,
 }
 
 /// Serial-number ordering on the u32 frame-id ring: is `a` at or after `b`?
@@ -402,7 +404,15 @@ impl FrameAssembler {
         } else {
             // Delay is sampled from the header's sender timestamp at header
             // arrival, independent of how the fragment burst is spaced.
+            // Nothing the viewer does later (decoder queue, presentation hold) is in it, so a
+            // slow viewer cannot look like a congested path.
             self.record_delay(now, timestamp_ms);
+            if self
+                .newest_header
+                .is_none_or(|(newest, _)| serial_not_before(frame_id, newest))
+            {
+                self.newest_header = Some((frame_id, header.screen_idle));
+            }
             let mut payload_bytes = 0;
             let mut admitted = ChunkStorage::Empty;
             admit_chunks(&mut admitted, &mut payload_bytes, chunks, &header);
@@ -634,6 +644,12 @@ impl FrameAssembler {
         }
     }
 
+    /// The host said in its newest frame that the screen is still, which is why video is sparse
+    /// or has stopped. Silence alone never counts: a stalled path and slow video look the same.
+    pub fn video_idle(&self) -> bool {
+        self.newest_header.is_some_and(|(_, idle)| idle)
+    }
+
     pub fn completed_frames(&self) -> u64 {
         self.completed_frames
     }
@@ -653,6 +669,7 @@ impl FrameAssembler {
         self.delay_base = None;
         self.completed_frames = 0;
         self.completed_started_at = None;
+        self.newest_header = None;
     }
 
     #[inline]
@@ -943,6 +960,7 @@ mod receiver_timing_tests {
             width: 1,
             height: 1,
             is_key_frame: false,
+            screen_idle: false,
             total_chunks: 2,
             total_size: 2,
         }
@@ -1430,6 +1448,7 @@ mod transport_signal_tests {
             width: 1,
             height: 1,
             is_key_frame: false,
+            screen_idle: false,
             total_chunks,
             total_size: u32::from(total_chunks),
         }
@@ -1528,6 +1547,37 @@ mod transport_signal_tests {
     }
 
     #[test]
+    fn video_is_idle_only_while_the_newest_header_says_so() {
+        let start = Instant::now();
+        let mut frames = FrameAssembler::default();
+        let push = |frames: &mut FrameAssembler, id: u32, idle: bool, ms: u64| {
+            let mut header = header(id, 1);
+            header.screen_idle = idle;
+            let at = start + Duration::from_millis(ms);
+            frames.push_header(header, ms as u32, at).unwrap();
+            frames.push_chunk(chunk(id, 0), at).unwrap();
+        };
+        assert!(!frames.video_idle(), "unknown before the first frame");
+        // One frame per second is slow video, not a still screen.
+        for id in 0..5 {
+            push(&mut frames, id, false, u64::from(id) * 1_000);
+            assert!(!frames.video_idle());
+        }
+        // The first refinement frame is enough, and the silence after it changes nothing.
+        push(&mut frames, 6, true, 5_650);
+        assert!(frames.video_idle());
+        // A reordered older frame does not wake the stream.
+        push(&mut frames, 5, false, 5_651);
+        assert!(frames.video_idle());
+        // The next changed picture does, keyframe or not.
+        push(&mut frames, 7, false, 60_000);
+        assert!(!frames.video_idle());
+        push(&mut frames, 8, true, 62_000);
+        frames.clear();
+        assert!(!frames.video_idle());
+    }
+
+    #[test]
     fn delay_gradient_stays_continuous_across_sender_wrap_and_long_sessions() {
         let start = Instant::now();
         let mut frames = FrameAssembler::default();
@@ -1577,6 +1627,7 @@ mod transport_signal_tests {
             width: 3840,
             height: 2160,
             is_key_frame: true,
+            screen_idle: false,
             total_chunks,
             total_size: total_size as u32,
         };
@@ -1651,6 +1702,7 @@ mod transport_signal_tests {
                         width: 3840,
                         height: 2160,
                         is_key_frame: frame_id % 60 == 0,
+                        screen_idle: false,
                         total_chunks,
                         total_size: total_size as u32,
                     },

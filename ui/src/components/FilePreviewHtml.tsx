@@ -5,12 +5,12 @@ import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import { cn } from "../lib/cn";
 import { copyTextToClipboard } from "../lib/clipboard";
 import type { FilePreviewHtmlProps } from "../lib/filePreviewTypes";
-import { assetFailureReason } from "../lib/previewAssets";
 import { hasLocalHtmlAssets, inlineHtmlAssets, type InlinedHtml } from "../lib/previewHtmlAssets";
 import { highlightLines } from "../lib/previewHighlight";
 import { useAssetLoader } from "./preview/documentAssets";
 import { findPreviewMatches, splitPreviewLines, type PreviewMatch } from "../lib/previewMarkdown";
 import { useLineWindow, LINE_WINDOW_ROW_ATTRIBUTE } from "../lib/useLineWindow";
+import { userFacingError } from "../lib/userFacingError";
 import { HTML_RENDER_SANDBOX } from "../remote/chat/messages/htmlRenderFrame";
 
 const SOURCE_WINDOW_THRESHOLD = 2000;
@@ -49,7 +49,13 @@ export function FilePreviewHtml({ payload, sourceMode, onSourceModeChange, readA
     let alive = true;
     inlineHtmlAssets(html, loader).then(
       (result) => alive && setInlined({ ...result, source: html }),
-      (error: unknown) => alive && setInlined({ source: html, html, skipped: [assetFailureReason(error)] }),
+      (error: unknown) =>
+        alive &&
+        setInlined({
+          source: html,
+          html,
+          skipped: [userFacingError(error, { lead: "Couldn't load page assets." })],
+        }),
     );
     return () => {
       alive = false;

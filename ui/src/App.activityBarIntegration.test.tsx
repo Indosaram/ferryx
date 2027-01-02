@@ -302,8 +302,21 @@ const rdStore = vi.hoisted(() => {
 vi.mock("./state/remoteDesktopStore", () => ({ remoteDesktopStore: rdStore }));
 
 vi.mock("./components/remoteDesktop/GlobalRemoteDesktopCanvas", () => ({
-  GlobalRemoteDesktopCanvas: ({ active, activeHostId }: { active: boolean; activeHostId: string | null }) => (
-    <div data-testid="global-rd-canvas" data-active={String(active)} data-host-id={activeHostId ?? ""} />
+  GlobalRemoteDesktopCanvas: ({
+    active,
+    activeHostId,
+    trafficLightClearancePx = 0,
+  }: {
+    active: boolean;
+    activeHostId: string | null;
+    trafficLightClearancePx?: number;
+  }) => (
+    <div
+      data-testid="global-rd-canvas"
+      data-active={String(active)}
+      data-host-id={activeHostId ?? ""}
+      data-traffic-light-clearance={String(trafficLightClearancePx)}
+    />
   ),
   liveRemoteDesktopSessionCount: (state: { sessions?: Record<string, unknown> }) =>
     Object.keys(state.sessions ?? {}).length,
@@ -1066,10 +1079,19 @@ describe("Activity Bar shell integration", () => {
     await waitFor(() => expect(screen.getByTestId("activity-mode-remoteDesktop-badge")).toHaveTextContent("1"));
 
     act(() => { railTab("Remote Desktop").click(); });
-    expect(await screen.findByTestId("activity-drawer-remote-desktop")).toBeInTheDocument();
+    const rdDrawer = await screen.findByTestId("activity-drawer-remote-desktop");
+    expect(rdDrawer).toBeInTheDocument();
     expect(localStorage.getItem(ACTIVITY_MODE_STORAGE_KEY)).toBe("remoteDesktop");
     // The canvas is the mode's main area, and it is the one that was already mounted.
     expect(screen.getByTestId("global-rd-canvas")).toHaveAttribute("data-active", "true");
+    // On macOS the 24px overhang sits in the drawer header while open, then shifts to the canvas when collapsed.
+    const rdHeader = within(rdDrawer).getByRole("heading", { name: "Remote Desktop" }).closest("header");
+    expect(rdHeader).toHaveStyle({ paddingLeft: "36px" });
+    expect(screen.getByTestId("global-rd-canvas")).toHaveAttribute("data-traffic-light-clearance", "0");
+
+    act(() => { screen.getByTestId("activity-drawer-toggle").click(); });
+    expect(screen.queryByTestId("activity-drawer-remote-desktop")).toBeNull();
+    expect(screen.getByTestId("global-rd-canvas")).toHaveAttribute("data-traffic-light-clearance", "24");
   });
 
   it("clears traffic lights with 36px rail height + 24px sidebar overhang and switches modes from native menu or input focus", async () => {
@@ -1078,6 +1100,13 @@ describe("Activity Bar shell integration", () => {
 
     expect(screen.getByTestId("titlebar-traffic-light-pad")).toHaveStyle({ height: "36px" });
     expect(screen.getByTestId("sidebar-traffic-light-overhang-pad")).toHaveStyle({ width: "24px" });
+    expect(screen.getByTestId("workspace-surface").style.getPropertyValue("--workspace-traffic-light-clearance")).toBe("");
+
+    // Collapsing the Worktrees drawer transfers the 24px macOS overhang variable to workspace-surface for top banners.
+    act(() => { screen.getByTestId("activity-drawer-toggle").click(); });
+    expect(screen.getByTestId("workspace-surface").style.getPropertyValue("--workspace-traffic-light-clearance")).toBe("24px");
+    act(() => { screen.getByTestId("activity-drawer-toggle").click(); });
+    expect(screen.getByTestId("workspace-surface").style.getPropertyValue("--workspace-traffic-light-clearance")).toBe("");
 
     // Native macOS key monitor forwards activity mode digits to the focused window.
     expect(native.selectActivityModeMenuHandler).not.toBeNull();

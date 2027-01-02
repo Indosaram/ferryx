@@ -10,6 +10,7 @@ fn receive_timestamp_is_preserved() {
             width: 2,
             height: 2,
             is_key_frame: true,
+            screen_idle: false,
             total_chunks: 1,
             total_size: 1,
         },

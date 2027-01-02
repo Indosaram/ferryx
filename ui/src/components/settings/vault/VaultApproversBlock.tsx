@@ -2,8 +2,8 @@ import { useCallback, useEffect, useState, type ReactNode } from "react";
 
 import {
   acceptVaultApprover,
-  describeVaultError,
   dismissVaultApprover,
+  extractVaultError,
   listVaultApproverRequests,
   listVaultApprovers,
   onVaultApproverRequests,
@@ -11,8 +11,10 @@ import {
   type VaultApprover,
   type VaultApproverRequest,
 } from "../../../lib/vault";
+import { errorDetail, plainError, type PlainError } from "../../../lib/userFacingError";
 import { Button } from "../../ui/button";
-import { AlertText, SubsectionHeading } from "../primitives";
+import { ErrorNote } from "../../ui/ErrorNote";
+import { SubsectionHeading } from "../primitives";
 
 /** Phones that may answer approvals, and those asking to. */
 export function VaultApproversBlock() {
@@ -20,7 +22,7 @@ export function VaultApproversBlock() {
   const [requests, setRequests] = useState<VaultApproverRequest[]>([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | null>(null);
 
   const refresh = useCallback(
     () =>
@@ -34,17 +36,19 @@ export function VaultApproversBlock() {
   useEffect(() => {
     const unlisten = onVaultApproverRequests(setRequests);
     refresh()
-      .catch((failure: unknown) => setError(describeVaultError(failure)))
+      .catch((failure: unknown) =>
+        setError(approverError(failure, "Couldn't load phones that can approve.")),
+      )
       .finally(() => setLoading(false));
     return () => void unlisten.then((stop) => stop());
   }, [refresh]);
 
-  const act = (work: () => Promise<void>) => {
+  const act = (work: () => Promise<void>, lead: string) => {
     setBusy(true);
     setError(null);
     void work()
       .then(refresh)
-      .catch((failure: unknown) => setError(describeVaultError(failure)))
+      .catch((failure: unknown) => setError(approverError(failure, lead)))
       .finally(() => setBusy(false));
   };
 
@@ -58,7 +62,12 @@ export function VaultApproversBlock() {
             size="sm"
             variant="outline"
             disabled={busy}
-            onClick={() => act(() => dismissVaultApprover(request.id))}
+            onClick={() =>
+              act(
+                () => dismissVaultApprover(request.id),
+                "Couldn't dismiss that phone request.",
+              )
+            }
           >
             Dismiss
           </Button>
@@ -66,7 +75,12 @@ export function VaultApproversBlock() {
             type="button"
             size="sm"
             disabled={busy}
-            onClick={() => act(() => acceptVaultApprover(request.id))}
+            onClick={() =>
+              act(
+                () => acceptVaultApprover(request.id),
+                "Couldn't accept that phone.",
+              )
+            }
             data-testid="vault-approver-accept"
           >
             Accept
@@ -80,7 +94,12 @@ export function VaultApproversBlock() {
             size="sm"
             variant="outline"
             disabled={busy}
-            onClick={() => act(() => removeVaultApprover(approver.id))}
+            onClick={() =>
+              act(
+                () => removeVaultApprover(approver.id),
+                "Couldn't remove that phone.",
+              )
+            }
             data-testid="vault-approver-remove"
           >
             Remove
@@ -94,9 +113,31 @@ export function VaultApproversBlock() {
           None yet. Set one up from the Ferryx mobile app when a request is waiting.
         </p>
       ) : null}
-      {error ? <AlertText>{error}</AlertText> : null}
+      {error ? <ErrorNote error={error} className="text-[13px]" /> : null}
     </div>
   );
+}
+
+function approverError(failure: unknown, lead: string): PlainError {
+  switch (extractVaultError(failure).code) {
+    case "APPROVER_NOT_FOUND":
+      return {
+        text: "This phone is not accepted on the computer yet.",
+        detail: errorDetail(failure),
+      };
+    case "BROKER_UNAVAILABLE":
+      return {
+        text: "The vault service is not available right now.",
+        detail: errorDetail(failure),
+      };
+    case "VAULT_UNAVAILABLE":
+      return {
+        text: "The vault needs the desktop app.",
+        detail: errorDetail(failure),
+      };
+    default:
+      return plainError(failure, lead);
+  }
 }
 
 function Row({ label, note, children }: { label: string; note?: string; children: ReactNode }) {

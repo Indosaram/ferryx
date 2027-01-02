@@ -372,10 +372,11 @@ describe("BrowserPane parity affordances", () => {
 
     const prompt = await waitFor(() => {
       const node = screen.getByTestId("browser-download-prompt");
-      expect(node).toHaveTextContent("The save dialog could not be opened.");
+      expect(node.querySelector("[role='alert'] > span")).toHaveTextContent("The save dialog could not be opened.");
       return node;
     });
-    expect(prompt).not.toHaveTextContent("DIALOG_FAILED");
+    expect(prompt.querySelector("[role='alert'] > span")).not.toHaveTextContent("DIALOG_FAILED");
+    expect(within(prompt).getByTestId("error-detail")).toHaveTextContent("DIALOG_FAILED");
     expect(browserMocks.downloadBrowserUrlWithSession).not.toHaveBeenCalled();
   });
 
@@ -460,8 +461,10 @@ describe("BrowserPane parity affordances", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Open in system browser" }));
 
     const alert = await screen.findByTestId("browser-pane-alert");
-    expect(alert).toHaveTextContent("Open in system browser failed: Couldn't open this link in your default browser.");
-    expect(alert).not.toHaveTextContent("OPEN_EXTERNAL_FAILED");
+    const visible = alert.querySelector("[role='alert'] > span");
+    expect(visible).toHaveTextContent("Open in system browser failed: Couldn't open this link in your default browser.");
+    expect(visible).not.toHaveTextContent("OPEN_EXTERNAL_FAILED");
+    expect(within(alert).getByTestId("error-detail")).toHaveTextContent("OPEN_EXTERNAL_FAILED");
 
     fireEvent.click(within(alert).getByRole("button", { name: "Dismiss" }));
     expect(screen.queryByTestId("browser-pane-alert")).toBeNull();

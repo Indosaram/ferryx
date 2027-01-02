@@ -4,6 +4,10 @@ import { useTranslation } from 'react-i18next';
 import * as api from '../../../api';
 import type { CreateAccountRequest } from '../../../types';
 import { Button, Input } from '../../ui';
+import { ErrorNote } from '../../../../../components/ui/ErrorNote';
+import { mailPlainError } from '../../../mail_errors';
+import { type PlainError } from '../../../../../lib/userFacingError';
+import { tr } from '../../../i18n/language';
 
 interface ExchangeSetupProps {
   onSuccess: (accountId: string) => void;
@@ -33,7 +37,7 @@ export function ExchangeSetup({ onSuccess, onBack }: ExchangeSetupProps) {
   const [server, setServer] = useState('');
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PlainError | string | null>(null);
   const [tested, setTested] = useState(false);
 
   const hasCredentials = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) && password !== '';
@@ -67,13 +71,13 @@ export function ExchangeSetup({ onSuccess, onBack }: ExchangeSetupProps) {
     };
   }
 
-  async function run(action: () => Promise<void>) {
+  async function run(action: () => Promise<void>, fallbackLead = t('account.testFailed')) {
     setBusy(true);
     setError(null);
     try {
       await action();
     } catch (err) {
-      setError(err instanceof Error ? err.message : t('account.testFailed'));
+      setError(mailPlainError(err, fallbackLead));
     } finally {
       setBusy(false);
     }
@@ -99,9 +103,12 @@ export function ExchangeSetup({ onSuccess, onBack }: ExchangeSetupProps) {
           ...(result.url ? { url: result.url } : {}),
         });
       } else {
-        setError(t('exchange.notFound', { reason: result.reason }));
+        setError({
+          text: tr('No server was found. Enter its address instead.', '서버를 찾지 못했습니다. 주소를 직접 입력하세요.'),
+          detail: result.reason?.trim() || null,
+        });
       }
-    });
+    }, tr("Couldn't find the Exchange server.", 'Exchange 서버를 찾지 못했습니다.'));
   }
 
   function test() {
@@ -113,10 +120,13 @@ export function ExchangeSetup({ onSuccess, onBack }: ExchangeSetupProps) {
   function add() {
     return run(async () => {
       // Checked first, so a wrong password or address does not create an account.
-      if (!(await api.testConnection(buildRequest()))) throw new Error(t('account.testFailed'));
+      if (!(await api.testConnection(buildRequest()))) {
+        setError(t('account.testFailed'));
+        return;
+      }
       const account = await api.createAccount(buildRequest());
       onSuccess(account.id);
-    });
+    }, t('onboarding.addFailed'));
   }
 
   const ready = hasCredentials && server.trim() !== '' && !busy;
@@ -158,9 +168,9 @@ export function ExchangeSetup({ onSuccess, onBack }: ExchangeSetupProps) {
       )}
 
       {error && (
-        <div role="alert" className="flex items-center gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
-          <AlertTriangle size={16} />
-          {error}
+        <div className="flex items-start gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
+          <AlertTriangle size={16} className="mt-0.5 shrink-0" />
+          <ErrorNote error={error} className="text-sm" />
         </div>
       )}
       {tested && (

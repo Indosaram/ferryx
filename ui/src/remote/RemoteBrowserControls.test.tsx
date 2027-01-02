@@ -62,9 +62,13 @@ describe("RemoteBrowserControls eval refusal", () => {
     await runEvalWith(() => Promise.reject(rejection));
 
     expect(screen.queryByTestId("remote-browser-controls-refusal-banner")).toBeNull();
-    expect(screen.getByTestId("remote-browser-eval-result").textContent).toContain(
-      rejection.message,
-    );
+    const result = screen.getByTestId("remote-browser-eval-result");
+    expect(result.querySelector("span")?.textContent).toContain("Couldn't run the script.");
+    expect(result.querySelector("span")?.textContent).not.toContain(rejection.message);
+    const details = result.querySelector("details");
+    expect(details).not.toBeNull();
+    expect(details?.open).toBe(false);
+    expect(screen.getByTestId("error-detail").textContent).toContain(rejection.message);
   });
 });
 

@@ -746,7 +746,9 @@ describe("composer capabilities and dictation", () => {
     fireEvent.click(screen.getByTestId("send-button"));
 
     expect(onSend).not.toHaveBeenCalled();
-    expect(screen.getByTestId("chat-attachments-not-queueable")).not.toHaveTextContent(/[A-Z]+_[A-Z]+/);
+    const notice = screen.getByTestId("chat-attachments-not-queueable");
+    expect(notice).toHaveTextContent("Attachments can't be sent while offline. Your message and files are kept.");
+    expect(notice).not.toHaveTextContent(/[A-Z]+_[A-Z]+/);
     expect(textarea).toHaveValue("keep this draft");
 
     rerender(

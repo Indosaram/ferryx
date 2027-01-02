@@ -123,6 +123,7 @@ const RemoteBrowserPane = lazy(() =>
 );
 import { MAC_TRAFFIC_LIGHT_OVERHANG } from "../../activity/DesktopActivityBar";
 import { toast } from "../../ui/sonner";
+import { toastError } from "../../../lib/toastError";
 import { BrowserModeCanvas } from "./BrowserModeCanvas";
 import {
   MahoAgentControlledBanner,
@@ -150,8 +151,6 @@ import { activateMahoTab, closeMahoTab, landOnMahoTab, tabNeedsSession } from ".
 import { sharedClosedTabStack } from "../../../lib/closedTabStack";
 import { useBrowserAutoArchive } from "./mahoAutoArchive";
 import { useResolvedTheme } from "../../../lib/appearanceSettings";
-import { spacePaletteStyle, type MahoScheme } from "./mahoSpacePalette";
-import { useMahoThemeBase } from "./mahoThemeBase";
 import { tidyTodayTabs } from "./mahoTabTidy";
 
 import { BROWSER_MODE_SHORTCUT_EVENT, reportMahoActionFailure, type BrowserModeShortcutDetail } from "./browserModeShortcutEvent";
@@ -503,7 +502,6 @@ export function useMahoBrowserShell({
   onSessionClosedRef.current = onSessionClosed;
   const activeSpaceId = useBrowserStore((snapshot) => snapshot.activeSpaceId, store);
   const miniBrowserId = useBrowserStore((snapshot) => snapshot.miniBrowserId, store);
-  const spaceColor = useBrowserStore((snapshot) => snapshot.spaces[snapshot.activeSpaceId]?.color, store);
   const focusedBrowserId = useBrowserStore((snapshot) => selectFocusedBrowserId(snapshot), store);
   const focusedTab = useBrowserStore(
     (snapshot) => {
@@ -599,8 +597,7 @@ export function useMahoBrowserShell({
     Boolean(commandTargetTab?.canGoBack),
     Boolean(commandTargetTab?.canGoForward),
   );
-  const scheme: MahoScheme = useResolvedTheme();
-  const themeBase = useMahoThemeBase(scheme);
+  const scheme = useResolvedTheme();
 
   const [width, setWidth] = useState(() => loadSidebarWidthForMode("browser"));
   const widthRef = useRef(width);
@@ -921,7 +918,7 @@ export function useMahoBrowserShell({
         return;
       }
       if (tab.suspended) {
-        void activateMahoTab(store, browserId).catch(() => toast.error("Could not restore tab"));
+        void activateMahoTab(store, browserId).catch((error: unknown) => toastError(error, "Couldn't restore the tab."));
         return;
       }
       landOnMahoTab(store, browserId);
@@ -951,7 +948,7 @@ export function useMahoBrowserShell({
     (agentTab: BrowserAgentTab) => {
       const kept = store.keepAgentTab(agentTab.tabId);
       if (!kept.ok) {
-        toast.error("Could not keep agent tab");
+        toast.error("Couldn't keep the agent tab.");
         return;
       }
       if (kept.value.pageState) {
@@ -1116,7 +1113,7 @@ export function useMahoBrowserShell({
 
   const retrySession = useCallback(
     (browserId: string) => {
-      void activateMahoTab(store, browserId).catch(() => toast.error("Could not restore tab"));
+      void activateMahoTab(store, browserId).catch((error: unknown) => toastError(error, "Couldn't restore the tab."));
     },
     [store],
   );
@@ -1128,7 +1125,7 @@ export function useMahoBrowserShell({
       if (tab && tabNeedsSession(tab)) {
         void activateMahoTab(store, browserId)
           .then(() => onRevealBrowser?.(browserId))
-          .catch(() => toast.error("Could not restore tab"));
+          .catch((error: unknown) => toastError(error, "Couldn't restore the tab."));
         return;
       }
       activateTab(browserId);
@@ -1141,7 +1138,7 @@ export function useMahoBrowserShell({
   useEffect(() => onBrowserAgentAction(({ browserId, action }) => {
     if (action === "detach") {
       void detachAgentFromBrowserTab(browserId).then((result) => {
-        if (!result.ok) toast.error(`${result.code}: ${result.message}`);
+        if (!result.ok) toastError(result, "Couldn't detach the agent from this tab.");
       });
       return;
     }
@@ -1162,7 +1159,7 @@ export function useMahoBrowserShell({
       for (const browserId of Object.keys(browserAgentAttachments.get())) {
         if (tabs[browserId]) continue;
         void detachAgentFromBrowserTab(browserId).then((result) => {
-          if (!result.ok) toast.error(`${result.code}: ${result.message}`);
+          if (!result.ok) toastError(result, "Couldn't detach the agent from this tab.");
         });
       }
     };
@@ -1398,9 +1395,8 @@ export function useMahoBrowserShell({
       data-slot="sidebar"
       data-maho-space={activeSpaceId}
       data-maho-scheme={scheme}
-      className="maho-drawer relative flex h-full shrink-0 flex-col overflow-hidden"
+      className="maho-drawer relative flex h-full shrink-0 flex-col overflow-hidden bg-worktree-sidebar text-worktree-sidebar-foreground"
       style={{
-        ...(spaceColor ? spacePaletteStyle(spaceColor, scheme, themeBase) : {}),
         width: `${width}px`,
         minWidth: `${RANGE.min}px`,
         maxWidth: `${RANGE.max}px`,
@@ -1476,7 +1472,7 @@ export function useMahoBrowserShell({
         data-testid="browser-drawer-resize"
         className="no-drag group absolute inset-y-0 right-0 z-30 w-1.5 cursor-col-resize touch-none outline-none focus-visible:bg-ring/55"
       >
-        <span className="pointer-events-none mx-auto block h-full w-px bg-transparent transition-colors group-hover:bg-ring/50 group-focus-visible:bg-ring" aria-hidden="true" />
+        <span className="pointer-events-none mx-auto block h-full w-px bg-worktree-sidebar-border transition-colors group-hover:bg-ring/45 group-focus-visible:bg-ring" aria-hidden="true" />
       </div>
     </aside>
   ) : null;
@@ -1696,7 +1692,7 @@ export type MahoBrowserMiniPaneProps = {
  */
 export function MahoBrowserMiniPane({ visible, onOpenInSpace, store = browserStore }: MahoBrowserMiniPaneProps) {
   const miniBrowserId = useBrowserStore((snapshot) => snapshot.miniBrowserId, store);
-  const scheme: MahoScheme = useResolvedTheme();
+  const scheme = useResolvedTheme();
   if (!visible || !miniBrowserId) return null;
   return (
     <div data-testid="maho-mini-slot" className="contents">

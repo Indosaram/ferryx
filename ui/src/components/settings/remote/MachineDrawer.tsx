@@ -5,7 +5,9 @@ import type { SshAuthMethod, SshHost, SshRemoteEnvironment, SshTargetSummary } f
 import type { HostFormData } from "../AddMachineModal";
 import { applySshTarget, hostnamePasteHandler, SshCommandField } from "./SshCommandField";
 import type { ParsedSshTarget } from "../../../lib/sshTarget";
+import type { PlainError } from "../../../lib/userFacingError";
 import { Button } from "../../ui/button";
+import { ErrorNote } from "../../ui/ErrorNote";
 import { Input } from "../../ui/input";
 import { Label } from "../../ui/label";
 import { Select, SelectContent, SelectItem, SelectValue } from "../../ui/select";
@@ -19,7 +21,7 @@ import { formatLastSeen, MachineStatusLabel, pairedDisplayName, sshRowStatus, us
 export interface SshTestState {
   testing: boolean;
   reachable?: boolean;
-  error?: string | null;
+  error?: PlainError | string | null;
   environment?: SshRemoteEnvironment | null;
   stage?: string;
 }
@@ -93,15 +95,15 @@ function PairedDetails(props: PairedDetailsProps) {
       <dl className="grid grid-cols-1 gap-2 sm:grid-cols-2">
         <Field label="Machine ID" value={host.machineId ?? ""} mono />
         <Field label="Relay" value={host.relayOrigin ?? ""} mono />
-        <Field label="Transport" value={host.transport} />
-        <Field label="Generation" value={host.generation ?? "unknown"} />
-        <Field label="Grant" value={host.grantScope ?? "unknown"} />
-        <Field label="Auth Status" value={host.authStatus} />
+        <Field label="Connection" value={host.transport} />
+        <Field label="Pairing version" value={host.generation ?? "Unknown"} />
+        <Field label="Access level" value={host.grantScope ?? "Unknown"} />
+        <Field label="Access status" value={host.authStatus} />
         {props.lastSeenAt ? <Field label="Last seen" value={formatLastSeen(props.lastSeenAt)} /> : null}
       </dl>
       <div className="flex flex-wrap gap-2">
         <Button type="button" variant="outline" size="sm" aria-label={`Check capabilities for ${name}`} disabled={busy || !host.generation || !nativeReady} onClick={props.onCheck}>
-          Check capabilities
+          Check connection
         </Button>
         <Button
           type="button"
@@ -112,10 +114,10 @@ function PairedDetails(props: PairedDetailsProps) {
           aria-describedby={props.signedIn ? undefined : "machine-drawer-repair-reason"}
           onClick={props.onRepair}
         >
-          {props.repairBusy ? "Re-pairing…" : "Re-pair"}
+          {props.repairBusy ? "Re-pairing…" : "Pair again"}
         </Button>
         <Button type="button" variant="outline" size="sm" aria-label={`Forget ${name}`} disabled={busy || !host.generation} onClick={props.onForget}>
-          Forget credentials
+          Forget computer
         </Button>
         {props.onRemoveFromAccount ? (
           <Button type="button" variant="outline" size="sm" aria-label={`Remove ${name} from account`} disabled={busy} onClick={props.onRemoveFromAccount}>
@@ -131,13 +133,13 @@ function PairedDetails(props: PairedDetailsProps) {
       {props.repairRequested ? (
         <p role="status" data-code="REPAIR_REQUIRES_ENROLLMENT" className="text-[13px] text-muted-foreground">
           {props.signedIn
-            ? "This machine is not enrolled in your Ferryx account yet, so there is nothing to re-pair from here. Enroll it from that computer's Settings › Remote; it then pairs itself automatically. No credentials have been replaced."
-            : "Sign in above and this machine pairs itself again. No credentials have been replaced."}
+            ? "This computer isn't added to your Ferryx account yet, so it can't be paired again from here. Sign in on that computer under Settings › Remote and it will pair automatically. Nothing was changed."
+            : "Sign in above and this computer will pair again automatically. Nothing was changed."}
         </p>
       ) : null}
       {props.repairBusy ? (
         <p role="status" data-code="REPAIR_IN_PROGRESS" className="text-[13px] text-muted-foreground">
-          Re-pairing this machine…
+          Pairing this computer again…
         </p>
       ) : props.repairFeedback ? (
         <p
@@ -150,8 +152,8 @@ function PairedDetails(props: PairedDetailsProps) {
       ) : null}
       {props.confirmingForget ? (
         <ConfirmGroup
-          label="Confirm credential removal"
-          message={`Forget credentials for ${displayName}? Saved project/layout references and files remain. This does not unregister projects, close remote sessions, or revoke other devices. Re-pair to reconnect.`}
+          label="Confirm forgetting computer"
+          message={`Forget ${displayName} on this computer? Saved project references and files stay where they are. This does not remove projects, close remote sessions, or disconnect other devices. Pair it again to reconnect.`}
           confirmLabel="Confirm forget"
           confirmAria={`Confirm forget ${name}`}
           cancelAria="Cancel forget"
@@ -163,7 +165,7 @@ function PairedDetails(props: PairedDetailsProps) {
       {props.confirmingRemove && props.onConfirmRemove && props.onCancelRemove ? (
         <ConfirmGroup
           label="Confirm account removal"
-          message={`Remove ${displayName} from your account? It loses access to your account and its other machines. If it is still signed in, it will re-join on its next check; sign out on that machine to remove it for good.`}
+          message={`Remove ${displayName} from your account? It loses access to your account and its other computers. If it is still signed in, it will rejoin on its next check; sign out on that computer to remove it for good.`}
           confirmLabel="Remove from account"
           confirmAria={`Confirm remove ${name} from account`}
           cancelAria="Cancel account removal"
@@ -217,7 +219,9 @@ function SshEditForm({ edit, busy }: { edit: SshEditState; busy: boolean }) {
       </div>
       <button type="button" className="flex items-center gap-1 text-[13px] font-medium text-muted-foreground hover:text-foreground" onClick={edit.onToggleAdvanced}>
         {edit.showAdvanced ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
-        {edit.showAdvanced ? "Hide Advanced Options" : "Show Advanced Options (Key, Agent, Jump Host)"}
+        {edit.showAdvanced
+          ? "Hide Advanced Options"
+          : "Show Advanced Options (Key, Agent, Jump Host)"}
       </button>
       {edit.showAdvanced ? (
         <div className="space-y-2 border-t border-border/50 pt-1">
@@ -291,9 +295,10 @@ function SshDetails(props: SshDetailsProps) {
   const { host, test, busy } = props;
   const status = sshRowStatus(props);
   if (props.edit) return <SshEditForm edit={props.edit} busy={busy} />;
+  const testErrorText = typeof test?.error === "string" ? test.error : test?.error?.text;
   return (
     <div className="space-y-4">
-      <MachineStatusLabel status={status} title={test?.error || status.label} testId="machine-drawer-status" />
+      <MachineStatusLabel status={status} title={testErrorText || status.label} testId="machine-drawer-status" />
       <dl className="grid grid-cols-1 gap-2 sm:grid-cols-2">
         <Field label="Hostname" value={host.hostname} mono />
         <Field label="Port" value={String(host.port ?? 22)} />
@@ -303,7 +308,7 @@ function SshDetails(props: SshDetailsProps) {
         {host.jumpHost ? <Field label="Jump host" value={host.jumpHost} /> : null}
         {host.shell ? <Field label="Shell" value={host.shell} mono /> : null}
       </dl>
-      {test?.error ? <p className="break-words text-[13px] text-destructive">{test.error}</p> : null}
+      {test?.error ? <ErrorNote error={test.error} className="text-[13px]" /> : null}
       {test?.environment ? (
         <div
           data-testid={`ssh-runtime-${host.id}`}
@@ -341,19 +346,32 @@ function SshDetails(props: SshDetailsProps) {
         <Button type="button" variant="outline" size="sm" aria-label={`Delete ${host.label}`} disabled={busy} onClick={props.onDelete}>Delete</Button>
       </div>
       {props.passwordFeedback ? (
-        <p
-          role={props.passwordFeedback.tone === "error" ? "alert" : "status"}
-          data-testid={`ssh-password-feedback-${host.id}`}
-          data-tone={props.passwordFeedback.tone}
-          className={`text-[13px] ${props.passwordFeedback.tone === "error" ? "text-destructive" : "text-muted-foreground"}`}
-        >
-          {props.passwordFeedback.message}
-        </p>
+        props.passwordFeedback.tone === "error" ? (
+          <div data-testid={`ssh-password-feedback-${host.id}`} data-tone="error">
+            <ErrorNote
+              error={
+                props.passwordFeedback.detail
+                  ? { text: props.passwordFeedback.message, detail: props.passwordFeedback.detail }
+                  : props.passwordFeedback.message
+              }
+              className="text-[13px]"
+            />
+          </div>
+        ) : (
+          <p
+            role="status"
+            data-testid={`ssh-password-feedback-${host.id}`}
+            data-tone={props.passwordFeedback.tone}
+            className="text-[13px] text-muted-foreground"
+          >
+            {props.passwordFeedback.message}
+          </p>
+        )
       ) : null}
       {props.confirmingDelete ? (
         <ConfirmGroup
           label="Confirm machine deletion"
-          message={`Delete ${host.label}? This removes the saved SSH machine from Ferryx.`}
+          message={`Delete ${host.label}? This removes the saved SSH computer from Ferryx.`}
           confirmLabel="Confirm delete"
           confirmAria={`Confirm delete ${host.label}`}
           cancelAria="Cancel delete"
@@ -379,7 +397,7 @@ export type MachineDrawerContent =
 export function MachineDrawer({ content, error, errorKind = null, onClose, returnFocusTo }: {
   content: MachineDrawerContent | null;
   /** The section's action error; shown here while the drawer covers the list. */
-  error: string | null;
+  error: PlainError | string | null;
   /** The structured reason behind `error`, so callers assert a token instead of the sentence. */
   errorKind?: string | null;
   onClose: () => void;
@@ -406,9 +424,9 @@ export function MachineDrawer({ content, error, errorKind = null, onClose, retur
           <SheetDescription>{content?.kind === "paired" ? "Paired machine" : "SSH machine"}</SheetDescription>
         </div>
         {error ? (
-          <div role="alert" data-testid="machine-drawer-error" data-error-kind={errorKind ?? undefined} className="flex items-center gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-2.5 text-[13px] text-destructive">
-            <AlertCircle className="size-4 shrink-0" />
-            <span>{error}</span>
+          <div data-testid="machine-drawer-error" data-error-kind={errorKind ?? undefined} className="flex items-start gap-2 rounded-md border border-destructive/50 bg-destructive/10 p-2.5 text-[13px] text-destructive">
+            <AlertCircle className="mt-0.5 size-4 shrink-0" />
+            <ErrorNote error={error} className="min-w-0 flex-1 text-[13px]" />
           </div>
         ) : null}
         {content?.kind === "paired" ? <PairedDetails {...content} /> : content?.kind === "ssh" ? <SshDetails {...content} /> : null}
@@ -446,8 +464,7 @@ export function RemoveSshIntegrationDialog({ hostLabel, onCancel, onConfirm }: {
         </header>
         <div className="space-y-4 p-4 text-[13px]">
           <p className="text-muted-foreground">
-            Ferryx will remove the agent state hooks it installed on this host. Files you
-            modified after installation are kept.
+            Ferryx will remove the agent state hooks it installed on this computer. Files you modified after installation are kept.
           </p>
           <div className="flex justify-end gap-2">
             <button type="button" onClick={onCancel} className="rounded-md px-3 py-2 text-muted-foreground hover:bg-accent hover:text-foreground">
