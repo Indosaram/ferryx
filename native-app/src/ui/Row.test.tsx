@@ -22,11 +22,11 @@ beforeEach(() => {
   mockMenu.mockClear();
 });
 
-it("does not wrap a disabled choices row in Menu", () => {
+it("does not wrap a disabled choices row in Menu", async () => {
   const choices: readonly MenuAction[] = [];
-  render(<Row title="Agent" choices={choices} disabled />);
+  await render(<Row title="Agent" choices={choices} disabled />);
   expect(mockMenu).not.toHaveBeenCalled();
 
-  render(<Row title="Agent" choices={choices} />);
+  await render(<Row title="Agent" choices={choices} />);
   expect(mockMenu).toHaveBeenCalledTimes(1);
 });

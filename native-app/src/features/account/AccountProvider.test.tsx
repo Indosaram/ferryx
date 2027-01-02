@@ -23,7 +23,7 @@ beforeEach(() => {
   jest.clearAllMocks();
 });
 
-test("cancels pending sign-in when a session becomes active externally", () => {
+test("cancels pending sign-in when a session becomes active externally", async () => {
   const listeners = new Set<() => void>();
   let current: AccountSession | null = null;
   const data = {
@@ -39,26 +39,26 @@ test("cancels pending sign-in when a session becomes active externally", () => {
     for (const listener of listeners) listener();
   };
 
-  const { unmount } = render(
+  const { unmount } = await render(
     <AccountProvider data={data} service={{} as unknown as AccountService}>
       {null}
     </AccountProvider>,
   );
 
-  act(() => {
+  await act(async () => {
     current = { token: "session-1" } as unknown as AccountSession;
     notify();
   });
   expect(mockSignIn.cancel).toHaveBeenCalledTimes(1);
 
   // Unrelated store updates while already signed in do not cancel again.
-  act(() => {
+  await act(async () => {
     notify();
   });
   expect(mockSignIn.cancel).toHaveBeenCalledTimes(1);
 
   // Signing out and signing in externally again cancels the new attempt.
-  act(() => {
+  await act(async () => {
     current = null;
     notify();
     current = { token: "session-2" } as unknown as AccountSession;
@@ -66,9 +66,9 @@ test("cancels pending sign-in when a session becomes active externally", () => {
   });
   expect(mockSignIn.cancel).toHaveBeenCalledTimes(2);
 
-  unmount();
+  await unmount();
   expect(mockSignIn.dispose).toHaveBeenCalledTimes(1);
-  act(() => {
+  await act(async () => {
     current = null;
     notify();
     current = { token: "session-3" } as unknown as AccountSession;

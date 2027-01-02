@@ -1,6 +1,6 @@
 import { useNavigation } from "@react-navigation/native";
 import * as Clipboard from "expo-clipboard";
-import { useEffect, useMemo, useRef } from "react";
+import { useMemo, useRef } from "react";
 import { Alert, Linking } from "react-native";
 
 import { strings } from "../../strings";
@@ -22,17 +22,8 @@ export function useWorktreeActions() {
   const navigation = useNavigation<WorktreeNavigation>();
   const { data } = useAccount();
   const wide = useWide();
+  // The answer to an earlier tap must not take the place of what was opened after it.
   const openToken = useRef(0);
-  useEffect(() => {
-    const cancel = () => {
-      openToken.current += 1;
-    };
-    const unsubscribe = navigation.addListener("blur", cancel);
-    return () => {
-      unsubscribe();
-      cancel();
-    };
-  }, [navigation]);
   return useMemo(() => {
     const say = strings.worktrees;
     const show = (target: SessionTarget | null) => {

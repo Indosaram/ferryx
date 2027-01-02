@@ -21,7 +21,7 @@ jest.mock("./haptics", () => ({
   haptic: jest.fn(),
 }));
 
-jest.mock("react-native-gesture-handler/ReanimatedSwipeable", () => {
+jest.mock("react-native-gesture-handler/ReanimatedSwipeable", async () => {
   const React = jest.requireActual<typeof import("react")>("react");
   type MockProps = { children?: ReactNode; onSwipeableWillOpen?: () => void };
   return {
@@ -47,24 +47,24 @@ beforeEach(() => {
   mockInstances.length = 0;
 });
 
-it("resets a recycled row when actions appear after initial mount", () => {
-  const { rerender } = render(
+it("resets a recycled row when actions appear after initial mount", async () => {
+  const { rerender } = await render(
     <SwipeRow id="a">
       <View />
     </SwipeRow>,
   );
   expect(mockInstances).toHaveLength(0);
 
-  rerender(
+  await rerender(
     <SwipeRow id="a" trailing={actions}>
       <View />
     </SwipeRow>,
   );
   expect(mockInstances).toHaveLength(1);
   const first = mockInstances[0];
-  act(() => first.open());
+  await act(async () => first.open());
 
-  rerender(
+  await rerender(
     <SwipeRow id="b" trailing={actions}>
       <View />
     </SwipeRow>,
@@ -72,28 +72,28 @@ it("resets a recycled row when actions appear after initial mount", () => {
   expect(first.reset).toHaveBeenCalledTimes(1);
 });
 
-it("clears the open row reference when actions become empty for the same id", () => {
-  const { rerender } = render(
+it("clears the open row reference when actions become empty for the same id", async () => {
+  const { rerender } = await render(
     <SwipeRow id="a" trailing={actions}>
       <View />
     </SwipeRow>,
   );
   const first = mockInstances[0];
-  act(() => first.open());
+  await act(async () => first.open());
 
-  rerender(
+  await rerender(
     <SwipeRow id="a" trailing={[]}>
       <View />
     </SwipeRow>,
   );
   expect(first.reset).toHaveBeenCalledTimes(1);
 
-  render(
+  await render(
     <SwipeRow id="b" trailing={actions}>
       <View />
     </SwipeRow>,
   );
   const second = mockInstances[1];
-  act(() => second.open());
+  await act(async () => second.open());
   expect(first.close).not.toHaveBeenCalled();
 });
