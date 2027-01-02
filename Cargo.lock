@@ -4526,6 +4526,7 @@ dependencies = [
  "chrono-tz",
  "cron",
  "ferryx-calendar",
+ "ferryx-foundation",
  "ferryx-hub-chat",
  "ferryx-hub-proto",
  "ferryx-hub-supervisor",
