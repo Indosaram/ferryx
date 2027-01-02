@@ -274,8 +274,11 @@ impl DaemonSessionService {
                 pane_name: None,
             };
             #[cfg(feature = "test-support")]
-            if let Some(probe) = self.workspace_service.transaction_probe.read().clone() {
-                probe("reconcileBeforeMetadataInsert");
+            {
+                let probe = self.workspace_service.transaction_probe.read().clone();
+                if let Some(probe) = probe {
+                    probe("reconcileBeforeMetadataInsert");
+                }
             }
             let mut metadata = self.session_metadata.write();
             let still_live = self.terminal_service.get_session(&session_id).is_some()

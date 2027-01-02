@@ -3224,13 +3224,13 @@ async fn create_managed_worktree_for_fixture(
     slug: &'static str,
 ) -> PathBuf {
     ferryx_foundation::blocking::run_blocking(move || {
-        crate::worktree::git::run_git(&project_dir, &["init"]).unwrap();
-        crate::worktree::git::run_git(&project_dir, &["config", "user.name", "Test"]).unwrap();
-        crate::worktree::git::run_git(&project_dir, &["config", "user.email", "test@example.com"])
+        crate::worktree::run_git(&project_dir, &["init"]).unwrap();
+        crate::worktree::run_git(&project_dir, &["config", "user.name", "Test"]).unwrap();
+        crate::worktree::run_git(&project_dir, &["config", "user.email", "test@example.com"])
             .unwrap();
         std::fs::write(project_dir.join("init.txt"), b"init").unwrap();
-        crate::worktree::git::run_git(&project_dir, &["add", "init.txt"]).unwrap();
-        crate::worktree::git::run_git(&project_dir, &["commit", "--no-gpg-sign", "-m", "init"])
+        crate::worktree::run_git(&project_dir, &["add", "init.txt"]).unwrap();
+        crate::worktree::run_git(&project_dir, &["commit", "--no-gpg-sign", "-m", "init"])
             .unwrap();
         let manager = crate::worktree::WorktreeManager::new(&project_dir);
         let path = manager.worktree_path_for(&ws_id, slug).unwrap();
