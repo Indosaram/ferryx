@@ -1,5 +1,6 @@
 import { type NavigationProp, useNavigation } from "@react-navigation/native";
 import { createNativeStackNavigator } from "@react-navigation/native-stack";
+import type { ComponentType } from "react";
 
 import { usePhoneData, useSignedIn } from "../features/account/AccountProvider";
 import { type AccountParams, useAccountScreens, useSignInScreens } from "../features/account/screens";
@@ -19,7 +20,6 @@ import { useWorktreeScreens, type WorktreeScreensOptions } from "../features/wor
 import type { SessionContentProps } from "../features/worktrees/sessionContent";
 import { type MailAccountParams, useMailScreens } from "../features/mail/accounts/screens";
 import { useLocalMail, usePhoneMailNow } from "../features/mail/data";
-import { ReaderCheckScreen } from "../features/mail/reader/check/ReaderCheckScreen";
 import { internalBuild } from "../internalBuild";
 import { BuildInfoScreen } from "../screens/BuildInfoScreen";
 import { strings } from "../strings";
@@ -28,11 +28,18 @@ import { type GalleryParams, useGalleryScreens } from "../ui/gallery/screens";
 import { useVaultScreens, type VaultParams } from "../vault/screens";
 
 export type RootStackParamList = GalleryParams & AccountParams & MachineParams & HomeParams & FilesParams & PreviewParams & BrowserParams & ChatSheetParams & TerminalParams & MailAccountParams & VaultParams & {
-  /** Internal builds only. */
+  /** Builds made with EXPO_PUBLIC_FERRYX_MAIL_CHECK only. */
   MailReaderCheck: undefined;
 };
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
+
+// Hostile mail for checking the reader on a phone. Every other build leaves the variable out, and the
+// bundler then leaves the branch and its module out.
+let ReaderCheck: ComponentType | null = null;
+if (process.env.EXPO_PUBLIC_FERRYX_MAIL_CHECK) {
+  ReaderCheck = (require("../features/mail/reader/check/ReaderCheckScreen") as typeof import("../features/mail/reader/check/ReaderCheckScreen")).ReaderCheckScreen;
+}
 
 const Chat = (props: SessionContentProps) => (
   <OpenTerminalProvider value={props.onSwitch ?? null}>
@@ -98,7 +105,7 @@ function useInternalScreens() {
   return (
     <>
       <Stack.Screen name="BuildInfo" component={BuildInfoScreen} options={{ title: strings.account.buildInfo }} />
-      <Stack.Screen name="MailReaderCheck" component={ReaderCheckScreen} options={{ headerShown: false }} />
+      {ReaderCheck ? <Stack.Screen name="MailReaderCheck" component={ReaderCheck} options={{ headerShown: false }} /> : null}
       {gallery}
     </>
   );
