@@ -44,7 +44,7 @@ pub trait PushGatewayView: Send + Sync {
     fn live_device(&self, device_id: &str) -> Option<DeviceInfo>;
     /// Whether a push about `session_ref` may reach `device`: its scope and its grant, as they
     /// stand now.
-    async fn device_sees_session(&self, device: &DeviceInfo, session_ref: &str) -> bool;
+    async fn device_sees_session(self: Arc<Self>, device: &DeviceInfo, session_ref: &str) -> bool;
     /// Whether the device is limited to its grant, so host-wide notices must not reach it.
     fn grant_scoped(&self, device: &DeviceInfo) -> bool;
     fn mobile_device_presence(&self, device_id: &str, now: Instant) -> MobileDevicePresence;
@@ -1264,7 +1264,10 @@ async fn handle_dispatch_decision(
         };
         let mut refs = Vec::new();
         for session_ref in session_refs {
-            if state.device_sees_session(&device, session_ref).await {
+            if Arc::clone(state)
+                .device_sees_session(&device, session_ref)
+                .await
+            {
                 refs.push(session_ref.clone());
             }
         }
@@ -1387,7 +1390,10 @@ async fn handle_dispatch_attention(
         let Some(device) = state.live_device(&sub.device_id) else {
             continue;
         };
-        if !state.device_sees_session(&device, &edge.session_ref).await {
+        if !Arc::clone(state)
+            .device_sees_session(&device, &edge.session_ref)
+            .await
+        {
             continue;
         }
         match inner.arbitrate_for_device_with_claim(
@@ -1534,7 +1540,7 @@ async fn handle_flush_alert_batch(
     if state.grant_scoped(&paired) {
         let mut granted = Vec::new();
         for entry in held {
-            if state
+            if Arc::clone(state)
                 .device_sees_session(&paired, &entry.alert.session_ref)
                 .await
             {
