@@ -1,5 +1,5 @@
+import { render } from "@testing-library/react-native";
 import { type ReactNode, StrictMode } from "react";
-import { act, create, type ReactTestRenderer } from "react-test-renderer";
 
 import { type MailDevice, PhoneMailProvider, type PhoneMailNow, usePhoneMail } from "./PhoneMailProvider";
 
@@ -90,7 +90,7 @@ describe("PhoneMailProvider", () => {
     createdRequests.length = 0;
   });
 
-  it("recreates live mail services after StrictMode effect cleanup", () => {
+  it("recreates live mail services after StrictMode effect cleanup", async () => {
     let seen: PhoneMailNow | undefined;
     const device: MailDevice = {
       handOffBytes: async () => true,
@@ -101,16 +101,13 @@ describe("PhoneMailProvider", () => {
       return null;
     }
 
-    let tree: ReactTestRenderer | undefined;
-    act(() => {
-      tree = create(
-        <StrictMode>
-          <PhoneMailProvider device={device}>
-            <Probe />
-          </PhoneMailProvider>
-        </StrictMode>,
-      );
-    });
+    const { unmount } = await render(
+      <StrictMode>
+        <PhoneMailProvider device={device}>
+          <Probe />
+        </PhoneMailProvider>
+      </StrictMode>,
+    );
 
     expect(seen).toBeDefined();
     expect(createdPhones.length).toBeGreaterThanOrEqual(2);
@@ -120,9 +117,7 @@ describe("PhoneMailProvider", () => {
     expect((seen!.due as unknown as Tracked).disposed).toBe(false);
     expect((seen!.requests as unknown as Tracked).disposed).toBe(false);
 
-    act(() => {
-      tree?.unmount();
-    });
+    await unmount();
     expect((seen!.phone as unknown as Tracked).disposed).toBe(true);
     expect((seen!.local as unknown as Tracked).disposed).toBe(true);
     expect((seen!.due as unknown as Tracked).disposed).toBe(true);
