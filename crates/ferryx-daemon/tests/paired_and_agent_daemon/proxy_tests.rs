@@ -1477,6 +1477,7 @@ async fn a_take_back_gives_the_terminal_the_size_of_the_desktop_that_took_it() {
         axum::http::Request::builder()
             .method(method)
             .uri(uri)
+            .header("host", "127.0.0.1")
             .header("authorization", format!("Bearer {}", tokens[0]))
             .header("content-type", "application/json")
             .body(axum::body::Body::from(body.to_string()))
