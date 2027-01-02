@@ -85,7 +85,7 @@ export function WebBlock({ testID, content, page, style = "", guess, large = fal
       onFailed?.();
       return;
     }
-    if (AppState.currentState !== "active") {
+    if (AppState.currentState === "background") {
       pendingRestart.current = true;
       return;
     }
