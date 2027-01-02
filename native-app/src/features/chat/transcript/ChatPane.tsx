@@ -167,7 +167,8 @@ export function ChatPane({ composer: Composer, ...props }: SessionContentProps &
       <LookContext value={look}>
         <View
           testID="session"
-          style={[styles.fill, { paddingBottom: bottom }]}
+          // The message box keeps clear of the edge itself, as the keyboard takes that room.
+          style={[styles.fill, { paddingBottom: Composer ? 0 : bottom }]}
           onKeyDown={({ nativeEvent: { key, ctrlKey, metaKey } }) => {
             if (key === "PageUp" || key === "PageDown") list.current?.page(key === "PageUp" ? -1 : 1);
             else if (key.toLowerCase() === "f" && (ctrlKey || metaKey)) setFind((now) => now ?? { text: "", index: -1 });
