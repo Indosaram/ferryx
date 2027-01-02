@@ -4,6 +4,7 @@ use std::sync::Arc;
 pub mod accounts_quota;
 pub mod agent_hook;
 pub mod api_catalog;
+mod approval_qr;
 pub mod ask;
 pub mod browser_login;
 pub mod browser_sync;
@@ -3610,6 +3611,7 @@ async fn wait_for_machine_approval(
     origin: &str,
     email: Option<&str>,
     name: Option<&str>,
+    json: bool,
 ) -> Result<(String, Option<String>), UpCliError> {
     use crate::account::enroll_client::{
         create_machine_request, poll_machine_request, MachineRequestPoll,
@@ -3623,6 +3625,13 @@ async fn wait_for_machine_approval(
         request.verification_uri_complete
     );
     eprintln!("Code: {}", request.user_code);
+    if let Some(code) = (!json)
+        .then(|| approval_qr::for_person(&request.verification_uri_complete))
+        .flatten()
+    {
+        eprintln!("Or scan this with the Ferryx app on your phone:");
+        eprint!("{code}");
+    }
     eprintln!("Waiting for approval...");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(request.expires_in);
     let mut interval = approval_poll_interval(request.interval);
@@ -4098,6 +4107,7 @@ pub fn run_up_cli(command: UpCliCommand) -> Result<UpSummary, UpCliError> {
         command.email,
         command.name,
         command.no_service,
+        command.json,
     )
 }
 
@@ -4108,7 +4118,7 @@ pub fn run_up_cli_with_key(
     origin: Option<String>,
     name: Option<String>,
 ) -> Result<UpSummary, UpCliError> {
-    enroll_and_start_service(Some(key.to_string()), origin, None, name, false)
+    enroll_and_start_service(Some(key.to_string()), origin, None, name, false, false)
 }
 
 fn enroll_and_start_service(
@@ -4117,6 +4127,7 @@ fn enroll_and_start_service(
     email: Option<String>,
     name: Option<String>,
     no_service: bool,
+    json: bool,
 ) -> Result<UpSummary, UpCliError> {
     // `account_cli_origin` already returns a coded message (`CODE: detail`). Re-prefixing it
     // produced `ACCOUNT_ORIGIN_INVALID: ACCOUNT_ORIGIN_UNSET: ...`; keep only the detail.
@@ -4154,6 +4165,7 @@ fn enroll_and_start_service(
                         &origin,
                         email.as_deref(),
                         name.as_deref(),
+                        json,
                     )
                     .await?
                 }

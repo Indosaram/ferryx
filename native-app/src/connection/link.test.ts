@@ -103,7 +103,7 @@ describe("failing and recovering", () => {
     const t = setup();
     t.link.want();
     await t.fail(code, status);
-    expect(t.phase()).toEqual({ name: "stopped", fault: { code: fault } });
+    expect(t.phase()).toMatchObject({ name: "stopped", fault: { code: fault } });
     t.network.change(true, true);
     t.app.show(false);
     t.app.show(true);

@@ -1,34 +1,81 @@
+import { type NavigationProp, useNavigation } from "@react-navigation/native";
 import { createNativeStackNavigator } from "@react-navigation/native-stack";
 
+import { usePhoneData, useSignedIn } from "../features/account/AccountProvider";
+import { type AccountParams, useAccountScreens, useSignInScreens } from "../features/account/screens";
 import { type BrowserParams, useBrowserScreens } from "../features/browser/screens";
 import { type FilesParams, useFileScreens } from "../features/files/screens";
 import { type PreviewParams, usePreviewScreens } from "../features/preview/screens";
+import { type MachineParams, useMachineScreens } from "../features/machines/screens";
 import { internalBuild } from "../internalBuild";
-import { HomeScreen } from "../screens/HomeScreen";
-import { useStackOptions } from "../ui";
+import { BuildInfoScreen } from "../screens/BuildInfoScreen";
+import { strings } from "../strings";
+import { Row, RowGroup, useStackOptions } from "../ui";
 import { type GalleryParams, useGalleryScreens } from "../ui/gallery/screens";
 
-export type RootStackParamList = GalleryParams &
-  FilesParams &
-  PreviewParams &
-  BrowserParams & {
-    Home: undefined;
-  };
+export type RootStackParamList = GalleryParams & AccountParams & MachineParams & FilesParams & PreviewParams & BrowserParams;
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
 
-export function RootStack() {
-  const gallery = useGalleryScreens();
+/** Signed out, the app starts with the sign-in; signed in, with the computers. `notices`: what the start could not carry over. */
+export function RootStack({ notices }: { notices: readonly string[] }) {
+  const signedIn = useSignedIn();
+  const signIn = useSignInScreens(notices, <WithoutAccount />);
+  const machines = useMachineScreens({ notices });
+  const account = useAccountScreens();
   const files = useFileScreens();
   const preview = usePreviewScreens();
   const browser = useBrowserScreens();
+  const internal = useInternalScreens();
   return (
     <Stack.Navigator screenOptions={useStackOptions()}>
-      <Stack.Screen name="Home" component={HomeScreen} options={{ title: "Ferryx" }} />
-      {files}
-      {preview}
-      {browser}
-      {internalBuild() ? gallery : null}
+      {/* Another key closes every screen of the account that is gone. */}
+      <Stack.Group navigationKey={signedIn ? "signed-in" : "signed-out"}>
+        {signedIn ? null : signIn}
+        {machines}
+        {files}
+        {preview}
+        {browser}
+        {signedIn ? account : null}
+        {internal}
+      </Stack.Group>
     </Stack.Navigator>
+  );
+}
+
+/** All there is when Rust did not start: without it nothing can be read or connected. */
+export function CoreFailureStack() {
+  const internal = useInternalScreens();
+  return (
+    <Stack.Navigator screenOptions={useStackOptions()}>
+      {internalBuild() ? internal : <Stack.Screen name="BuildInfo" component={BuildInfoScreen} options={{ title: "Ferryx" }} />}
+    </Stack.Navigator>
+  );
+}
+
+function useInternalScreens() {
+  const gallery = useGalleryScreens();
+  if (!internalBuild()) return null;
+  return (
+    <>
+      <Stack.Screen name="BuildInfo" component={BuildInfoScreen} options={{ title: strings.account.buildInfo }} />
+      {gallery}
+    </>
+  );
+}
+
+/** What works before the sign-in: computers that were paired without an account. */
+function WithoutAccount() {
+  const navigation = useNavigation<NavigationProp<RootStackParamList>>();
+  const paired = usePhoneData((data) => data.hosts().length);
+  const say = strings.account;
+  if (paired === 0 && !internalBuild()) return null;
+  return (
+    <RowGroup>
+      {paired > 0 ? (
+        <Row testID="paired-computers" icon="computer" title={say.signIn.pairedComputers} detail={say.signIn.pairedDetail(paired)} opens onPress={() => navigation.navigate("Machines")} />
+      ) : null}
+      {internalBuild() ? <Row testID="open-build-info" icon="settings" title={say.buildInfo} opens onPress={() => navigation.navigate("BuildInfo")} /> : null}
+    </RowGroup>
   );
 }

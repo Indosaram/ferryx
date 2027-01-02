@@ -1,5 +1,5 @@
 import { createNativeStackNavigator, type NativeStackScreenProps } from "@react-navigation/native-stack";
-import { ScrollView, StyleSheet } from "react-native";
+import { StyleSheet, View } from "react-native";
 
 import type { Target } from "../../connection/types";
 import { strings } from "../../strings";
@@ -32,7 +32,7 @@ export function useBrowserScreens() {
   return (
     <Stack.Group>
       <Stack.Screen name="Browser" component={BrowserScreen} options={{ title: strings.browser.title }} />
-      <Stack.Screen name="BrowserHandoffs" component={BrowserHandoffs} options={sheet({ detents: [0.5, 1] })} />
+      <Stack.Screen name="BrowserHandoffs" component={BrowserHandoffs} options={sheet()} />
     </Stack.Group>
   );
 }
@@ -42,12 +42,12 @@ function BrowserHandoffs({ route, navigation }: NativeStackScreenProps<BrowserPa
   const { pending, open } = route.params;
   const act = (deed: HandoffDeed) => navigation.popTo("Browser", { deed } as BrowserParams["Browser"], { merge: true });
   return (
-    <Sheet title={strings.browser.handoff.title} scrolls onClose={navigation.goBack}>
-      <ScrollView testID="handoffs" contentContainerStyle={styles.cards}>
+    <Sheet title={strings.browser.handoff.title} onClose={navigation.goBack}>
+      <View testID="handoffs" style={styles.cards}>
         {pending.map((record) => (
           <HandoffCard key={record.requestId} record={record} busy={false} open={open} onAct={act} />
         ))}
-      </ScrollView>
+      </View>
     </Sheet>
   );
 }

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { StyleSheet, TextInput, type TextInputProps, View } from "react-native";
+import { Platform, StyleSheet, TextInput, type TextInputProps, View } from "react-native";
 
 import { Text } from "./Text";
 import { useTheme } from "./theme/ThemeProvider";
@@ -29,6 +29,8 @@ export function TextField({ label, help, error, disabled = false, code = false, 
         accessibilityLabel={label}
         accessibilityHint={note}
         accessibilityState={{ disabled }}
+        // A code to type is Latin letters and digits: this opens them on a phone that writes Korean, too.
+        keyboardType={code && !multiline && !props.secureTextEntry ? Platform.select({ ios: "ascii-capable", default: "visible-password" }) : undefined}
         {...props}
         multiline={multiline}
         editable={!disabled}

@@ -661,6 +661,20 @@ fn an_unread_database_keeps_its_copy_or_is_asked_about() {
 }
 
 #[test]
+fn what_only_the_new_app_knows_is_not_handed_to_the_page() {
+    let (phone, web) = native_phone();
+    let store = phone.store();
+    let pending = "ferryx.native.pendingSignIn";
+    store
+        .record(owned(&[(pending, Some("a credential"))]))
+        .unwrap();
+    assert!(phone.values().contains_key(pending));
+    let entries = store.begin_web(web.copy()).unwrap().entries;
+    assert!(!entries.contains_key(pending));
+    assert!(entries.contains_key(ATTACH_KEY));
+}
+
+#[test]
 fn a_database_the_page_could_not_take_back_is_not_exported() {
     let account = Databases::named(&["idb:ferryx.account/".to_string()]);
     let (phone, mut web) = native_phone();

@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { version } from "./package.json";
 
 const BACKGROUND = "#0a0a0a";
+const CAMERA_USE = "Ferryx uses the camera to scan the QR code of a computer you add. No picture is kept or sent.";
+const MICROPHONE_USE = "Ferryx does not record audio. Its connection library includes microphone support that stays off.";
 
 const VARIANTS = {
   // Installs beside the released app.
@@ -70,10 +72,10 @@ export default function config(): ExpoConfig {
       supportsTablet: true,
       buildNumber: process.env.FERRYX_IOS_BUILD_NUMBER,
       // WebRTC links the camera and microphone APIs, so Apple requires both texts. Only its data
-      // channel is used; nothing records.
+      // channel is used; nothing records. The camera reads the code of a computer that is added.
       infoPlist: {
-        NSCameraUsageDescription: "Ferryx does not use the camera. Its connection library includes camera support that stays off.",
-        NSMicrophoneUsageDescription: "Ferryx does not record audio. Its connection library includes microphone support that stays off.",
+        NSCameraUsageDescription: CAMERA_USE,
+        NSMicrophoneUsageDescription: MICROPHONE_USE,
         // Web views and players load the proxies of the app on 127.0.0.1, which have no certificate.
         NSAppTransportSecurity: { NSAllowsLocalNetworking: true },
       },
@@ -84,7 +86,8 @@ export default function config(): ExpoConfig {
       predictiveBackGestureEnabled: true,
       // libwebrtc watches the network, and without this the first connection kills the app.
       permissions: ["android.permission.ACCESS_NETWORK_STATE"],
-      // A data channel records and captures nothing. A feature that records adds its own.
+      // A data channel records and captures nothing, and codes are read by the scanner of Play
+      // services (modules/ferryx-scanner). A feature that records adds its own.
       blockedPermissions: [
         "CAMERA",
         "RECORD_AUDIO",
@@ -106,6 +109,8 @@ export default function config(): ExpoConfig {
       "./modules/ferryx-core/plugin.js",
       // Lets the button navigation bar take the app's theme instead of the system's.
       ["expo-navigation-bar", { enforceContrast: false }],
+      // Only scans codes, without sound. `false` for a text would take it out of the Info.plist.
+      ["expo-camera", { cameraPermission: CAMERA_USE, microphonePermission: MICROPHONE_USE, recordAudioAndroid: false, barcodeScannerEnabled: true }],
     ],
   };
 }

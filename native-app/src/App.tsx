@@ -1,4 +1,5 @@
 import { NavigationContainer } from "@react-navigation/native";
+import type { ReactNode } from "react";
 import { StyleSheet } from "react-native";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { KeyboardProvider } from "react-native-keyboard-controller";
@@ -6,7 +7,9 @@ import { initialWindowMetrics, SafeAreaProvider } from "react-native-safe-area-c
 
 import { ConnectionProvider } from "./connection/ConnectionProvider";
 import { coreFailure } from "./coreStart";
-import { RootStack } from "./navigation/RootStack";
+import { AccountProvider } from "./features/account/AccountProvider";
+import { MachinesProvider } from "./features/machines/MachinesProvider";
+import { CoreFailureStack, RootStack } from "./navigation/RootStack";
 import { StartScreen } from "./start/StartScreen";
 import { usePhoneKey } from "./start/usePhoneKey";
 import { PhoneProvider, usePhoneStart } from "./start/usePhoneStart";
@@ -28,11 +31,19 @@ export function App() {
             {phone ? (
               <PhoneProvider value={phone}>
                 <ConnectionProvider access={phone.data} hosts={phone.data}>
-                  <Navigation />
+                  <AccountProvider data={phone.data}>
+                    <MachinesProvider>
+                      <Navigation>
+                        <RootStack notices={phone.notices} />
+                      </Navigation>
+                    </MachinesProvider>
+                  </AccountProvider>
                 </ConnectionProvider>
               </PhoneProvider>
             ) : coreFailure ? (
-              <Navigation />
+              <Navigation>
+                <CoreFailureStack />
+              </Navigation>
             ) : (
               <StartScreen {...start} />
             )}
@@ -43,12 +54,8 @@ export function App() {
   );
 }
 
-function Navigation() {
-  return (
-    <NavigationContainer theme={navigationTheme(useTheme())}>
-      <RootStack />
-    </NavigationContainer>
-  );
+function Navigation({ children }: { children: ReactNode }) {
+  return <NavigationContainer theme={navigationTheme(useTheme())}>{children}</NavigationContainer>;
 }
 
 const styles = StyleSheet.create({ root: { flex: 1 } });

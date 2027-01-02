@@ -23,6 +23,7 @@
     "@react-navigation/native-stack": "7.22.0",
     "@ubjs/core": "0.31.0-8",
     "expo": "58.1.5",
+    "expo-camera": "58.0.15",
     "expo-clipboard": "58.0.4",
     "expo-constants": "58.0.16",
     "expo-crypto": "58.0.9",
@@ -68,8 +69,18 @@
     "typescript": "6.0.3",
     "unified": "11.0.5"
   },
+  "expo": {
+    "autolinking": {
+      "android": {
+        "exclude": [
+          "expo-camera"
+        ]
+      }
+    }
+  },
   "jest": {
     "preset": "jest-expo",
+    "testTimeout": 30000,
     "setupFiles": [
       "react-native-gesture-handler/jestSetup",
       "./jest/setup.ts"

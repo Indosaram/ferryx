@@ -1,9 +1,10 @@
-import { fireEvent, render as renderNative, screen } from "@testing-library/react-native";
+import { act, fireEvent, render as renderNative, screen } from "@testing-library/react-native";
 import { notificationAsync } from "expo-haptics";
 import type { ReactElement } from "react";
-import { Platform } from "react-native";
+import { Dimensions, Keyboard, Platform, StyleSheet } from "react-native";
+import { initialWindowMetrics, SafeAreaProvider } from "react-native-safe-area-context";
 
-import { Button, createMemoryThemeStorage, createMemoryThemeStorage as mockThemes, ErrorNote, haptic, Loading, QuestionCard, Row, RowGroup, SwitchRow, Text, TextField, ThemeProvider } from ".";
+import { Button, createMemoryThemeStorage, createMemoryThemeStorage as mockThemes, ErrorNote, haptic, Loading, QuestionCard, Row, RowGroup, Sheet, SwitchRow, Text, TextField, ThemeProvider } from ".";
 import { App } from "../App";
 import { phoneData as mockData } from "../start/testing";
 import { type PageName, pages } from "./gallery/pages";
@@ -60,6 +61,118 @@ test("a busy button keeps its name and takes no press", async () => {
   expect(button).toBeDisabled();
   await fireEvent.press(button);
   expect(onPress).not.toHaveBeenCalled();
+});
+
+test("a sheet is never taller than the screen; what has no room scrolls", async () => {
+  await render(
+    <SafeAreaProvider initialMetrics={initialWindowMetrics}>
+      <Sheet title="Delete?" onClose={() => undefined}>
+        <Button testID="cancel" label="Cancel" onPress={() => undefined} />
+      </Sheet>
+    </SafeAreaProvider>,
+  );
+  const body = screen.getByTestId("sheet-body");
+  expect(body).toContainElement(screen.getByTestId("cancel"));
+  // As tall as its content, and the only part that gives way.
+  expect(StyleSheet.flatten(body.props.style)).toMatchObject({ flexGrow: 0, flexShrink: 1 });
+  expect(StyleSheet.flatten(body.parent?.props.style).maxHeight).toBeLessThan(Dimensions.get("window").height);
+});
+
+test("the last button of a sheet as tall as the iPhone's screen ends above the home indicator", async () => {
+  const insets = { top: 62, left: 0, right: 0, bottom: 34 };
+  await render(
+    <SafeAreaProvider initialMetrics={{ insets, frame: { x: 0, y: 0, width: 402, height: 874 } }}>
+      <Sheet title="Delete?" onClose={() => undefined}>
+        <Button label="Cancel" onPress={() => undefined} />
+      </Sheet>
+    </SafeAreaProvider>,
+  );
+  const end = () => StyleSheet.flatten(screen.getByTestId("sheet-body").props.contentContainerStyle)?.paddingBottom ?? 0;
+  await fireEvent(screen.getByTestId("sheet-body"), "layout", { nativeEvent: { layout: { x: 0, y: 0, width: 402, height: 700 } } });
+  await fireEvent(screen.getByTestId("sheet-body"), "contentSizeChange", 402, 700);
+  expect(end()).toBe(0);
+  await fireEvent(screen.getByTestId("sheet-body"), "contentSizeChange", 402, 760);
+  expect(end()).toBeGreaterThan(insets.bottom);
+  // The room for the indicator does not count as content: once that fits again, it goes.
+  await fireEvent(screen.getByTestId("sheet-body"), "contentSizeChange", 402, 690 + end());
+  expect(end()).toBe(0);
+});
+
+test("an iPhone sheet too tall for the room above the keyboard scrolls its field into view", async () => {
+  await render(
+    <SafeAreaProvider initialMetrics={{ insets: { top: 47, left: 0, right: 0, bottom: 34 }, frame: { x: 0, y: 0, width: 390, height: 844 } }}>
+      <Sheet title="Delete?" onClose={() => undefined}>
+        <Button label="Cancel" onPress={() => undefined} />
+      </Sheet>
+    </SafeAreaProvider>,
+  );
+  const body = () => screen.getByTestId("sheet-body");
+  const laidOut = async (height: number) => fireEvent(body().parent!, "layout", { nativeEvent: { layout: { x: 0, y: 0, width: 390, height } } });
+  const screenHeight = Dimensions.get("window").height;
+  await laidOut(screenHeight * 0.4);
+  expect(body()).toHaveProp("automaticallyAdjustKeyboardInsets", false);
+  await laidOut(screenHeight * 0.6);
+  expect(body()).toHaveProp("automaticallyAdjustKeyboardInsets", true);
+});
+
+test("a field for a code opens Latin letters on a phone that writes Korean", async () => {
+  await render(<TextField testID="code" label="Code" code />);
+  expect(screen.getByTestId("code")).toHaveProp("keyboardType", "ascii-capable");
+  await render(<TextField testID="theme" label="Theme" code multiline />);
+  expect(screen.getByTestId("theme").props.keyboardType).toBeUndefined();
+  // Android shows what is typed on that keyboard.
+  await render(<TextField testID="token" label="Token" code secureTextEntry />);
+  expect(screen.getByTestId("token").props.keyboardType).toBeUndefined();
+});
+
+test("Android's keyboard leaves the field of a tall sheet room to scroll into view", async () => {
+  const platform = jest.replaceProperty(Platform, "OS", "android");
+  const keyboard = new Map<string, (event: unknown) => void>();
+  jest.spyOn(Keyboard, "addListener").mockImplementation((name, listener) => {
+    keyboard.set(name, listener as (event: unknown) => void);
+    return { remove: () => keyboard.delete(name) } as ReturnType<typeof Keyboard.addListener>;
+  });
+  const insets = { top: 27, left: 0, right: 0, bottom: 40 };
+  await render(
+    <SafeAreaProvider initialMetrics={{ insets, frame: { x: 0, y: 0, width: 320, height: 711 } }}>
+      <Sheet title="Delete?" onClose={() => undefined}>
+        <Button label="Cancel" onPress={() => undefined} />
+      </Sheet>
+    </SafeAreaProvider>,
+  );
+  const outer = () => screen.getByTestId("sheet-body").parent!;
+  const style = () => StyleSheet.flatten(outer().props.style);
+  const laidOut = async (height: number) => fireEvent(outer(), "layout", { nativeEvent: { layout: { x: 0, y: 0, width: 320, height } } });
+  const closed = style();
+  // As tall as it gets: nothing is left to lift, so the whole keyboard is taken from the body.
+  await laidOut(closed.maxHeight);
+  await act(async () => keyboard.get("keyboardDidShow")?.({ endCoordinates: { height: 250 } }));
+  expect(style()).toMatchObject({ height: closed.maxHeight, paddingBottom: 250 + insets.bottom });
+  await act(async () => keyboard.get("keyboardDidHide")?.({}));
+  expect(style()).toEqual(closed);
+  // A short sheet is lifted as a whole.
+  await laidOut(300);
+  await act(async () => keyboard.get("keyboardDidShow")?.({ endCoordinates: { height: 250 } }));
+  expect(style()).toEqual(closed);
+  platform.restore();
+});
+
+test("a sheet that opens while Android's keyboard is up gives way to it, too", async () => {
+  const platform = jest.replaceProperty(Platform, "OS", "android");
+  const metrics = jest.spyOn(Keyboard, "metrics").mockReturnValue({ screenX: 0, screenY: 461, width: 320, height: 250 });
+  await render(
+    <SafeAreaProvider initialMetrics={{ insets: { top: 27, left: 0, right: 0, bottom: 40 }, frame: { x: 0, y: 0, width: 320, height: 711 } }}>
+      <Sheet title="Delete?" onClose={() => undefined}>
+        <Button label="Cancel" onPress={() => undefined} />
+      </Sheet>
+    </SafeAreaProvider>,
+  );
+  const outer = () => screen.getByTestId("sheet-body").parent!;
+  const { maxHeight } = StyleSheet.flatten(outer().props.style);
+  await fireEvent(outer(), "layout", { nativeEvent: { layout: { x: 0, y: 0, width: 320, height: maxHeight } } });
+  expect(StyleSheet.flatten(outer().props.style)).toMatchObject({ paddingBottom: 290 });
+  metrics.mockRestore();
+  platform.restore();
 });
 
 test("a question takes one answer", async () => {
@@ -123,8 +236,8 @@ test("a failure is felt as the platform's error", () => {
 
 test.each(Object.keys(pages) as PageName[])("the gallery shows the %s page", async page => {
   await renderNative(<App />);
-  const layout = { x: 0, y: 0, width: 390, height: 700 };
-  await fireEvent(screen.getByTestId("facts"), "layout", { nativeEvent: { layout } });
+  await act(async () => undefined);
+  await fireEvent.press(screen.getByTestId("open-build-info"));
   await fireEvent.press(screen.getByTestId("open-gallery"));
   await fireEvent.press(await screen.findByTestId(`page-${page}`));
   expect(screen.getByTestId(page === "list" ? "list" : `content-${page}`)).toBeOnTheScreen();

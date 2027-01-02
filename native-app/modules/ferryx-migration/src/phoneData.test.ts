@@ -108,6 +108,28 @@ describe("the account", () => {
     expect([...kept.keys()]).toEqual(Object.keys(INSTALLATION));
   });
 
+  it("keeps a link that waits to be confirmed until the sign-in, and never names its handle in the log", async () => {
+    const warnings = jest.spyOn(console, "warn").mockImplementation(() => undefined);
+    const link = { origin: RELAY, handle: "s3cr3t", email: "me@example.com", sentAt: 5 };
+    const { data, kept, record, settle } = await open(INSTALLATION);
+    data.keepPendingSignIn(link);
+    await settle();
+    expect((await open(Object.fromEntries(kept))).data.pendingSignIn()).toEqual(link);
+    data.keepPendingSignIn(null);
+    await settle();
+    expect([...kept.keys()]).toEqual(Object.keys(INSTALLATION));
+    data.keepPendingSignIn(link);
+    await data.signIn({ origin: RELAY, token: "account-2", accountId: "me" });
+    expect(data.pendingSignIn()).toBeNull();
+    expect([...kept.values()].join()).not.toContain("s3cr3t");
+    record.mockRejectedValueOnce(new Error("s3cr3t"));
+    data.keepPendingSignIn(link);
+    await settle();
+    expect(warnings).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(warnings.mock.calls)).not.toContain("s3cr3t");
+    warnings.mockRestore();
+  });
+
   it("signs the car out with the session, and with the account before", async () => {
     const { data, clearCar, settle } = await open({ ...SIGNED_IN, ...INSTALLATION });
     data.sessionEnded({ token: "account-0" });
@@ -146,6 +168,23 @@ describe("the account", () => {
     const first = await open({ ...unowned, ...INSTALLATION });
     await first.data.signIn(other);
     expect(first.kept.has("ferryx.chatDraft.a")).toBe(true);
+  });
+
+  it("keeps the address of the account as long as its session", async () => {
+    const { data, kept, settle } = await open({ ...SIGNED_IN, ...INSTALLATION });
+    expect(data.accountEmail()).toBe("me@example.com");
+    await data.signIn({ origin: RELAY, token: "other-1", accountId: "other", email: "other@example.com" });
+    expect(kept.get("ferryx.account.email")).toBe("other@example.com");
+    data.sessionEnded({ token: "other-1" });
+    expect(data.accountEmail()).toBeNull();
+    await settle();
+    expect(kept.has("ferryx.account.email")).toBe(false);
+  });
+
+  it("signs in to the service that was chosen before", async () => {
+    const { data } = await open({ ...INSTALLATION, "ferryx.account.origin": "https://account.example" });
+    expect(data.accountOrigin()).toBe("https://account.example");
+    expect((await open(INSTALLATION)).data.accountOrigin()).toBe(RELAY);
   });
 
   it("names the same keys as the store does", () => {
