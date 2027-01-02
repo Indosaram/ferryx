@@ -243,6 +243,7 @@ async fn apply(
                         "The owner replied in this lane's thread and the lane was reopened:\n\n{text}"
                     ),
                     request_id: format!("lane-{key}-owner-{message_id}"),
+                    receipt: false,
                 },
             )
             .await?;

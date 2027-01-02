@@ -1601,6 +1601,7 @@ impl<L: ferryx_daemon_client::daemon::client::DaemonLifecycle + 'static>
                 text,
                 request_id: Some(uuid::Uuid::new_v4().to_string()),
                 expected_conversation_id: None,
+                receipt: false,
             },
             host_id,
             supervisor_fence: None,

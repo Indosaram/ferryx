@@ -2579,6 +2579,7 @@ mod tests {
                 session_id,
                 text,
                 request_id,
+                receipt: false,
             } => {
                 assert_eq!(session_id, "meta-pane");
                 assert!(text.contains("status?"));

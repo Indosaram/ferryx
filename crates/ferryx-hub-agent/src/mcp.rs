@@ -918,6 +918,7 @@ async fn call_standard_tool(
                         session_id,
                         text,
                         request_id,
+                        receipt: false,
                     },
                 )
                 .await

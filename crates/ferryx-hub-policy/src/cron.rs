@@ -162,6 +162,7 @@ pub async fn execute(
                 session_id,
                 text,
                 request_id: format!("cron-{job_id}"),
+                receipt: false,
             },
         )
         .await?;

@@ -813,6 +813,7 @@ async fn skill(env: &SlashEnv<'_>, action: &str, arg: Option<&str>) -> Result<Sl
                         session_id: env.meta_session_id.to_owned(),
                         text: prompt,
                         request_id: format!("omo-skill-{name}"),
+                        receipt: false,
                     },
                 )
                 .await?;
@@ -1084,6 +1085,7 @@ async fn sessions(env: &SlashEnv<'_>, command: SessionsCommand) -> Result<SlashR
                         session_id: target,
                         text: body,
                         request_id: format!("omo-sessions-{mode}"),
+                        receipt: false,
                     },
                 )
                 .await?;

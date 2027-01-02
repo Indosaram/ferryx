@@ -666,6 +666,7 @@ impl LiveVoiceToolExecutor for GatewayToolExecutor {
             text,
             request_id: Some(uuid::Uuid::new_v4().to_string()),
             expected_conversation_id: None,
+            receipt: false,
         };
 
         match host_id {

@@ -68,10 +68,12 @@ impl AgentControl for SupervisorAgentControl {
                 session_id,
                 text,
                 request_id,
+                receipt: false,
             } => AgentOp::Send {
                 session_id,
                 text,
                 request_id: marked(request_id),
+                receipt: false,
             },
             AgentOp::Answer {
                 session_id,
