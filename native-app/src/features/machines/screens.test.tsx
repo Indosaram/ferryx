@@ -308,6 +308,7 @@ test("the details name the network, the service and the computer", async () => {
 test("a pairing is forgotten after the question, with the key of its computer", async () => {
   const phone = await openPhone({ stored: PAIRED });
   await press("paired-computers");
+  await phone.header(strings.home.computers);
   await layOut("machines");
   expect(screen.getByText("Attic")).toBeTruthy();
   await fireEvent(screen.getByTestId(/^machine-paired:/), "pressAction", { nativeEvent: { event: say.remove } });
@@ -380,10 +381,10 @@ test("leaving SignIn while sending a link does not hijack navigation to CheckEma
   await fireEvent.changeText(screen.getByTestId("email"), "me@example.com");
   await press("send-link");
   await press("paired-computers");
-  expect(phone.navigation.getCurrentRoute()).toMatchObject({ name: "Machines" });
+  expect(phone.navigation.getCurrentRoute()).toMatchObject({ name: "Home" });
   resolveLogin("handle-1");
   await phone.settled();
-  expect(phone.navigation.getCurrentRoute()).toMatchObject({ name: "Machines" });
+  expect(phone.navigation.getCurrentRoute()).toMatchObject({ name: "Home" });
 });
 
 test("dismissing ApproveComputer while approving does not pop AddComputer afterward", async () => {
@@ -441,22 +442,23 @@ test("rapidly tapping two agent account switches sends only one toggle request",
   await phone.settled();
 });
 
-test("failing to open pricing or system settings does not leave an unhandled rejection", async () => {
+test("failing to open pricing does not leave an unhandled rejection", async () => {
   jest.replaceProperty(Platform, "OS", "android");
   const openURL = jest.spyOn(Linking, "openURL").mockRejectedValueOnce(new Error("no browser"));
   const phone = await openPhoneAtComputers({ stored: SIGNED_IN, service: { computers: jest.fn(async () => { throw refused("PLAN_LIMIT", 402); }) } });
   await press("pricing");
   await phone.settled();
   expect(openURL).toHaveBeenCalledTimes(1);
+});
 
-  jest.replaceProperty(Platform, "OS", "ios");
+test("failing to open system settings does not leave an unhandled rejection", async () => {
   camera({ granted: false, canAskAgain: false });
   const openSettings = jest.spyOn(Linking, "openSettings").mockRejectedValueOnce(new Error("no settings"));
-  const phone2 = await openPhoneAtComputers({ stored: SIGNED_IN });
-  await phone2.header(say.add);
+  const phone = await openPhoneAtComputers({ stored: SIGNED_IN });
+  await phone.header(say.add);
   await press("open-scanner");
   await fireEvent.press(screen.getByText(say.scanner.settings));
-  await phone2.settled();
+  await phone.settled();
   expect(openSettings).toHaveBeenCalledTimes(1);
 });
 
@@ -473,5 +475,5 @@ test("approving a computer from empty Home returns to Home instead of pushing Ma
   await press("approve");
   await phone.settled();
   expect(phone.navigation.getCurrentRoute()).toMatchObject({ name: "Home" });
-  expect(phone.navigation.getRootState().routes.map(({ name }) => name)).toEqual(["Home"]);
+  expect(phone.navigation.getRootState()?.routes.map(({ name }) => name)).toEqual(["Home"]);
 });

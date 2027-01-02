@@ -74,7 +74,7 @@ test("a phone without a network does not blame the computers", async () => {
 });
 
 test("a start without a network says that the phone is offline", async () => {
-  const phone = await openPhone({ stored: SIGNED_IN, service: { computers: jest.fn(async () => Promise.reject(new TypeError("Network request failed"))) } });
+  const phone = await openPhoneAtComputers({ stored: SIGNED_IN, service: { computers: jest.fn(async () => Promise.reject(new TypeError("Network request failed"))) } });
   expect(screen.getByText(say.failed)).toBeTruthy();
   await act(async () => phone.network.change(false));
   expect(screen.getByText(say.phoneOffline)).toBeTruthy();
