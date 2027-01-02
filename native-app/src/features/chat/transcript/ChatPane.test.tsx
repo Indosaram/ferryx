@@ -95,7 +95,7 @@ describe("opening", () => {
         { ordinal: 2, role: "assistant", text: "[thinking]\nlet me think" },
         { ordinal: 3, role: "assistant", text: "old answer" },
         { ordinal: 4, role: "system", text: "session restored" },
-      ], nextCursor: null, partial: false, warnings: [] })) }) },
+      ], sessionId: "one", nextCursor: null, partial: false, warnings: [] })) }) },
     });
     seen("old question");
     seen(/old answer/);
@@ -132,7 +132,7 @@ describe("messages", () => {
   });
 
   it("text grows in place with a cursor, and the sign of work shows what happens and for how long", async () => {
-    const chat = await openChat([said("u1", "go")], { session: { activityState: "working" } });
+    const chat = await openChat([said("u1", "go")], { state: "working" });
     expect(screen.getByTestId("activity")).toHaveAccessibleName(say.activity.thinking);
     screen.getByTestId("rays");
     screen.getByTestId("stopwatch");
@@ -192,7 +192,8 @@ describe("messages", () => {
     await fireEvent(screen.getByText("one two three"), "longPress");
     await fireEvent.press(screen.getByTestId("copy-selection"));
     expect(mockCopied).toHaveBeenCalledWith("one two three");
-    await fireEvent(screen.getByTestId("selectable"), "selectionChange", { nativeEvent: { selection: { start: 4, end: 7 } } });
+    // Nobody can type here, and the test library takes that for a field that says nothing.
+    await act(async () => screen.getByTestId("selectable").props.onSelectionChange({ nativeEvent: { selection: { start: 4, end: 7 } } }));
     await fireEvent.press(screen.getByTestId("quote-selection"));
     expect(composed.calls).toEqual([["quote", { messageId: "u1", text: "two" }]]);
     expect(screen.queryByTestId("select-text")).toBeNull();
@@ -204,7 +205,7 @@ describe("work", () => {
 
   it("a call names itself and its state, and opens its input, output and exit code", async () => {
     await openChat(turn([tool("bash", { input: "bun test", output: "ok\nExit code: 0" }), words("ok")]));
-    unseen("bun test");
+    unseen(say.tool.input);
     await press("tool-row");
     seen(say.tool.input);
     seen(say.tool.output);
@@ -268,7 +269,7 @@ describe("work", () => {
   });
 
   it("failed requests of the agent are one notice with its details", async () => {
-    await openChat(turn([words("API Error: 529 overloaded"), words("API Error: 529 overloaded")]));
+    await openChat(turn([words("Error: 529 overloaded"), words("Error: 529 overloaded")]));
     await press("notice");
     seen(/529/);
   });
@@ -301,7 +302,7 @@ describe("markdown", () => {
   it("a diff colors what was added and removed", async () => {
     await answerWith("```diff\n+++ b/a.ts\n+new\n-old\n```");
     const color = (text: RegExp) => (screen.getAllByText(text).at(-1)!.props.style as { color: string }).color;
-    expect(new Set([color(/^\n\+new$/), color(/^\n-old$/), color(/^\+\+\+ b/)]).size).toBe(3);
+    expect(new Set([color(/^\s*\+new$/), color(/^\s*-old$/), color(/^\+\+\+ b/)]).size).toBe(3);
   });
 
   it("a table is drawn and copied in three ways", async () => {
@@ -339,11 +340,11 @@ describe("markdown", () => {
   it("links to files open the file at its line, others leave the app, and strange ones are refused", async () => {
     const opened = jest.spyOn(Linking, "openURL").mockResolvedValue(undefined);
     const { phone } = await answerWith("[code](src/a.ts:12) [site](https://a.test/) [bad](javascript:alert)");
-    await pressInList(screen.getByText("site"));
+    await fireEvent.press(screen.getByText("site"));
     expect(opened).toHaveBeenCalledWith("https://a.test/");
-    await pressInList(screen.getByText("bad"));
+    await fireEvent.press(screen.getByText("bad"));
     expect(opened).toHaveBeenCalledTimes(1);
-    await pressInList(screen.getByText("code"));
+    await fireEvent.press(screen.getByText("code"));
     expect(phone.navigation.getCurrentRoute()).toMatchObject({ name: "FileViewer", params: { path: "src/a.ts", line: 12, place: { sessionId: "one" } } });
   });
 });

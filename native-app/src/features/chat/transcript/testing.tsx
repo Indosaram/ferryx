@@ -57,10 +57,11 @@ export function chatWorld(turns: readonly object[], more: Partial<ChatWorld> = {
 }
 
 /** Opens the chat of a session in the whole app. */
-export async function openChat(turns: readonly object[], { session = {}, ...more }: Partial<ChatWorld> & { session?: object } = {}) {
+export async function openChat(turns: readonly object[], { session = {}, state, ...more }: Partial<ChatWorld> & { session?: object; state?: string } = {}) {
   const chat = chatWorld(turns, more);
   const { phone, studio } = await studioPhone({ sessions: [agent("one", { providerSession: { id: "p1" }, ...session })], routes: chat.routes, open: "session:one" });
   await phone.settled();
+  if (state) await act(async () => studio.say({ type: "agent_state", target: { sessionId: "one", daemonEpoch: "7" }, state, agent: "claude" }));
   await phone.settled();
   if (screen.queryByTestId("transcript")) await layOut("transcript");
   await phone.settled();
@@ -73,8 +74,7 @@ export async function openChat(turns: readonly object[], { session = {}, ...more
       chat.world.turns = next;
       chat.next();
       if (state !== undefined) {
-        studio.has.sessions = [agent("one", { providerSession: { id: "p1" }, ...session, activityState: state })];
-        await act(async () => studio.subscribed("changed"));
+        await act(async () => studio.say({ type: "agent_state", target: { sessionId: "one", daemonEpoch: "7" }, state, agent: "claude" }));
       }
       await phone.pass(3_000);
       await phone.settled();
