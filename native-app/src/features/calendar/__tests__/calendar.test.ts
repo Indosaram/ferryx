@@ -275,7 +275,7 @@ describe("calendar parsing, validation & formatting", () => {
   it("fixes Defect #15: encodes Google Calendar URL safely for non-Latin1 Unicode IDs", () => {
     const url = buildGoogleCalendarUrl("회의-123", "cal@example.com");
     expect(url.startsWith("https://calendar.google.com/calendar/event?eid=")).toBe(true);
-    expect(url).not.toContain("=");
+    expect(url.split("?eid=")[1]).toMatch(/^[^=]+$/);
     expect(buildGoogleCalendarUrl(undefined, "cal@example.com")).toBe(
       "https://calendar.google.com/calendar/r/event",
     );

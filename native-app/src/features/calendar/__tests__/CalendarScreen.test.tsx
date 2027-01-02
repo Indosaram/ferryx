@@ -418,7 +418,7 @@ describe("calendarUtils defect fixes", () => {
   });
 
   it("encodes non-Latin1 UIDs safely for Google Calendar links (Defect #15)", () => {
-    const prefix = "[https://calendar.google.com/calendar/event?eid=](https://calendar.google.com/calendar/event?eid=)";
+    const prefix = "https://calendar.google.com/calendar/event?eid=";
     const url = buildGoogleCalendarUrl({ ...SAMPLE_EVENT, uid: "일정-123" });
     expect(url.startsWith(prefix)).toBe(true);
     const eid = url.slice(prefix.length);
