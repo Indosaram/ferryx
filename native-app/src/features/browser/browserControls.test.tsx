@@ -1,11 +1,14 @@
 import { act, fireEvent, screen, waitFor } from "@testing-library/react-native";
-import { Dimensions } from "react-native";
 import { State } from "react-native-gesture-handler";
 import { fireGestureHandler, getByGestureTestId } from "react-native-gesture-handler/jest-utils";
 
 import { goTo } from "../testing/fakes";
 import { DESKTOP_TAB, live, open, TAB, tap } from "./testing/browserApp";
 import { FakeBrowser } from "./testing/fakeBrowser";
+
+const PHONE = { width: 390, height: 844, scale: 3, fontScale: 1 };
+const mockWindow = { ...PHONE };
+jest.mock("react-native/Libraries/Utilities/useWindowDimensions", () => ({ __esModule: true, default: () => ({ ...mockWindow }) }));
 
 const STATUS = (id: string) => `GET /api/v1/browser/${id}/handoff-status`;
 const HELP = { requestId: "r", browserId: DESKTOP_TAB.browserId, status: "pending", reason: "Sign in, please" };
@@ -119,9 +122,8 @@ describe.each([
   ["with large text", { fontScale: 2 }],
   ["on a phone on its side", { width: 800, height: 360 }],
 ])("%s", (_when, change) => {
-  const before = Dimensions.get("window");
-  beforeEach(async () => act(async () => Dimensions.set({ window: { ...before, ...change } })));
-  afterEach(async () => act(async () => Dimensions.set({ window: before })));
+  beforeEach(() => void Object.assign(mockWindow, change));
+  afterEach(() => void Object.assign(mockWindow, PHONE));
 
   test.each([
     ["handoff-done", "complete"],
