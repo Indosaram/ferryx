@@ -2972,6 +2972,24 @@ impl TerminalOutputHub {
         after_sequence: Option<u64>,
         claim_native_owner: bool,
     ) -> Option<(SessionAttachment, Vec<HistoryRange>, AttachedQueryOwnership)> {
+        self.subscribe_for_owner_inner(
+            session_id,
+            after_sequence,
+            claim_native_owner,
+            false,
+            #[cfg(test)]
+            || {},
+        )
+    }
+
+    fn subscribe_for_owner_inner(
+        &self,
+        session_id: &str,
+        after_sequence: Option<u64>,
+        claim_native_owner: bool,
+        substitute_screen_mirror: bool,
+        #[cfg(test)] before_screen_seed: impl FnOnce(),
+    ) -> Option<(SessionAttachment, Vec<HistoryRange>, AttachedQueryOwnership)> {
         let session_hub = {
             let sessions = self.sessions.read();
             sessions.get(session_id).cloned()
@@ -2984,7 +3002,13 @@ impl TerminalOutputHub {
         // 2. Snapshot within the same critical section. The ledger is rotated into one slice
         // here, on attach, so resizes keep their O(1) ring eviction.
         hub.resize_ledger.make_contiguous();
-        let (history, history_segments, history_start_sequence, history_end_sequence, gap) = hub
+        let (
+            mut history,
+            mut history_segments,
+            history_start_sequence,
+            history_end_sequence,
+            gap,
+        ) = hub
             .buffer
             .snapshot_after_ranges(after_sequence, hub.resize_ledger.as_slices().0);
         let gap = gap.or_else(|| {
@@ -2992,6 +3016,29 @@ impl TerminalOutputHub {
                 after_sequence.is_some_and(|after| after < gap.available_from_sequence - 1)
             })
         });
+        if substitute_screen_mirror {
+            #[cfg(test)]
+            before_screen_seed();
+            // Take the screen seed under the same write lock that created `rx` and read
+            // `history_end_sequence` so no publish can land in both the seed and `rx`.
+            // Lock order matches publish/export/subscribe_machine: `session_hub` -> `hub.screen`.
+            let retained_lost_bytes = hub
+                .buffer
+                .retained_start_sequence()
+                .is_some_and(|seq| seq > 1);
+            let is_full_replay = after_sequence.is_none() || gap.is_some();
+            if is_full_replay && retained_lost_bytes {
+                if let Some(seed) = hub.screen_seed() {
+                    history_segments = vec![HistoryRange {
+                        cols: Some(seed.cols),
+                        rows: Some(seed.rows),
+                        start: 0,
+                        end: seed.bytes.len(),
+                    }];
+                    history = seed.bytes;
+                }
+            }
+        }
         let snapshot = AttachmentSnapshot {
             session_id: session_id.to_string(),
             history_start_sequence,
@@ -3059,31 +3106,30 @@ impl TerminalOutputHub {
         after_sequence: Option<u64>,
         claim_native_owner: bool,
     ) -> Option<(SessionAttachment, Vec<HistoryRange>, AttachedQueryOwnership)> {
-        let session_hub = self.sessions.read().get(session_id).cloned()?;
-        let (mut attachment, mut ranges, query_ownership) = self
-            .subscribe_with_sequence_ranges_for_owner(
-                session_id,
-                after_sequence,
-                claim_native_owner,
-            )?;
-        let hub = session_hub.read();
-        let retained_lost_bytes = hub
-            .buffer
-            .retained_start_sequence()
-            .is_some_and(|seq| seq > 1);
-        let is_full_replay = after_sequence.is_none() || attachment.snapshot.gap.is_some();
-        if is_full_replay && retained_lost_bytes {
-            if let Some(seed) = hub.screen_seed() {
-                ranges = vec![HistoryRange {
-                    cols: Some(seed.cols),
-                    rows: Some(seed.rows),
-                    start: 0,
-                    end: seed.bytes.len(),
-                }];
-                attachment.snapshot.history = seed.bytes;
-            }
-        }
-        drop(hub);
+        self.subscribe_with_screen_mirror_for_owner_inner(
+            session_id,
+            after_sequence,
+            claim_native_owner,
+            #[cfg(test)]
+            || {},
+        )
+    }
+
+    fn subscribe_with_screen_mirror_for_owner_inner(
+        &self,
+        session_id: &str,
+        after_sequence: Option<u64>,
+        claim_native_owner: bool,
+        #[cfg(test)] before_screen_seed: impl FnOnce(),
+    ) -> Option<(SessionAttachment, Vec<HistoryRange>, AttachedQueryOwnership)> {
+        let (mut attachment, ranges, query_ownership) = self.subscribe_for_owner_inner(
+            session_id,
+            after_sequence,
+            claim_native_owner,
+            true,
+            #[cfg(test)]
+            before_screen_seed,
+        )?;
         let ranges = clean_replay(&mut attachment, ranges, after_sequence);
         Some((attachment, ranges, query_ownership))
     }
@@ -7074,6 +7120,111 @@ mod tests {
         let mib_s = (payload.len() as f64 / (1024.0 * 1024.0)) / (elapsed_ms / 1000.0);
         println!(
             "10WH_BENCH pty_burst_scans_100mib elapsed_ms={elapsed_ms:.2} throughput_mib_s={mib_s:.1} resets={resets} modes={modes}"
+        );
+    }
+
+    #[test]
+    fn subscribe_with_screen_mirror_holds_write_lock_across_receiver_and_seed() {
+        let hub = TerminalOutputHub::new_with_retention(
+            1024,
+            retained_history::RetentionBudget::from_text_capacity(1024),
+        );
+        let _output = hub.register_session("mirror-lock");
+        for i in 0..80 {
+            hub.publish(
+                "mirror-lock",
+                format!("evict-line-{i:03}-xxxxxxxxxxxxxxxxxxxx\r\n").into_bytes(),
+            )
+            .expect("publish eviction seed");
+        }
+        let session = hub
+            .sessions
+            .read()
+            .get("mirror-lock")
+            .cloned()
+            .expect("session exists");
+        assert!(
+            session
+                .read()
+                .buffer
+                .retained_start_sequence()
+                .is_some_and(|seq| seq > 1),
+            "retention must have evicted early output so attach uses screen_seed"
+        );
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let (published, mut attachment, ranges) = std::thread::scope(|scope| {
+            let publisher = scope.spawn(|| {
+                ready_tx.send(()).expect("signal publisher ready");
+                go_rx.recv().expect("wait for attach hook");
+                hub.publish("mirror-lock", b"CONCURRENT_AFTER_SUBSCRIBE\r\n".to_vec())
+                    .expect("publish concurrent chunk")
+            });
+            ready_rx.recv().expect("wait for publisher thread");
+
+            let (attachment, ranges, _ownership) = hub
+                .subscribe_with_screen_mirror_for_owner_inner("mirror-lock", None, false, || {
+                    // If the write lock were released between subscribing and reading the screen
+                    // seed, a concurrent publish could slip in here and land in both.
+                    assert!(
+                        session.try_write().is_none(),
+                        "session write lock must remain held until screen_seed is read"
+                    );
+                    go_tx.send(()).expect("release concurrent publisher");
+                })
+                .expect("attach with screen mirror");
+
+            let published = publisher.join().expect("publisher thread");
+            (published, attachment, ranges)
+        });
+
+        let end_seq = attachment
+            .snapshot
+            .history_end_sequence
+            .expect("snapshot end sequence");
+        assert!(
+            published.sequence > end_seq,
+            "concurrent publish ({}) must sequence after snapshot end ({end_seq})",
+            published.sequence
+        );
+        assert!(
+            !attachment
+                .snapshot
+                .history
+                .windows(b"CONCURRENT_AFTER_SUBSCRIBE".len())
+                .any(|w| w == b"CONCURRENT_AFTER_SUBSCRIBE"),
+            "screen seed must not contain a chunk published after the receiver was subscribed"
+        );
+
+        let live = attachment
+            .receiver
+            .try_recv()
+            .expect("concurrent chunk must arrive on live receiver");
+        assert_eq!(live.sequence, published.sequence);
+        assert_eq!(live.bytes.as_ref(), b"CONCURRENT_AFTER_SUBSCRIBE\r\n");
+        assert!(matches!(
+            attachment.receiver.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+
+        let mut client =
+            super::super::screen_mirror::ScreenMirror::new(80, 24).expect("client mirror");
+        for range in &ranges {
+            if let (Some(cols), Some(rows)) = (range.cols, range.rows) {
+                client.resize(cols, rows);
+            }
+            if range.start < range.end {
+                client.feed_replay(&attachment.snapshot.history[range.start..range.end]);
+            }
+        }
+        client.feed(&live.bytes);
+        let screen = client.visible_rows().expect("client rows").into_screen();
+        let occurrences = screen.text.matches("CONCURRENT_AFTER_SUBSCRIBE").count();
+        assert_eq!(
+            occurrences, 1,
+            "concurrent line must appear exactly once, got {occurrences}: {:?}",
+            screen.text
         );
     }
 

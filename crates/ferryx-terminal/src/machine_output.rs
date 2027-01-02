@@ -142,9 +142,32 @@ fn render_parts(history: &[u8], ranges: &[HistoryRange]) -> Option<Vec<u8>> {
 
 /// Kitty and Sixel images have no text form, so output that draws one is not rendered to text.
 pub fn contains_image(bytes: &[u8]) -> bool {
-    bytes
-        .windows(3)
-        .any(|three| three == b"\x1b_G" || three == b"\x1bPq")
+    let mut index = 0;
+    while index + 2 < bytes.len() {
+        if bytes[index] != 0x1b {
+            index += 1;
+            continue;
+        }
+        match bytes[index + 1] {
+            b'_' if bytes[index + 2] == b'G' => return true,
+            b'P' => {
+                let mut cursor = index + 2;
+                while cursor < bytes.len()
+                    && (bytes[cursor].is_ascii_digit() || bytes[cursor] == b';')
+                {
+                    cursor += 1;
+                }
+                if bytes.get(cursor) == Some(&b'q') {
+                    return true;
+                }
+                index = cursor;
+                continue;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    false
 }
 
 /// The full cleaned replay of an attach whose replay was over budget. It ends at the same
@@ -887,5 +910,17 @@ mod tests {
         assert!(missing(10, None, b"text"));
         // The text between an old image and the newest lines may be gone.
         assert!(missing(10, Some(1), b"\x1b_Ga=T;AAAA\x1b\\text"));
+    }
+
+    #[test]
+    fn contains_image_detects_parameterized_sixel_without_matching_dcs_queries() {
+        assert!(contains_image(b"\x1b_Ga=T;AAAA\x1b\\"));
+        assert!(contains_image(b"\x1bPq#0;2;0;0;0\x1b\\"));
+        assert!(contains_image(b"before\x1bP0;1;0q#0;2;0;0;0\x1b\\after"));
+        assert!(contains_image(b"\x1bP0;1\x1b_Ga=T;AAAA\x1b\\"));
+        assert!(!contains_image(b"\x1bP$qm\x1b\\"));
+        assert!(!contains_image(b"\x1bP+q544e\x1b\\"));
+        assert!(!contains_image(b"\x1bP0;1"));
+        assert!(!contains_image(b"plain text"));
     }
 }
