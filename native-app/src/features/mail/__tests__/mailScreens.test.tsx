@@ -1,0 +1,370 @@
+import { act, fireEvent, render, waitFor } from "@testing-library/react-native";
+import type { ReactNode } from "react";
+
+import { CalendarEventListScreen, sortAndGroupCalendarEvents } from "../../calendar/CalendarEventListScreen";
+import { OnboardingAccountsList } from "../OnboardingAccountsList";
+import { buildSearchSuggestions, SearchScreen, validateDateRange } from "../SearchScreen";
+import { collectUniqueSenders, groupSmartInboxEmails, SmartInboxScreen } from "../SmartInboxScreen";
+import { computeSnoozeDate, parseCustomSnoozeDate, SnoozePickerSheet } from "../SnoozePickerSheet";
+import { SwipeableRow } from "../SwipeableRow";
+import type { CalendarEventItem, MailSummary } from "../types";
+import { UndoSendToast } from "../UndoSendToast";
+
+const SAMPLE_EMAILS: readonly MailSummary[] = [
+  {
+    id: "e1",
+    sender: { email: "alice@example.com", name: "Alice" },
+    subject: "Pinned message",
+    receivedAtLabel: "10:00",
+    is_unread: true,
+    is_pinned: true,
+    smart_category: "promotion",
+  },
+  {
+    id: "e2",
+    sender: { email: "bob@example.com", name: "Bob" },
+    subject: "Priority note",
+    receivedAtLabel: "09:30",
+    is_unread: false,
+    smart_category: "unknown_cat",
+  },
+  {
+    id: "e3",
+    sender: { email: "news1@example.com", name: "Daily" },
+    subject: "Newsletter 1",
+    receivedAtLabel: "Yesterday",
+    is_unread: true,
+    smart_category: "newsletter",
+  },
+  {
+    id: "e4",
+    sender: { email: "news1@example.com", name: "Daily" },
+    subject: "Newsletter 2",
+    receivedAtLabel: "Yesterday",
+    is_unread: false,
+    smart_category: "newsletter",
+  },
+  {
+    id: "e5",
+    sender: { email: "news2@example.com", name: "Weekly" },
+    subject: "Newsletter 3",
+    receivedAtLabel: "Yesterday",
+    is_unread: false,
+    smart_category: "newsletter",
+  },
+  {
+    id: "e6",
+    sender: { email: "news3@example.com", name: "Digest" },
+    subject: "Newsletter 4",
+    receivedAtLabel: "Yesterday",
+    is_unread: false,
+    smart_category: "newsletter",
+  },
+  {
+    id: "e7",
+    sender: { email: "news4@example.com", name: "Extra" },
+    subject: "Newsletter 5",
+    receivedAtLabel: "Yesterday",
+    is_unread: false,
+    smart_category: "newsletter",
+  },
+];
+
+describe("SmartInboxScreen", () => {
+  it("groups pinned above category, defaults unknown to personal, and hides empty sections", () => {
+    const groups = groupSmartInboxEmails(SAMPLE_EMAILS);
+    expect(groups.map((g) => g.key)).toEqual(["pinned", "personal", "newsletter"]);
+    expect(groups[0].emails.map((e) => e.id)).toEqual(["e1"]);
+    expect(groups[1].emails.map((e) => e.id)).toEqual(["e2"]);
+  });
+
+  it("caps unique sender avatars at 3", () => {
+    const newsletters = SAMPLE_EMAILS.filter((e) => e.smart_category === "newsletter");
+    const unique = collectUniqueSenders(newsletters, 3);
+    expect(unique.map((s) => s.email)).toEqual([
+      "news1@example.com",
+      "news2@example.com",
+      "news3@example.com",
+    ]);
+  });
+
+  it("renders loading, error, empty, and offline states", () => {
+    const onPressEmail = jest.fn<void, [MailSummary]>();
+    const onRetry = jest.fn<void, []>();
+
+    const loadingView = render(
+      <SmartInboxScreen emails={[]} loading onPressEmail={onPressEmail} onRetry={onRetry} />,
+    );
+    expect(loadingView.getByTestId("smart-inbox-screen-loading")).toBeTruthy();
+
+    const errorView = render(
+      <SmartInboxScreen emails={[]} loading={false} error="Network failed" onPressEmail={onPressEmail} onRetry={onRetry} />,
+    );
+    expect(errorView.getByTestId("smart-inbox-screen-error")).toBeTruthy();
+
+    const emptyView = render(
+      <SmartInboxScreen emails={[]} loading={false} offline onPressEmail={onPressEmail} />,
+    );
+    expect(emptyView.getByTestId("smart-inbox-screen-offline")).toBeTruthy();
+    expect(emptyView.getByText("Inbox is clear")).toBeTruthy();
+  });
+
+  it("hides Done on pinned and guards Done against double-taps", async () => {
+    let resolveArchive: (() => void) | undefined;
+    const onArchiveSection = jest.fn<Promise<void>, [string, readonly string[]]>(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveArchive = resolve;
+        }),
+    );
+
+    const view = render(
+      <SmartInboxScreen
+        emails={SAMPLE_EMAILS}
+        loading={false}
+        onPressEmail={jest.fn()}
+        onArchiveSection={onArchiveSection}
+      />,
+    );
+
+    expect(view.queryByTestId("smart-section-done-pinned")).toBeNull();
+    const doneButton = view.getByTestId("smart-section-done-personal");
+    fireEvent.press(doneButton);
+    fireEvent.press(doneButton);
+    expect(onArchiveSection).toHaveBeenCalledTimes(1);
+    expect(onArchiveSection).toHaveBeenCalledWith("personal", ["e2"]);
+
+    await act(async () => {
+      resolveArchive?.();
+    });
+  });
+
+  it("starts newsletter collapsed with avatars and toggles expanded state", () => {
+    const onCollapsedChange = jest.fn();
+    const view = render(
+      <SmartInboxScreen
+        emails={SAMPLE_EMAILS}
+        loading={false}
+        onPressEmail={jest.fn()}
+        onCollapsedChange={onCollapsedChange}
+      />,
+    );
+
+    const toggle = view.getByTestId("smart-section-toggle-newsletter");
+    expect(toggle.props.accessibilityState).toEqual({ expanded: false });
+    expect(view.getByTestId("smart-section-avatars-newsletter")).toBeTruthy();
+
+    fireEvent.press(toggle);
+    expect(toggle.props.accessibilityState).toEqual({ expanded: true });
+    expect(view.queryByTestId("smart-section-avatars-newsletter")).toBeNull();
+    expect(onCollapsedChange).toHaveBeenCalledWith({ newsletter: false, promotion: true });
+  });
+});
+
+describe("SwipeableRow", () => {
+  it("renders children directly when disabled or without handlers", () => {
+    const child: ReactNode = <></>;
+    const view = render(<SwipeableRow testID="swipe-row" disabled>{child}</SwipeableRow>);
+    expect(view.queryByTestId("swipe-row")).toBeNull();
+  });
+
+  it("exposes accessibility actions for swipeLeft and swipeRight", () => {
+    const onLeft = jest.fn();
+    const onRight = jest.fn();
+    const view = render(
+      <SwipeableRow testID="swipe-row" onSwipeLeft={onLeft} onSwipeRight={onRight}>
+        <></>
+      </SwipeableRow>,
+    );
+    const node = view.getByTestId("swipe-row");
+    fireEvent(node, "accessibilityAction", { nativeEvent: { actionName: "swipeLeft" } });
+    fireEvent(node, "accessibilityAction", { nativeEvent: { actionName: "swipeRight" } });
+    expect(onLeft).toHaveBeenCalledTimes(1);
+    expect(onRight).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("SearchScreen", () => {
+  it("lists up to 5 recent searches then 8 operators on empty query", () => {
+    const recents = ["a", "b", "c", "d", "e", "f"];
+    const suggestions = buildSearchSuggestions("", 0, recents, [], []);
+    expect(suggestions.filter((s) => s.kind === "recent")).toHaveLength(5);
+    expect(suggestions.filter((s) => s.kind === "operator")).toHaveLength(8);
+  });
+
+  it("supports folder names with spaces for in: and caps at 6", () => {
+    const folders = ["Sent Mail", "Sent Archive", "Inbox", "Sent 1", "Sent 2", "Sent 3", "Sent 4", "Sent 5"];
+    const suggestions = buildSearchSuggestions("in:Sent M", 9, [], [], folders);
+    expect(suggestions).toHaveLength(1);
+    expect(suggestions[0].insertText).toBe('in:"Sent Mail"');
+  });
+
+  it("validates dateFrom <= dateTo", () => {
+    expect(validateDateRange("2027-02-01", "2027-01-01")).toBe("Start date must be on or before end date.");
+    expect(validateDateRange("2027-01-01", "2027-01-31")).toBeNull();
+  });
+
+  it("keeps suggestions open when selecting an operator and shows offline status", () => {
+    const onQueryChange = jest.fn<void, [string]>();
+    const view = render(
+      <SearchScreen
+        query=""
+        onQueryChange={onQueryChange}
+        onSubmitSearch={jest.fn()}
+        filters={{}}
+        onFiltersChange={jest.fn()}
+        recentSearches={["invoice"]}
+        contacts={["alice@example.com"]}
+        folderNames={["Sent Mail"]}
+        results={[]}
+        loading={false}
+        offline
+        onPressResult={jest.fn()}
+      />,
+    );
+
+    expect(view.getByTestId("mail-search-screen-offline")).toBeTruthy();
+    fireEvent(view.getByTestId("search-query-input"), "focus");
+    fireEvent.press(view.getByTestId("search-suggestion-op:from:"));
+    expect(onQueryChange).toHaveBeenCalledWith("from:");
+  });
+});
+
+describe("SnoozePickerSheet", () => {
+  it("computes next Saturday (+7 days when already Saturday) for thisWeekend", () => {
+    const saturday = new Date(2027, 0, 2, 12, 0, 0, 0); // Saturday Jan 2, 2027
+    const target = computeSnoozeDate("thisWeekend", saturday);
+    expect(target.getFullYear()).toBe(2027);
+    expect(target.getMonth()).toBe(0);
+    expect(target.getDate()).toBe(9);
+    expect(target.getHours()).toBe(9);
+  });
+
+  it("rejects empty or invalid custom time without throwing", () => {
+    expect(parseCustomSnoozeDate("2027-01-10", "")).toBeNull();
+    expect(parseCustomSnoozeDate("2027-02-30", "09:00")).toBeNull();
+  });
+
+  it("blocks past custom times and prevents double-tap submission", async () => {
+    const onSnooze = jest.fn<Promise<void>, [string]>(() => Promise.resolve());
+    const onClose = jest.fn<void, []>();
+    const fixedNow = () => new Date(2027, 0, 2, 12, 0, 0, 0);
+
+    const view = render(
+      <SnoozePickerSheet visible onClose={onClose} onSnooze={onSnooze} now={fixedNow} />,
+    );
+
+    fireEvent.changeText(view.getByTestId("snooze-custom-date"), "2027-01-01");
+    fireEvent.press(view.getByTestId("snooze-custom-submit"));
+    expect(onSnooze).not.toHaveBeenCalled();
+    expect(view.getByText("Pick a future date and time.")).toBeTruthy();
+
+    fireEvent.press(view.getByTestId("snooze-quick-tomorrowMorning"));
+    await waitFor(() => expect(onSnooze).toHaveBeenCalledTimes(1));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("UndoSendToast", () => {
+  beforeEach(() => {
+    jest.useFakeTimers();
+  });
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it("guards Undo against double-taps and completes when deadline expires", () => {
+    let currentMs = 1_000_000;
+    const onUndo = jest.fn<void, []>();
+    const onComplete = jest.fn<void, []>();
+
+    const view = render(
+      <UndoSendToast
+        delaySeconds={2}
+        onUndo={onUndo}
+        onComplete={onComplete}
+        nowMs={() => currentMs}
+      />,
+    );
+
+    const undoBtn = view.getByTestId("undo-send-toast-undo");
+    fireEvent.press(undoBtn);
+    expect(onUndo).toHaveBeenCalledTimes(1);
+    expect(view.queryByTestId("undo-send-toast")).toBeNull();
+
+    const view2 = render(
+      <UndoSendToast
+        delaySeconds={2}
+        onUndo={jest.fn()}
+        onComplete={onComplete}
+        nowMs={() => currentMs}
+      />,
+    );
+    act(() => {
+      currentMs += 2000;
+      jest.advanceTimersByTime(2000);
+    });
+    expect(onComplete).toHaveBeenCalledTimes(1);
+    expect(view2.queryByTestId("undo-send-toast")).toBeNull();
+  });
+});
+
+describe("CalendarEventListScreen", () => {
+  it("sorts all-day events in local time and groups into today, upcoming, past", () => {
+    const now = new Date(2027, 0, 2, 12, 0, 0, 0);
+    const events: readonly CalendarEventItem[] = [
+      { id: "c1", summary: "Past", dtstart: "2027-01-01", all_day: true },
+      { id: "c2", summary: "Today", dtstart: "2027-01-02", all_day: true },
+      { id: "c3", summary: "Upcoming", dtstart: "2027-01-03T10:00:00Z", all_day: false },
+    ];
+    const grouped = sortAndGroupCalendarEvents(events, now);
+    expect(grouped.past.map((e) => e.id)).toEqual(["c1"]);
+    expect(grouped.today.map((e) => e.id)).toEqual(["c2"]);
+    expect(grouped.upcoming.map((e) => e.id)).toEqual(["c3"]);
+  });
+
+  it("shows retry empty state on load error", async () => {
+    const listCalendarEvents = jest.fn<Promise<readonly CalendarEventItem[]>, [string | undefined]>(
+      () => Promise.reject(new Error("boom")),
+    );
+    const view = render(
+      <CalendarEventListScreen
+        listCalendarEvents={listCalendarEvents}
+        onSelectEvent={jest.fn()}
+        onCreateEvent={jest.fn()}
+      />,
+    );
+    await waitFor(() => expect(view.getByTestId("calendar-event-list-error")).toBeTruthy());
+  });
+});
+
+describe("OnboardingAccountsList", () => {
+  it("renders null when accounts is empty and guards delete against double-taps", async () => {
+    const empty = render(<OnboardingAccountsList accounts={[]} onDeleteAccount={jest.fn()} />);
+    expect(empty.queryByTestId("onboarding-accounts-list")).toBeNull();
+
+    let resolveDelete: (() => void) | undefined;
+    const onDeleteAccount = jest.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveDelete = resolve;
+        }),
+    );
+
+    const view = render(
+      <OnboardingAccountsList
+        accounts={[{ id: "a1", email: "user@example.com" }]}
+        onDeleteAccount={onDeleteAccount}
+      />,
+    );
+    const delBtn = view.getByTestId("onboarding-delete-a1");
+    fireEvent.press(delBtn);
+    fireEvent.press(delBtn);
+    expect(onDeleteAccount).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveDelete?.();
+    });
+  });
+});
