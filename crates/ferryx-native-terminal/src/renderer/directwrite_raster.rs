@@ -788,8 +788,11 @@ pub fn rasterize_to_alpha_buffer(
     }
 }
 
-/// Measures real monospace cell advance (`'M'`) and line height (`tmAscent + tmDescent`) in
-/// physical pixels for the first installed face in `family_stack` at `font_size` pixels.
+/// Measures real monospace cell advance (`'M'`) and line height (`tmHeight + tmExternalLeading`)
+/// in physical pixels for the first installed **requested** family in `family_stack` at
+/// `font_size` pixels. Never falls through to proportional CJK fallback faces (e.g. `Malgun
+/// Gothic`) for primary grid pitch, and measures the exact `font_size` HFONT used by rasterization
+/// so hinted cell height matches what `TextOutW` draws.
 pub fn measure_cell_metrics(family_stack: &str, font_size: f32) -> Option<(f32, f32)> {
     if !font_size.is_finite() || font_size <= 0.0 {
         return None;
@@ -798,16 +801,30 @@ pub fn measure_cell_metrics(family_stack: &str, font_size: f32) -> Option<(f32, 
     let Ok(mut guard) = cache.lock() else {
         return None;
     };
-    let sample_px = (font_size * 4.0).round().clamp(16.0, 256.0);
-    let scale = font_size / sample_px;
     let probe: [u16; 1] = ['M' as u16];
+    let mut requested: Vec<&str> = Vec::new();
+    for candidate in family_stack.split(',') {
+        let cleaned = clean_family_name(candidate);
+        if cleaned.is_empty() {
+            continue;
+        }
+        if cleaned.eq_ignore_ascii_case("monospace") {
+            for mono in ["Consolas", "Cascadia Mono"] {
+                if !requested.iter().any(|s| s.eq_ignore_ascii_case(mono)) {
+                    requested.push(mono);
+                }
+            }
+        } else if !requested.iter().any(|s| s.eq_ignore_ascii_case(cleaned)) {
+            requested.push(cleaned);
+        }
+    }
     // SAFETY: `guard` serializes all GDI calls on `guard.dc` and restores `old_font`.
     unsafe {
-        for resolved_family in candidate_families(family_stack) {
+        for resolved_family in requested {
             if !guard.family_exists_cached(resolved_family) {
                 continue;
             }
-            let Some(font) = guard.get_or_create_font(resolved_family, sample_px, false, false)
+            let Some(font) = guard.get_or_create_font(resolved_family, font_size, false, false)
             else {
                 continue;
             };
@@ -820,12 +837,13 @@ pub fn measure_cell_metrics(family_stack: &str, font_size: f32) -> Option<(f32, 
             if !got_tm || !got_ext || sz.cx <= 0 {
                 continue;
             }
-            let line_px = (tm.tmAscent + tm.tmDescent).max(tm.tmHeight);
+            let line_px = (tm.tmAscent + tm.tmDescent + tm.tmExternalLeading.max(0))
+                .max(tm.tmHeight + tm.tmExternalLeading.max(0));
             if line_px <= 0 {
                 continue;
             }
-            let advance_px = (sz.cx as f32) * scale;
-            let line_height_px = (line_px as f32) * scale;
+            let advance_px = sz.cx as f32;
+            let line_height_px = line_px as f32;
             if advance_px.is_finite()
                 && advance_px > 0.0
                 && line_height_px.is_finite()
