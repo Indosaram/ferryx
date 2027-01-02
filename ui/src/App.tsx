@@ -3876,7 +3876,7 @@ function WorkspaceApp({
             captured.remoteGeneration ?? 0,
             typeof current.remoteGeneration === "number" ? current.remoteGeneration : 0,
           );
-          if (isDoubtfulPairedConnected(currentGeneration, highWater, current) || (sawRefusal && currentGeneration <= highWater)) {
+          if (sawRefusal || isDoubtfulPairedConnected(currentGeneration, highWater, current)) {
             if (verifyingConnected) return;
             const confirm = (attempt: number) => {
               const seqAtAsk = statusSeq;

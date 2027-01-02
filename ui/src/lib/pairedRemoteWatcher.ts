@@ -408,7 +408,7 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
           continue;
         }
         // A stale RESTORE_WORKSPACE snapshot may write "connected" over a refused/disconnected pane.
-        if (session.remoteConnectionState === "connected" && !session.recoveryState) {
+        if (session.remoteConnectionState === "connected" && !session.recoveryState && !retryDoubt.has(proxy)) {
           const reported = lastReport.get(proxy);
           const highWater = maxObservedGeneration.get(proxy) ?? 0;
           const gen = typeof session.remoteGeneration === "number" ? session.remoteGeneration : 0;
@@ -550,6 +550,8 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
               ...opts,
               attempt: attempt + 1,
             });
+          } else {
+            retryDoubt.add(backendSessionId);
           }
           return;
         }
@@ -565,6 +567,8 @@ export function startPairedRemoteWatcher(options: PairedRemoteWatcherOptions): (
             opts.candidateGeneration >= (opts.highWater ?? 0)
           ) {
             applyConnected(workspaceId, sessionId, backendSessionId, opts.candidateGeneration, opts.owner ?? null);
+          } else {
+            retryDoubt.add(backendSessionId);
           }
           return;
         }
