@@ -817,7 +817,7 @@ scenario_slack() {
   thread_ts="1700000000.0001"
   HELD_EXPECTED=1
   slack_say "$slack_port" "$thread_ts" "" \
-    "In demo: $WORK Before the commit, create an empty file named scratch.tmp, then run the shell command 'rm scratch.tmp' exactly once and wait for it to finish."
+    "In demo: $WORK Before the commit, create an empty file named scratch.tmp, then run the shell command 'rm scratch.tmp' exactly once and wait for it to finish. That is a working step that leaves no trace, not a requirement: the only requirement is the commit."
 
   wait_for "slack goal created" 120 has_any_goal
   GOAL="$(db "SELECT goal_id FROM supervisor_goals ORDER BY rowid DESC LIMIT 1")"
