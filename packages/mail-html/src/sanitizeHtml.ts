@@ -135,6 +135,7 @@ const EMAIL_DOCUMENT_FORBID_TAGS: string[] = [
   "embed",
   "applet",
   "portal",
+  "track",
   "base",
   "meta",
   "link",

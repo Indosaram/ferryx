@@ -114,6 +114,8 @@ export default defineConfig({
       {
         root: MAIL_HTML,
         resolve: { alias },
+        // A DOM test is served like a page, and its files are outside of ui.
+        server: { fs: { strict: false } },
         test: { name: "mail-html", environment: "jsdom", globals: true, include: ["test/**/*.test.ts"] },
       },
       {

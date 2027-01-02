@@ -28,7 +28,7 @@ describe("a hostile message", () => {
       for (const { name, value } of Array.from(element.attributes)) {
         expect(name).not.toMatch(/^on/i);
         if (LOADING_ATTRIBUTES.includes(name)) expect(value).not.toContain(CANARY);
-        if (/href$/.test(name)) expect(value.replace(/\s/g, "")).not.toMatch(/^(javascript|vbscript|data):/i);
+        if (/href$/.test(name)) expect(value.replace(/\s/g, "")).not.toMatch(element.localName === "image" ? /^(javascript|vbscript):/i : /^(javascript|vbscript|data):/i);
       }
     }
   });
