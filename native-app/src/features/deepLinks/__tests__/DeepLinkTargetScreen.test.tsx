@@ -1,5 +1,9 @@
-import { act, fireEvent, render } from "@testing-library/react-native";
+import { act, fireEvent, render, screen } from "@testing-library/react-native";
+import type { ReactElement } from "react";
 import * as ReactNative from "react-native";
+import { SafeAreaProvider } from "react-native-safe-area-context";
+
+import { createMemoryThemeStorage, ThemeProvider } from "../../../ui";
 
 import {
   classifyMarkdownHref,
@@ -11,6 +15,26 @@ import { DeepLinkTargetScreen } from "../DeepLinkTargetScreen";
 import type { DeepLinkCardItem, DeepLinkDeps, DeepLinkTargetScreenProps } from "../types";
 
 const ORIGIN = "https://app.example.test";
+
+const SAFE_AREA_METRICS = {
+  frame: { x: 0, y: 0, width: 390, height: 844 },
+  insets: { top: 0, left: 0, right: 0, bottom: 0 },
+};
+
+/** Renders the screen inside the app's providers and lets a list draw its rows. */
+async function open(element: ReactElement) {
+  const view = await render(
+    <SafeAreaProvider initialMetrics={SAFE_AREA_METRICS}>
+      <ThemeProvider storage={createMemoryThemeStorage()}>{element}</ThemeProvider>
+    </SafeAreaProvider>,
+  );
+  const list = screen.queryByTestId("deep-link-list");
+  if (list) await fireEvent(list, "layout", { nativeEvent: { layout: { x: 0, y: 0, width: 390, height: 700 } } });
+  return view;
+}
+
+/** Rows inside a list are not laid out here, so the library's own press ignores them. */
+const press = (testID: string) => fireEvent(screen.getByTestId(testID), "click", {});
 
 function makeDeps(overrides: Partial<DeepLinkDeps> = {}): DeepLinkDeps {
   return {
@@ -137,7 +161,7 @@ describe("DeepLinkTargetScreen", () => {
   });
 
   it("renders loading state with accessible progressbar label", async () => {
-    const { getByLabelText } = await render(
+    const { getByLabelText } = await open(
       <DeepLinkTargetScreen {...makeProps({ status: "loading", cards: [] })} />,
     );
     expect(getByLabelText("Loading decisions")).toBeTruthy();
@@ -145,7 +169,7 @@ describe("DeepLinkTargetScreen", () => {
 
   it("renders empty state and calls retry on action press", async () => {
     const onRetry = jest.fn();
-    const { getByText, getByLabelText } = await render(
+    const { getByText, getByLabelText } = await open(
       <DeepLinkTargetScreen {...makeProps({ cards: [], onRetry })} />,
     );
     expect(getByText("No pending decisions")).toBeTruthy();
@@ -155,7 +179,7 @@ describe("DeepLinkTargetScreen", () => {
 
   it("renders error state with retry action", async () => {
     const onRetry = jest.fn();
-    const { getByText, getByLabelText } = await render(
+    const { getByText, getByLabelText } = await open(
       <DeepLinkTargetScreen
         {...makeProps({ status: "error", cards: [], errorMessage: "Sync failed.", onRetry })}
       />,
@@ -170,7 +194,7 @@ describe("DeepLinkTargetScreen", () => {
     const deps = makeDeps({
       getInitialUrl: () => `${ORIGIN}/?panel=decision&session=host-z:missing`,
     });
-    const { getByText } = await render(
+    const { getByText } = await open(
       <DeepLinkTargetScreen {...makeProps({ online: false, deps, onFocusExpired })} />,
     );
     expect(getByText(/You are offline/)).toBeTruthy();
@@ -187,7 +211,7 @@ describe("DeepLinkTargetScreen", () => {
       scale: 2,
       fontScale: 2.5,
     });
-    const { getByTestId } = await render(<DeepLinkTargetScreen {...makeProps()} />);
+    const { getByTestId } = await open(<DeepLinkTargetScreen {...makeProps()} />);
     expect(getByTestId("session-row-host-a:sess-1")).toBeTruthy();
   });
 
@@ -197,7 +221,7 @@ describe("DeepLinkTargetScreen", () => {
       captureMailLink: (url) => url.includes("mail-token"),
       getInitialUrl: () => `${ORIGIN}/?panel=decision&session=host-b:sess-2`,
     });
-    const { getByTestId } = await render(
+    const { getByTestId } = await open(
       <DeepLinkTargetScreen {...makeProps({ deps, onNavigatePanel })} />,
     );
     expect(getByTestId("session-row-host-b:sess-2")).toBeTruthy();
@@ -205,7 +229,7 @@ describe("DeepLinkTargetScreen", () => {
 
   it("disables file link when onOpenFile is absent and blocks unsafe schemes", async () => {
     const onOpenExternal = jest.fn();
-    const { getByTestId } = await render(
+    const { getByTestId } = await open(
       <DeepLinkTargetScreen
         {...makeProps({
           markdownLinks: [
@@ -217,9 +241,9 @@ describe("DeepLinkTargetScreen", () => {
         })}
       />,
     );
-    expect(getByTestId("markdown-file-link-f1").props.accessibilityState?.disabled).toBe(true);
-    expect(getByTestId("markdown-blocked-link-b1").props.accessibilityState?.disabled).toBe(true);
-    await fireEvent.press(getByTestId("markdown-external-link-e1"));
+    expect(getByTestId("markdown-file-link-f1")).toBeDisabled();
+    expect(getByTestId("markdown-blocked-link-b1")).toBeDisabled();
+    await press("markdown-external-link-e1");
     expect(onOpenExternal).toHaveBeenCalledWith("https://example.com");
   });
 });
