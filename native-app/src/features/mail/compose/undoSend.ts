@@ -212,6 +212,9 @@ export interface IdempotentSendQueue<TPayload> {
   dispose(): void;
 }
 
+const RETRY_BASE_MS = 1_000;
+const RETRY_MAX_MS = 30_000;
+
 const DEFAULT_PERMANENT_CODES: ReadonlySet<string> = new Set([
   "MAIL_AUTH_REQUIRED",
   "MAIL_OWNER_ONLY",
@@ -229,10 +232,28 @@ export function createIdempotentSendQueue<TPayload>(
   let items: QueuedSendItem<TPayload>[] = [];
   let flushing = false;
   let flushPromise: Promise<void> | null = null;
+  let cancelRetry: (() => void) | null = null;
   let disposed = false;
 
   const notify = () => {
     for (const listener of [...listeners]) listener();
+  };
+
+  const stopRetry = () => {
+    if (cancelRetry !== null) {
+      cancelRetry();
+      cancelRetry = null;
+    }
+  };
+
+  const scheduleRetry = (attempts: number) => {
+    stopRetry();
+    if (disposed || !ports.network.isOnline()) return;
+    const delay = Math.min(RETRY_BASE_MS * 2 ** Math.max(0, attempts - 1), RETRY_MAX_MS);
+    cancelRetry = ports.clock.after(delay, () => {
+      cancelRetry = null;
+      void flush();
+    });
   };
 
   const updateItem = (
@@ -245,17 +266,20 @@ export function createIdempotentSendQueue<TPayload>(
 
   const runFlush = async (): Promise<void> => {
     if (disposed || !ports.network.isOnline()) return;
+    stopRetry();
     flushing = true;
     notify();
+    let retryAttempts: number | null = null;
     try {
       while (!disposed && ports.network.isOnline()) {
         const next = items.find((item) => item.status === "queued");
         if (!next) break;
 
+        const attemptCount = next.attempts + 1;
         updateItem(next.idempotencyKey, (item) => ({
           ...item,
           status: "sending",
-          attempts: item.attempts + 1,
+          attempts: attemptCount,
         }));
 
         try {
@@ -281,6 +305,7 @@ export function createIdempotentSendQueue<TPayload>(
               status: "queued",
               lastErrorCode: code,
             }));
+            retryAttempts = attemptCount;
             break;
           }
         }
@@ -289,6 +314,9 @@ export function createIdempotentSendQueue<TPayload>(
       flushing = false;
       flushPromise = null;
       notify();
+      if (retryAttempts !== null && !disposed && ports.network.isOnline()) {
+        scheduleRetry(retryAttempts);
+      }
     }
   };
 
@@ -301,7 +329,11 @@ export function createIdempotentSendQueue<TPayload>(
   };
 
   const stopNetwork = ports.network.subscribe((online) => {
-    if (online && !disposed) {
+    if (!online) {
+      stopRetry();
+      return;
+    }
+    if (!disposed) {
       void flush();
     }
   });
@@ -348,7 +380,13 @@ export function createIdempotentSendQueue<TPayload>(
 
     retry(idempotencyKey) {
       const target = items.find((item) => item.idempotencyKey === idempotencyKey);
-      if (!target || target.status !== "failed") return false;
+      if (
+        !target ||
+        (target.status !== "failed" && !(target.status === "queued" && target.lastErrorCode !== null))
+      ) {
+        return false;
+      }
+      stopRetry();
       updateItem(idempotencyKey, (item) => ({
         ...item,
         status: "queued",
@@ -364,6 +402,7 @@ export function createIdempotentSendQueue<TPayload>(
 
     dispose() {
       disposed = true;
+      stopRetry();
       stopNetwork();
       listeners.clear();
     },

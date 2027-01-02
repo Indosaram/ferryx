@@ -88,6 +88,8 @@ export function RecipientAutocomplete({
   const blurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const selectingSuggestionRef = useRef(false);
   const isComposingRef = useRef(false);
+  const inputValueRef = useRef(inputValue);
+  inputValueRef.current = inputValue;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -231,6 +233,7 @@ export function RecipientAutocomplete({
       const parsed = parseRecipients(trimmed);
       appendRecipients(parsed.length > 0 ? parsed : [trimmed]);
       requestIdRef.current += 1;
+      inputValueRef.current = "";
       setInputValue("");
       setSuggestions([]);
       setShowSuggestions(false);
@@ -240,9 +243,17 @@ export function RecipientAutocomplete({
     [appendRecipients, parseRecipients],
   );
 
+  const commitRawInputRef = useRef(commitRawInput);
+  commitRawInputRef.current = commitRawInput;
+
   const selectSuggestion = useCallback(
     (item: SuggestionItem) => {
+      if (blurTimerRef.current !== null) {
+        clearTimeout(blurTimerRef.current);
+        blurTimerRef.current = null;
+      }
       selectingSuggestionRef.current = false;
+      inputValueRef.current = "";
       requestIdRef.current += 1;
       if (item.kind === "group") {
         appendRecipients(item.data.member_emails);
@@ -322,15 +333,17 @@ export function RecipientAutocomplete({
       clearTimeout(blurTimerRef.current);
     }
     blurTimerRef.current = setTimeout(() => {
+      blurTimerRef.current = null;
       if (!mountedRef.current) return;
-      if (!selectingSuggestionRef.current && inputValue.trim().length > 0) {
-        commitRawInput(inputValue);
+      const latestInput = inputValueRef.current;
+      if (!selectingSuggestionRef.current && latestInput.trim().length > 0) {
+        commitRawInputRef.current(latestInput);
       }
       selectingSuggestionRef.current = false;
       setShowSuggestions(false);
       setActiveIndex(-1);
     }, 150);
-  }, [commitRawInput, inputValue]);
+  }, []);
 
   const handleFocus = useCallback(() => {
     if (blurTimerRef.current !== null) {

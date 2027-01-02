@@ -476,14 +476,22 @@ export function createDraftCoordinator(options: DraftCoordinatorOptions): DraftC
     while (!disposed && online && queue.length > 0) {
       const head = queue[0];
       if (!head) break;
+      const mySeq = head.kind === "saveDraft" ? ++saveSeq : saveSeq;
 
       try {
         if (head.kind === "saveDraft") {
           const raw = await options.transport.saveDraft({ ...head.payload, draftId });
           if (disposed) break;
+          queue = queue.filter((op) => op !== head);
+          if (isSendLocked() || mySeq !== saveSeq) {
+            // A newer save is on its way, but the next one must write to this draft instead of starting another.
+            const stored = parseSaveDraftAnswer(raw);
+            if (draftId === null && stored.ok) draftId = stored.value.draftId;
+            emit();
+            continue;
+          }
           const parsed = parseSaveDraftAnswer(raw);
           if (!parsed.ok) {
-            queue = queue.slice(1);
             status = "error";
             error = parsed.error;
             emit();
@@ -491,7 +499,6 @@ export function createDraftCoordinator(options: DraftCoordinatorOptions): DraftC
           }
           draftId = parsed.value.draftId;
           lastSavedAtMs = parsed.value.updatedAtMs ?? options.clock.now();
-          queue = queue.slice(1);
           if (status === "queued_save") {
             status = "saved";
             error = null;
@@ -502,7 +509,7 @@ export function createDraftCoordinator(options: DraftCoordinatorOptions): DraftC
           if (disposed) break;
           const parsed = parseSendMailAnswer(raw);
           if (!parsed.ok) {
-            queue = queue.slice(1);
+            queue = queue.filter((op) => op !== head);
             status = "error";
             error = parsed.error;
             emit();
@@ -511,16 +518,21 @@ export function createDraftCoordinator(options: DraftCoordinatorOptions): DraftC
           sentMessageId = parsed.value.messageId;
           status = "sent";
           error = null;
-          queue = queue.slice(1);
+          queue = queue.filter((op) => op !== head);
           emit();
         }
       } catch (err: unknown) {
         if (disposed) break;
+        if (head.kind === "saveDraft" && (isSendLocked() || mySeq !== saveSeq)) {
+          queue = queue.filter((op) => op !== head);
+          emit();
+          continue;
+        }
         const normalized = normalizeMailError(err, head.kind === "sendMail" ? "MAIL_SEND_FAILED" : "DRAFT_SAVE_FAILED");
         const nextAttempts = head.attempts + 1;
         if (isRetryableTransportError(normalized) && nextAttempts < maxAttempts) {
           const updated: QueuedComposeOp = { ...head, attempts: nextAttempts };
-          queue = [updated, ...queue.slice(1)];
+          queue = queue.map((op) => (op === head ? updated : op));
           error = normalized;
           draining = false;
           emit();
@@ -528,7 +540,7 @@ export function createDraftCoordinator(options: DraftCoordinatorOptions): DraftC
           return;
         }
         // Permanent failure or retry budget exhausted.
-        queue = queue.slice(1);
+        queue = queue.filter((op) => op !== head);
         status = "error";
         error = normalized;
         emit();

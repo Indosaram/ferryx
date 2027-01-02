@@ -6,9 +6,22 @@ export const RECIPIENT_MIN_QUERY_LENGTH = 2;
 export const RECIPIENT_SEARCH_DEBOUNCE_MS = 200;
 export const RECIPIENT_CONTACT_SEARCH_LIMIT = 5;
 
-// CHECK: Contract regex `/^[^\s@]+@[^\s@]+\.[^\s@]+$/` is permissive (allows consecutive dots);
-// kept verbatim per contract, verify whether stricter RFC 5322 validation is desired.
-export const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+export const EMAIL_RE = /^[^\s@]+@(?:[^\s@.]+\.)+[^\s@.]{2,}$/;
+
+export function isAllowedLinkHref(href: string): boolean {
+  const trimmed = href.trim();
+  if (trimmed.length === 0 || /[\u0000-\u001F\u007F]/.test(trimmed)) {
+    return false;
+  }
+  return /^(?:https?:\/\/\S+|mailto:[^\s@]+@[^\s@]+)$/i.test(trimmed);
+}
+
+export function isAllowedInlineImageSrc(src: string): boolean {
+  const trimmed = src.trim();
+  return /^data:image\/(?:png|jpe?g|gif|webp|bmp|avif);base64,[A-Za-z0-9+/]+={0,2}$/i.test(
+    trimmed,
+  );
+}
 
 export type RichTextFormatKey =
   | "bold"
@@ -47,7 +60,7 @@ export type RichTextEditorCommands = {
   readonly unsetLink: () => void;
   readonly insertImage: (params: { readonly src: string; readonly alt: string }) => void;
   readonly focusEnd: () => void;
-  readonly getHtml: () => string;
+  readonly getHtml: () => Promise<string>;
   readonly setHtml: (html: string) => void;
 };
 
@@ -184,13 +197,14 @@ export type RichTextComposerProps = {
   readonly content: string;
   readonly onChange: (html: string) => void;
   readonly onPendingEdit?: () => void;
-  readonly flushRef?: MutableRefObject<(() => RichTextEditorFlushResult) | null>;
+  readonly flushRef?: MutableRefObject<(() => Promise<RichTextEditorFlushResult>) | null>;
   readonly debounceMs?: number;
   readonly autoFocus?: boolean;
   readonly mobile?: boolean;
   readonly placeholder?: string;
   readonly editable?: boolean;
   readonly isOffline?: boolean;
+  readonly sanitizeEmailHtml: SanitizeEmailHtmlFn;
   readonly EditorSurface: ComponentType<RichTextEditorSurfaceProps>;
   readonly pickInlineImage: InlineImagePicker;
   readonly onImageTooLarge?: () => void;
@@ -210,7 +224,7 @@ export type MailComposeScreenProps = {
   readonly bodyHtml: string;
   readonly onBodyHtmlChange: (html: string) => void;
   readonly onPendingEdit?: () => void;
-  readonly flushRef?: MutableRefObject<(() => RichTextEditorFlushResult) | null>;
+  readonly flushRef?: MutableRefObject<(() => Promise<RichTextEditorFlushResult>) | null>;
   /**
    * Optional boundary callback to let a parent persist a draft after flushing.
    * CHECK: Section 2 (Drafts) and Section 1 compose shell (subject, from, send, attachments)
@@ -220,6 +234,7 @@ export type MailComposeScreenProps = {
   readonly hasUnsavedEdits?: boolean;
   readonly autoFocusBody?: boolean;
   readonly mobile?: boolean;
+  readonly sanitizeEmailHtml: SanitizeEmailHtmlFn;
   readonly parseRecipients: ParseRecipientsFn;
   readonly searchApi: RecipientSearchApi;
   readonly EditorSurface: ComponentType<RichTextEditorSurfaceProps>;

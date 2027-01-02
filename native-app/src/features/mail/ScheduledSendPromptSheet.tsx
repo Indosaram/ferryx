@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { StyleSheet, Text, View } from "react-native";
 
 import { Button } from "../../ui/Button";
@@ -73,7 +73,7 @@ export function ScheduledSendPromptSheet({
 }: ScheduledSendPromptSheetProps) {
   const nowFn = deps.now ?? Date.now;
   const [busyAction, setBusyAction] = useState<PromptBusyAction>(null);
-  const [pickingTime, setPickingTime] = useState(false);
+  const [rescheduleId, setRescheduleId] = useState<string | null>(null);
   const busyRef = useRef(false);
 
   const dismissedSet = new Set(dismissedIds);
@@ -86,7 +86,14 @@ export function ScheduledSendPromptSheet({
   });
 
   const current = (tappedId ? due.find((item) => item.id === tappedId) : undefined) ?? due[0] ?? null;
+  const rescheduleTarget = rescheduleId ? (due.find((item) => item.id === rescheduleId) ?? null) : null;
   const canHandOff = Boolean(current && computer && eligibleAccountIds.has(current.account_id));
+
+  useEffect(() => {
+    if (rescheduleId !== null && !rescheduleTarget) {
+      setRescheduleId(null);
+    }
+  }, [rescheduleId, rescheduleTarget]);
 
   const runAction = async (action: Exclude<PromptBusyAction, null>, work: () => Promise<void>) => {
     if (busyRef.current) return;
@@ -110,21 +117,21 @@ export function ScheduledSendPromptSheet({
     }
   };
 
-  if (pickingTime && current) {
+  if (rescheduleTarget) {
     return (
       <SchedulePickerSheet
         notice="Phone-scheduled emails ask for confirmation when they are due."
         offline={offline}
         onSelectTime={(scheduledAtIso) =>
           runAction("reschedule", async () => {
-            const answer = await onReschedule(current.id, scheduledAtIso);
+            const answer = await onReschedule(rescheduleTarget.id, scheduledAtIso);
             if (!answer.changed) {
               onNotify("warning", "Too late — this message was already processed.");
             }
-            setPickingTime(false);
+            setRescheduleId(null);
           })
         }
-        onClose={() => setPickingTime(false)}
+        onClose={() => setRescheduleId(null)}
         onNotify={onNotify}
         deps={deps}
       />
@@ -237,7 +244,7 @@ export function ScheduledSendPromptSheet({
                 wide
                 label="Change time"
                 disabled={busyAction !== null || offline}
-                onPress={() => setPickingTime(true)}
+                onPress={() => setRescheduleId(current.id)}
               />
 
               <Button

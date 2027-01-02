@@ -73,6 +73,8 @@ export function AttachmentsSheet({
     };
   }, []);
 
+  if (!isOpen) return null;
+
   const maxFileSize = Math.min(providerSizeLimitBytes ?? MAX_FILE_SIZE, MAX_FILE_SIZE);
   const maxTotalSize = Math.min(providerSizeLimitBytes ?? MAX_TOTAL_SIZE, MAX_TOTAL_SIZE);
   const maxTotalMb = Math.floor(maxTotalSize / (1024 * 1024));

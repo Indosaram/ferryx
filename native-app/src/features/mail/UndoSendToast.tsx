@@ -32,6 +32,8 @@ export function UndoSendToast({
   deps,
 }: UndoSendToastProps) {
   const nowFn = deps.now ?? Date.now;
+  const nowFnRef = useRef(nowFn);
+  nowFnRef.current = nowFn;
   const { fontScale } = useWindowDimensions();
   const largeText = fontScale >= deps.tokens.largeTextScale;
 
@@ -42,7 +44,7 @@ export function UndoSendToast({
 
   const [cancelled, setCancelled] = useState(false);
   const safeDelay = Number.isFinite(delaySeconds) && delaySeconds > 0 ? Math.ceil(delaySeconds) : 0;
-  const deadlineRef = useRef<number>(nowFn() + safeDelay * 1000);
+  const deadlineRef = useRef<number>(nowFnRef.current() + safeDelay * 1000);
   const [remaining, setRemaining] = useState<number>(safeDelay);
 
   // Reset deadline cleanly whenever delaySeconds changes (fixes Section 8 defect).
@@ -55,12 +57,12 @@ export function UndoSendToast({
       return;
     }
 
-    deadlineRef.current = nowFn() + safeDelay * 1000;
+    deadlineRef.current = nowFnRef.current() + safeDelay * 1000;
     setRemaining(safeDelay);
 
     const syncRemaining = () => {
       if (cancelledRef.current || completedRef.current) return;
-      const msLeft = Math.max(0, deadlineRef.current - nowFn());
+      const msLeft = Math.max(0, deadlineRef.current - nowFnRef.current());
       const secsLeft = Math.ceil(msLeft / 1000);
       setRemaining(secsLeft);
       if (secsLeft <= 0) {
@@ -78,7 +80,7 @@ export function UndoSendToast({
       clearInterval(interval);
       appStateSub.remove();
     };
-  }, [safeDelay, nowFn]);
+  }, [safeDelay]);
 
   const handleUndo = () => {
     // Synchronous guard prevents double-tap calling onUndo twice (fixes Section 8 defect).

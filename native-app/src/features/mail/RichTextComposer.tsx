@@ -27,6 +27,8 @@ const EMPTY_FORMATS: RichTextActiveFormats = {
 };
 
 const ALLOWED_LINK_SCHEMES = new Set(["https:", "http:", "mailto:"]);
+const UNSAFE_URL_CHARS_RE = /[\u0000-\u001f\u007f\s"'<>]/;
+const RASTER_IMAGE_DATA_URL_RE = /^data:image\/(?!svg\+xml\b)[a-z0-9.+-]+;base64,/i;
 
 export type LinkValidationResult =
   | { readonly ok: true; readonly href: string }
@@ -49,6 +51,23 @@ export function validateLinkUrl(raw: string): LinkValidationResult {
   const scheme = rawScheme.toLowerCase();
   if (!ALLOWED_LINK_SCHEMES.has(scheme)) {
     return { ok: false, message: "Only https://, http://, and mailto: links are allowed." };
+  }
+  if (UNSAFE_URL_CHARS_RE.test(trimmed)) {
+    return { ok: false, message: "Enter a valid URL." };
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (!ALLOWED_LINK_SCHEMES.has(parsed.protocol)) {
+      return { ok: false, message: "Only https://, http://, and mailto: links are allowed." };
+    }
+    if ((parsed.protocol === "https:" || parsed.protocol === "http:") && !parsed.hostname) {
+      return { ok: false, message: "Enter a valid URL." };
+    }
+    if (parsed.protocol === "mailto:" && !parsed.pathname.trim()) {
+      return { ok: false, message: "Enter a valid URL." };
+    }
+  } catch {
+    return { ok: false, message: "Enter a valid URL." };
   }
   return { ok: true, href: trimmed };
 }
@@ -213,6 +232,9 @@ export function RichTextComposer({
   const handleReady = useCallback(
     (commands: RichTextEditorCommands) => {
       commandsRef.current = commands;
+      if (pendingHtmlRef.current !== commands.getHtml()) {
+        commands.setHtml(pendingHtmlRef.current);
+      }
       if (autoFocus && editable) {
         commands.focusEnd();
       }
@@ -257,6 +279,10 @@ export function RichTextComposer({
       if (asset.sizeBytes > INLINE_IMAGE_MAX_BYTES) {
         setEditorError("Image is too large. Choose an image under 2 MB.");
         onImageTooLarge?.();
+        return;
+      }
+      if (!RASTER_IMAGE_DATA_URL_RE.test(asset.dataUrl.trim())) {
+        setEditorError("Only raster image files can be inserted.");
         return;
       }
       const alt = asset.fileName.replace(/\.[^.]+$/, "");

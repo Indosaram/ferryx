@@ -101,23 +101,20 @@ export interface SignatureExternalDeps {
 /* -------------------------------------------------------------------------- */
 
 export interface ComposeAttachment {
+  readonly id: string;
   readonly filename: string;
   readonly mime_type: string;
-  /**
-   * Base64-encoded file payload (without data-URL prefix).
-   * CHECK: Contract Section 4 stores full base64 strings in JS memory; on
-   * native mobile, 25–50 MiB base64 payloads can trigger OOM. Verify whether
-   * native should pass file URIs instead.
-   */
-  readonly data: string;
+  /** Local file URI streamed/read from disk on upload rather than held in JS memory. */
+  readonly uri: string;
+  readonly size: number;
 }
 
 export interface IncomingAttachmentFile {
   readonly name: string;
   readonly size: number;
   readonly mimeType?: string;
-  /** Reads the picked file into raw base64 (without data-URL prefix). */
-  readonly readBase64: () => Promise<string>;
+  /** Local file URI returned by the native picker; stream from disk on upload. */
+  readonly uri: string;
 }
 
 export interface AttachmentsSheetProps {
@@ -129,7 +126,7 @@ export interface AttachmentsSheetProps {
   readonly providerSizeLimitBytes?: number;
   readonly onPickFiles: () => Promise<readonly IncomingAttachmentFile[]>;
   readonly onAddAttachments: (added: readonly ComposeAttachment[]) => void;
-  readonly onRemoveAttachment: (index: number) => void;
+  readonly onRemoveAttachment: (id: string) => void;
   readonly onClearAttachments: () => void;
   readonly onOpenAttachment: (attachment: ComposeAttachment) => Promise<void> | void;
   readonly onRetry?: () => void;
@@ -146,7 +143,7 @@ export interface UndoSendToastProps {
   readonly delaySeconds: number;
   readonly offsetIndex?: number;
   readonly offline: boolean;
-  readonly onUndo: () => void;
+  readonly onUndo: () => Promise<{ readonly ok: boolean; readonly error?: string }> | void;
   readonly onComplete: () => void;
   readonly deps: BaseExternalDeps;
 }
