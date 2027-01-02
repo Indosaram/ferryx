@@ -103,6 +103,7 @@ class ResizeObserverStub implements ResizeObserver {
 
 Object.defineProperty(globalThis, "ResizeObserver", {
   configurable: true,
+  writable: true,
   value: ResizeObserverStub,
 });
 
