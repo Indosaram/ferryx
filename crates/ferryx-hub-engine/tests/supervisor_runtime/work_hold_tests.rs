@@ -2,17 +2,15 @@
 //! reaches the worker or the owner.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use ferryx_hub_engine::lanes::pause::pause;
-use ferryx_hub_engine::lanes::settle_driver::DueDriver;
 use ferryx_hub_supervisor::supervisor::completion::{hold_publish, CompletionDriver, Verification};
 use ferryx_hub_supervisor::supervisor::settlement::{
     complete_claim, reject_claim, ClaimClose, Claimed,
 };
 use ferryx_hub_supervisor::supervisor::wakes::{StateHandler, WakeScheduler};
 use ferryx_hub_supervisor::supervisor::{
-    goal_of, wakes::add_dependency, SupervisorRuntime, WaitTarget,
+    goal_of, wakes::add_dependency, watchdog, SupervisorRuntime, WaitTarget,
 };
 use ferryx_hub_work::{BlockKind, Command, Phase};
 use sqlx::SqlitePool;
@@ -76,18 +74,9 @@ async fn a_held_claim_does_not_stop_another_lanes_settlement() {
     };
     apply(&pool, &rt, &held, pause).await;
 
-    let mut driver = DueDriver::new(pool.clone(), Arc::clone(&rt), None);
-    driver.clock = Arc::new(|| chrono::Utc::now() + chrono::Duration::minutes(10));
-    let settled = Arc::clone(&driver.settled);
-    let wake = rt.due_signal();
-    let running = tokio::spawn(driver.run(Arc::clone(&wake)));
-    let next = || async {
-        tokio::time::timeout(Duration::from_secs(20), settled.notified())
-            .await
-            .expect("a settlement pass")
-    };
+    let later = (chrono::Utc::now() + chrono::Duration::minutes(10)).timestamp_millis();
 
-    next().await;
+    watchdog::pass(&pool, &rt, None, later).await.expect("pass");
     assert_eq!(load(&pool, &free).await.phase, Phase::Done);
     let waiting = load(&pool, &held).await;
     assert_eq!(waiting.phase, Phase::Checking);
@@ -101,10 +90,8 @@ async fn a_held_claim_does_not_stop_another_lanes_settlement() {
         revision: waiting.revision,
     };
     apply(&pool, &rt, &held, resume).await;
-    wake.notify_one();
-    next().await;
+    watchdog::pass(&pool, &rt, None, later).await.expect("pass");
     assert_eq!(load(&pool, &held).await.phase, Phase::Done);
-    running.abort();
 }
 
 #[tokio::test]
@@ -243,7 +230,7 @@ async fn an_old_finished_report_does_not_end_a_handed_over_run() {
     WakeScheduler::new(
         pool.clone(),
         Arc::clone(&rt),
-        Arc::new(StateHandler::new(pool.clone(), Arc::clone(&rt))),
+        Arc::new(StateHandler),
     )
     .tick(chrono::Utc::now())
     .await

@@ -9,7 +9,7 @@ use chrono::{DateTime, Duration, Utc};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use super::completion::{close_claims, git, COMPLETE, HOST};
+use super::completion::{close_claims, git, reports_of, COMPLETE, HOST};
 use super::finish::{commit, verify_after_review, PassingReviewer, Split};
 use ferryx_hub::agent_control::RecordingControl;
 use ferryx_hub::error::Result;
@@ -22,7 +22,6 @@ use ferryx_hub::supervisor::delivery_report::status_line;
 use ferryx_hub::supervisor::dispatcher::Dispatcher;
 use ferryx_hub::supervisor::goal_delivery::{self, DeliveryRecord, Mode, State};
 use ferryx_hub::supervisor::goal_of;
-use ferryx_hub::supervisor::goal_report::report_settled;
 use ferryx_hub::supervisor::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
 use ferryx_hub::supervisor::orchestration_view::{apply, view, OwnerChange};
 use ferryx_hub::supervisor::owner_commands;
@@ -849,6 +848,11 @@ async fn a_repair_goal_that_fails_for_good_needs_the_owner_and_retry_repairs_aga
         .await
         .unwrap();
     assert_eq!(messages.len(), 1, "{messages:?}");
+    assert_eq!(
+        reports_of(&split.pool, &repair_id).await,
+        Vec::<String>::new(),
+        "the delivery speaks for its repair"
+    );
 
     let failed = row(&split, &split.parent).await;
     assert_eq!(failed.state, State::NeedsOwner);
@@ -1355,10 +1359,8 @@ async fn the_final_report_says_merged_only_for_a_recorded_delivery() {
             let host = Arc::new(PassingReviewer::default());
             drive(&split, &mut driver(&split, &host), Utc::now()).await;
         }
-        assert!(report_settled(&split.pool, &split.rt, &split.parent)
-            .await
-            .unwrap());
-        let reports = told(&split, "goal-report:").await;
+        let reports = reports_of(&split.pool, &split.parent).await;
+        assert_eq!(reports.len(), 1, "{reports:?}");
         assert!(reports[0].contains("전달: "), "{}", reports[0]);
         assert_eq!(
             reports[0].contains("합쳤습니다"),

@@ -331,64 +331,74 @@ async fn run_states(pool: &SqlitePool, goal: &str) -> Vec<(String, String)> {
     .unwrap()
 }
 
-const NO_AGENT_NOTICES: &str =
-    "SELECT value FROM hub_meta WHERE key LIKE 'spend_notice:held-no-agent:%'";
-
-async fn no_agent_notices(pool: &SqlitePool) -> Vec<String> {
-    sqlx::query_scalar(NO_AGENT_NOTICES)
-        .fetch_all(pool)
-        .await
-        .unwrap()
+/// The open blocks of `goal` as `(kind, detail)`.
+async fn open_blocks(pool: &SqlitePool, goal: &str) -> Vec<(String, String)> {
+    sqlx::query_as(
+        "SELECT kind, ifnull(detail, '') FROM work_blocks
+          WHERE goal_id = ? AND closed_at_ms IS NULL ORDER BY block_id",
+    )
+    .bind(goal)
+    .fetch_all(pool)
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
-async fn no_available_harness_for_a_minute_tells_the_owner_once_for_all_waiting_goals() {
+async fn with_no_available_harness_the_goal_holds_one_capacity_block_until_it_is_claimed() {
     let mut f = fixture().await;
     f.host.signed_out.store(true, Ordering::SeqCst);
     let goal = admit(&f.pool, "m-1").await;
-    admit(&f.pool, "m-2").await;
-    f.dispatcher.drain().await;
-    assert_eq!(no_agent_notices(&f.pool).await, Vec::<String>::new());
-    // The stored start of the wait is moved two minutes back.
-    sqlx::query(
-        "UPDATE hub_meta SET value = printf('%d,%d', CAST(strftime('%s','now') AS INTEGER) - 120,
-                CAST(strftime('%s','now') AS INTEGER))
-          WHERE key = 'no_harness_since'",
-    )
-    .execute(&f.pool)
-    .await
-    .unwrap();
     for _ in 0..2 {
         f.dispatcher.drain().await;
     }
-    let messages = no_agent_notices(&f.pool).await;
-    assert_eq!(messages.len(), 1, "{messages:?}");
-    assert!(messages[0].contains("alpha:"), "{messages:?}");
-    assert!(messages[0].contains("beta:"), "{messages:?}");
-    assert!(!messages[0].contains("not_signed_in"), "{messages:?}");
+    let blocks = open_blocks(&f.pool, &goal).await;
+    assert_eq!(blocks.len(), 1, "{blocks:?}");
+    let (kind, detail) = &blocks[0];
+    assert_eq!(kind, "capacity");
+    assert!(detail.contains("alpha:"), "{detail}");
+    assert!(detail.contains("beta:"), "{detail}");
+    assert!(!detail.contains("not_signed_in"), "{detail}");
 
     f.host.signed_out.store(false, Ordering::SeqCst);
     start(&mut f, "thread-1").await;
+    assert_eq!(open_blocks(&f.pool, &goal).await, []);
     assert_eq!(run_states(&f.pool, &goal).await.len(), 1);
-    // The unsent message is not sent once a run was admitted.
-    assert_eq!(no_agent_notices(&f.pool).await, Vec::<String>::new());
 }
 
 #[tokio::test]
-async fn a_listing_that_recovers_within_a_minute_says_nothing() {
+async fn a_launch_no_agent_can_make_holds_the_goal_for_setup_without_counting_a_try() {
     let mut f = fixture().await;
-    f.host.signed_out.store(true, Ordering::SeqCst);
-    admit(&f.pool, "m-1").await;
+    let goal = admit(&f.pool, "m-1").await;
+    // The other agent was refused before, so the one refused now is the last.
+    sqlx::query(
+        "INSERT INTO supervisor_goal_runs(run_id, goal_id, attempt, harness_id, state, failure, created_at)
+         VALUES('earlier', ?, 1, 'beta', 'failed', 'NOT_SENT: PANE_AGENT_NOT_INSTALLED', 'now')",
+    )
+    .bind(&goal)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    f.panes.refuse_launches(Some(
+        ferryx_hub_engine::supervisor::pane_host::AGENT_NOT_INSTALLED,
+    ));
+    let notices = owner_notices(&f.pool, &goal).await;
+
     f.dispatcher.drain().await;
-    f.host.signed_out.store(false, Ordering::SeqCst);
-    start(&mut f, "thread-1").await;
-    assert_eq!(no_agent_notices(&f.pool).await, Vec::<String>::new());
-    let waiting: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM hub_meta WHERE key = 'no_harness_since'")
-            .fetch_one(&f.pool)
-            .await
-            .unwrap();
-    assert_eq!(waiting, 0);
+    next(&mut f.ended).await;
+
+    let blocks = open_blocks(&f.pool, &goal).await;
+    assert_eq!(blocks.len(), 1, "{blocks:?}");
+    assert_eq!(blocks[0].0, "setup_missing");
+    assert_eq!(owner_notices(&f.pool, &goal).await, notices + 1);
+    let (phase, retry_at): (String, Option<i64>) = sqlx::query_as(
+        "SELECT phase, retry_not_before_ms FROM supervisor_goals WHERE goal_id = ?",
+    )
+    .bind(&goal)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!((phase.as_str(), retry_at), ("queued", None));
+    assert!(f.runs.try_recv().is_err(), "nothing reached an agent");
 }
 
 /// Work runs without the harness host: the agents come from the pane host, and with none
@@ -1245,6 +1255,7 @@ async fn pane_launches_start_side_by_side() {
 #[tokio::test]
 async fn a_run_signs_in_as_the_account_it_names_and_waits_when_there_is_none() {
     let mut f = fixture().await;
+    let mut goals = Vec::new();
     for (message, account) in [("m-1", "work"), ("m-2", "gone")] {
         let goal = admit(&f.pool, message).await;
         let mut tx = f.pool.begin_write().await.unwrap();
@@ -1252,32 +1263,21 @@ async fn a_run_signs_in_as_the_account_it_names_and_waits_when_there_is_none() {
             .await
             .unwrap();
         tx.commit().await.unwrap();
+        goals.push(goal);
     }
     let (request, _events) = start(&mut f, "th-1").await;
     assert!(request
         .env
         .contains(&("AGENT_HOME".into(), "/homes/work".into())));
     assert!(f.runs.try_recv().is_err(), "the other waits");
-    ferryx_hub_engine::spend_guard::send_notices(&f.pool, "slack:C:U")
-        .await
-        .unwrap();
-    let told = told_of_gone(&f.pool).await;
-    assert_eq!(told.len(), 1, "{told:?}");
-    assert!(told[0].contains("no account gone"), "{told:?}");
-}
-
-/// The messages for the owner about `gone` that were not taken back.
-async fn told_of_gone(pool: &SqlitePool) -> Vec<String> {
-    sqlx::query_scalar(
-        "SELECT text FROM chat_outbox WHERE cancelled_at IS NULL AND instr(text, 'gone') > 0",
-    )
-    .fetch_all(pool)
-    .await
-    .unwrap()
+    let blocks = open_blocks(&f.pool, &goals[1]).await;
+    assert_eq!(blocks.len(), 1, "{blocks:?}");
+    assert_eq!(blocks[0].0, "capacity");
+    assert!(blocks[0].1.contains("no account gone"), "{blocks:?}");
 }
 
 #[tokio::test]
-async fn the_owner_is_told_when_the_agent_he_named_cannot_start() {
+async fn a_goal_whose_named_agent_cannot_start_waits_in_a_capacity_block_that_names_it() {
     let f = fixture().await;
     let goal = admit(&f.pool, "m-1").await;
     sqlx::query(
@@ -1290,12 +1290,11 @@ async fn the_owner_is_told_when_the_agent_he_named_cannot_start() {
     .unwrap();
     for _ in 0..2 {
         f.dispatcher.drain().await;
-        ferryx_hub_engine::spend_guard::send_notices(&f.pool, "slack:C:U")
-            .await
-            .unwrap();
     }
-    let told = told_of_gone(&f.pool).await;
-    assert_eq!(told.len(), 1, "{told:?}");
+    let blocks = open_blocks(&f.pool, &goal).await;
+    assert_eq!(blocks.len(), 1, "{blocks:?}");
+    assert_eq!(blocks[0].0, "capacity");
+    assert!(blocks[0].1.contains("gone"), "{blocks:?}");
 }
 
 #[tokio::test]

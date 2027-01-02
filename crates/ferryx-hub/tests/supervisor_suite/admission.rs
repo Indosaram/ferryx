@@ -7,7 +7,7 @@ use crate::work::claim_dispatch;
 use crate::work::transition_goal;
 use ferryx_hub_work::{store, Command};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -17,7 +17,7 @@ use tokio::sync::{mpsc, Notify};
 use tokio::time::timeout;
 
 use ferryx_hub::agent_control::{
-    pty_run_id, AgentControl, AgentOp, Delivery, RecordingControl, StartReceipt, TaskLauncher,
+    pty_run_id, AgentControl, AgentOp, Delivery, RecordingControl, StartReceipt,
     WorkerSend,
 };
 use ferryx_hub::goals::contract::{
@@ -2180,137 +2180,6 @@ async fn an_adoption_that_finds_the_legacy_goal_turned_off_is_refused_at_commit(
         .await
         .unwrap()
         .duplicate
-    );
-}
-
-/// Adopts the legacy lane from inside the legacy pane launch: the adoption commits after the
-/// legacy drive passed its checks and created its worktree, and before it attaches the pane.
-struct AdoptingLauncher {
-    pool: SqlitePool,
-    lane_key: &'static str,
-    adopted: Mutex<Option<AdmittedWork>>,
-}
-
-#[async_trait]
-impl TaskLauncher for AdoptingLauncher {
-    async fn launch_pane(
-        &self,
-        _cwd: &str,
-        _command: &[String],
-    ) -> ferryx_hub::error::Result<String> {
-        let outcome = adopt_work(
-            &self.pool,
-            &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-            &actor("m-race", "adopt it"),
-            &adopt_of(self.lane_key),
-        )
-        .await
-        .unwrap();
-        *self.adopted.lock().unwrap() = Some(admitted(outcome));
-        Ok("pane-legacy".to_owned())
-    }
-}
-
-/// The lane runner still drives lanes that are not legacy history (one a tracker issue or a
-/// cron remediation opened, with no legacy goal); such a lane can be adopted while its drive
-/// launches. A lane under a legacy goal never reaches the launcher at all.
-#[tokio::test]
-async fn an_adoption_during_a_legacy_launch_wins_and_the_legacy_drive_sends_nothing() {
-    use ferryx_hub::lanes::guard::{GuardThresholds, HostLoad};
-    use ferryx_hub::lanes::runner::LaneRunner;
-
-    let pool = owner_pool().await;
-    ferryx_hub::lanes::state::insert_lane(
-        &pool,
-        "nightly",
-        "Nightly",
-        "lead",
-        REPO,
-        "merged acme/app#12",
-    )
-    .await
-    .unwrap();
-    legacy_lane(&pool, "ledger", GoalMode::Full, 50).await;
-    let launcher = Arc::new(AdoptingLauncher {
-        pool: pool.clone(),
-        lane_key: "nightly",
-        adopted: Mutex::new(None),
-    });
-    let control = Arc::new(RecordingControl::default());
-    let runner = LaneRunner {
-        pool: pool.clone(),
-        runtime: ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        control: control.clone(),
-        launcher: launcher.clone(),
-        load: HostLoad {
-            load: 0.1,
-            mem_free_pct: 50,
-            disk_free_gb: 100,
-            active_lanes: 0,
-        },
-        thresholds: GuardThresholds {
-            load_alert: 10.0,
-            mem_free_min_pct: 10,
-            disk_free_min_gb: 1,
-            lanes_max: 4,
-            build_lanes_max: 2,
-        },
-    };
-    let history = timeout(DEADLINE, runner.drive("ledger"))
-        .await
-        .expect("the legacy drive finishes")
-        .expect_err("a lane under a legacy goal is history");
-    assert_eq!(
-        history.code(),
-        Some(ferryx_hub::lanes::runner::LEGACY_LANE_HISTORICAL),
-        "{history:?}"
-    );
-    assert!(
-        launcher.adopted.lock().unwrap().is_none(),
-        "the history lane never reached the launcher"
-    );
-
-    let refused = timeout(DEADLINE, runner.drive("nightly"))
-        .await
-        .expect("the legacy drive finishes")
-        .expect_err("an adopted lane is not driven");
-    assert!(
-        refused.to_string().starts_with(SUPERVISOR_OWNED),
-        "{refused}"
-    );
-    assert!(
-        refused.to_string().contains("pane-legacy"),
-        "the unused pane is named so the owner can close it: {refused}"
-    );
-    assert!(
-        control.ops().is_empty(),
-        "no brief was sent to the legacy pane"
-    );
-    let (pane, status): (Option<String>, String) =
-        sqlx::query_as("SELECT omo_thread_id, status FROM lanes WHERE key = 'nightly'")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert_eq!(pane, None, "the legacy pane is not attached");
-    assert_eq!(status, "queued", "the legacy lane did not start");
-
-    // The adopting goal is the one worker.
-    let adopted = launcher
-        .adopted
-        .lock()
-        .unwrap()
-        .take()
-        .expect("the adoption committed");
-    let worker = Arc::new(RecordingControl::observing());
-    let dispatcher = dispatcher(&pool, worker.clone());
-    assert_eq!(dispatcher.drain().await.len(), 1);
-    assert_eq!(
-        sends(&worker),
-        vec![(None, PANE.to_owned(), adopted.receipt.dispatch_request_id)]
-    );
-    assert_eq!(
-        count(&pool, "SELECT COUNT(*) FROM supervisor_goals").await,
-        1
     );
 }
 

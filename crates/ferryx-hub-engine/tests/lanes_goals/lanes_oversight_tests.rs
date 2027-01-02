@@ -47,7 +47,6 @@ impl LaneStates for FixedStates {
 #[derive(Default)]
 struct Recorded {
     reminders: Mutex<Vec<String>>,
-    interrupts: Mutex<Vec<String>>,
 }
 
 #[async_trait]
@@ -55,9 +54,6 @@ impl OversightEffects for Recorded {
     async fn remind(&self, _lane: &LaneRef, text: &str) -> bool {
         self.reminders.lock().unwrap().push(text.to_owned());
         true
-    }
-    async fn interrupt(&self, lane: &LaneRef) {
-        self.interrupts.lock().unwrap().push(lane.key.clone());
     }
 }
 
@@ -571,6 +567,7 @@ async fn a_report_under_a_quota_block_keeps_the_clocks_stopped() {
 #[tokio::test]
 async fn the_default_ceiling_holds_a_run_that_was_never_blocked() {
     let rig = rig(Backend::Claude, AgentState::Working).await;
+    goal_of_ledger(&rig.pool, "running").await;
     rig.minutes(0, DEFAULT_WALL_MINUTES - 1).await;
     assert!(rig.events(OBSTACLE_EVENT).await.is_empty());
     rig.minutes(DEFAULT_WALL_MINUTES, DEFAULT_WALL_MINUTES)
@@ -793,10 +790,6 @@ async fn the_clocks_stand_still_under_every_hold() {
         assert!(rig.reminders().is_empty(), "{held:?}");
         assert!(rig.events(STALL_EVENT).await.is_empty(), "{held:?}");
         assert!(rig.events(OBSTACLE_EVENT).await.is_empty(), "{held:?}");
-        assert!(
-            rig.effects.interrupts.lock().unwrap().is_empty(),
-            "{held:?}"
-        );
         held.end(&rig).await;
         rig.restart();
         // Five or six quiet minutes passed before the hold.
@@ -909,6 +902,7 @@ async fn an_observe_only_backend_gets_no_reminders() {
 #[tokio::test]
 async fn the_wall_ceiling_holds_the_lane() {
     let rig = rig(Backend::MhcPane, AgentState::Working).await;
+    goal_of_ledger(&rig.pool, "running").await;
     start_run(
         &rig.pool,
         "ledger",
@@ -934,10 +928,7 @@ async fn the_wall_ceiling_holds_the_lane() {
             .unwrap()
     );
     assert_eq!(rig.events(OBSTACLE_EVENT).await.len(), 1);
-    assert_eq!(
-        *rig.effects.interrupts.lock().unwrap(),
-        vec!["ledger".to_owned()]
-    );
+    assert_eq!(stops_recorded(&rig.pool).await, 1);
     // Held: nothing more is sent, and later passes never release it.
     *rig.states.0.lock().unwrap() = (Backend::MhcPane, AgentState::Idle).into();
     rig.minutes(31, 120).await;
@@ -1107,6 +1098,7 @@ async fn a_paired_host_lane_gets_reminders_alerts_and_holds_from_typed_state() {
     assert_eq!((shown.backend, shown.mode), (Backend::PairedHost, "active"));
 
     let held = rig(Backend::PairedHost, AgentState::Working).await;
+    goal_of_ledger(&held.pool, "running").await;
     start_run(
         &held.pool,
         "ledger",
@@ -1125,10 +1117,7 @@ async fn a_paired_host_lane_gets_reminders_alerts_and_holds_from_typed_state() {
             .await
             .unwrap()
     );
-    assert_eq!(
-        *held.effects.interrupts.lock().unwrap(),
-        vec!["ledger".to_owned()]
-    );
+    assert_eq!(stops_recorded(&held.pool).await, 1);
 }
 
 /// A limit that names no reset and that nobody resumes ends in one alert to the lead.
@@ -1155,6 +1144,7 @@ async fn a_limit_nobody_resumes_is_told_in_the_end() {
 async fn the_ceiling_does_not_end_a_run_that_recovery_is_retrying() {
     for (session, retried) in [("local:pane-1", true), ("local:pane-2", false)] {
         let rig = rig(Backend::Claude, AgentState::Working).await;
+        goal_of_ledger(&rig.pool, "running").await;
         rig.minutes(0, 230).await;
         sqlx::query(
             "INSERT INTO supervisor_actions(incident_key, session_ref, kind, summary, basis,
@@ -1229,7 +1219,7 @@ async fn a_goal_worker_in_a_dispatcher_pane_is_still_reminded() {
 }
 
 #[tokio::test]
-async fn a_held_goal_lane_records_the_stop_and_types_no_interrupt() {
+async fn a_held_goal_lane_records_the_stop() {
     let rig = rig(Backend::MhcPane, AgentState::Working).await;
     let key = dispatcher_pane_goal(&rig.pool).await;
     let ceilings = Ceilings {
@@ -1240,7 +1230,18 @@ async fn a_held_goal_lane_records_the_stop_and_types_no_interrupt() {
     start_run(&rig.pool, &key, ceilings, T0).await.unwrap();
     rig.minutes(0, 30).await;
     assert_eq!(stops_recorded(&rig.pool).await, 1);
-    assert!(!rig.effects.interrupts.lock().unwrap().contains(&key));
+}
+
+#[tokio::test]
+async fn a_lane_without_a_goal_is_not_held_at_its_ceiling() {
+    let rig = rig(Backend::Claude, AgentState::Working).await;
+    rig.minutes(0, DEFAULT_WALL_MINUTES + 5).await;
+    assert!(rig.events(OBSTACLE_EVENT).await.is_empty());
+    assert!(
+        !ferryx_hub_engine::supervisor::hold::lane_held(&rig.pool, "ledger")
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]

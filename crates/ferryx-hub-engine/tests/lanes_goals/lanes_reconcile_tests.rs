@@ -5,6 +5,7 @@ use ferryx_hub_engine::lanes::pause;
 use ferryx_hub_engine::lanes::reconcile::*;
 use ferryx_hub_engine::lanes::settle_stop::SessionStopper;
 use ferryx_hub_engine::lanes::state;
+use ferryx_hub_work::testkit;
 use sqlx::SqlitePool;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -205,22 +206,29 @@ async fn a_recorded_close_intent_is_finished() {
 #[tokio::test]
 async fn a_paused_lane_is_left_parked() {
     let pool = ferryx_hub_core::storage::memory().await.unwrap();
-    lane(&pool, "w-pause", "working", Some("s1"), "/work/pause").await;
+    let goal = testkit::admit(&pool, "w-pause").await.unwrap().goal_id;
+    testkit::show(&pool, &goal, "running").await.unwrap();
+    let key: String = sqlx::query_scalar("SELECT lane_key FROM supervisor_goals WHERE goal_id = ?")
+        .bind(&goal)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
     pause::pause(
         &pool,
         &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
-        "w-pause",
+        &key,
         "lead-1",
     )
     .await
     .unwrap();
+    let paused = status(&pool, &key).await;
     let report = reconcile_open_lanes(&pool, &FakeProbe::with_alive(&["s1"]), None)
         .await
         .unwrap();
     assert_eq!(report.parked, 1);
     assert_eq!(report.reattached, 0);
-    assert_eq!(status(&pool, "w-pause").await, "working");
-    assert!(events(&pool, "w-pause").await.is_empty());
+    assert_eq!(status(&pool, &key).await, paused);
+    assert!(events(&pool, &key).await.is_empty());
 }
 
 #[tokio::test]

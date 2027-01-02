@@ -185,10 +185,7 @@ async fn fresh_tick(pool: &SqlitePool) {
     let scheduler = WakeScheduler::new(
         pool.clone(),
         ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        Arc::new(StateHandler::new(
-            pool.clone(),
-            ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        )),
+        Arc::new(StateHandler),
     );
     scheduler.tick(Utc::now()).await.unwrap();
 }

@@ -14,7 +14,7 @@ use ferryx_hub_core::supervisor::delivery::Revocations;
 use ferryx_hub_engine::lanes::oversight::*;
 use ferryx_hub_engine::lanes::pause;
 use ferryx_hub_engine::lanes::reconcile::{reconcile_open_lanes, LaneProbe};
-use ferryx_hub_engine::lanes::state::{insert_lane, set_pane, transition, LaneStatus};
+use ferryx_hub_engine::lanes::state::{insert_lane, transition, LaneStatus};
 use ferryx_hub_engine::supervisor::{
     create_project, ensure_identity, AdmitRequest, BoundSession, ChannelProvider, ExecutionKind,
     ExecutionTarget, SupervisorRuntime,
@@ -62,9 +62,6 @@ impl OversightEffects for Sent {
         self.0.lock().unwrap().push(format!("remind {}", lane.key));
         true
     }
-    async fn interrupt(&self, lane: &LaneRef) {
-        self.0.lock().unwrap().push(format!("stop {}", lane.key));
-    }
 }
 
 /// A probe that answers `alive` and records what it was asked about.
@@ -100,7 +97,6 @@ impl LaneProbe for Probe {
 struct Rig {
     pool: SqlitePool,
     clock: Arc<FakeClock>,
-    states: Arc<FixedStates>,
     sent: Arc<Sent>,
     oversight: Oversight,
 }
@@ -116,19 +112,17 @@ impl Rig {
 
     fn on(pool: SqlitePool, backend: Backend, state: AgentState) -> Self {
         let clock = Arc::new(FakeClock(AtomicI64::new(T0)));
-        let states = Arc::new(FixedStates(Mutex::new((backend, state))));
         let sent = Arc::new(Sent::default());
         let oversight = Oversight::new(
             pool.clone(),
             SupervisorRuntime::of_test_thread(),
             clock.clone(),
-            states.clone(),
+            Arc::new(FixedStates(Mutex::new((backend, state)))),
             sent.clone(),
         );
         Self {
             pool,
             clock,
-            states,
             sent,
             oversight,
         }
@@ -442,20 +436,11 @@ async fn a_lane_at_its_ceiling_is_paused_once_and_goes_on_in_its_phase() {
     assert_eq!(rig.lane_status(&lane).await, "working");
 }
 
-/// The same waits, once as blocks of a goal and once as a lane without a goal sees them (its own
-/// pause, a pane that cannot be read, a pause of everything): both runs spend the same time.
+/// A pause, a lost host and a wait for capacity: none of that time is spent.
 #[tokio::test]
-async fn open_blocks_hold_a_run_for_as_long_as_the_old_conditions_did() {
+async fn open_blocks_hold_a_runs_clocks() {
     let goal_rig = Rig::new(Backend::Claude, AgentState::Idle).await;
     let (goal, lane) = goal_rig.running().await;
-    let old = Rig::new(Backend::Claude, AgentState::Idle).await;
-    insert_lane(&old.pool, "plain", "plain", "lead", "/tmp", "")
-        .await
-        .unwrap();
-    transition(&old.pool, "plain", LaneStatus::Working, Some("launched"))
-        .await
-        .unwrap();
-    set_pane(&old.pool, "plain", "pane").await.unwrap();
     let block = |kind, open| {
         if open {
             Command::OpenBlock {
@@ -472,49 +457,31 @@ async fn open_blocks_hold_a_run_for_as_long_as_the_old_conditions_did() {
     };
 
     goal_rig.minutes(0, 9).await;
-    old.minutes(0, 9).await;
     // Pause, minutes 10 to 30.
     assert!(goal_rig.pause(&lane).await);
-    assert!(old.pause("plain").await);
     goal_rig.minutes(10, 29).await;
-    old.minutes(10, 29).await;
     assert!(pause::resume(&goal_rig.pool, &lane).await.unwrap());
-    assert!(pause::resume(&old.pool, "plain").await.unwrap());
     goal_rig.minutes(30, 49).await;
-    old.minutes(30, 49).await;
     // Host lost, minutes 50 to 70.
     goal_rig
         .command(&goal, block(BlockKind::HostUnreachable, true))
         .await;
-    *old.states.0.lock().unwrap() = (Backend::Unknown, AgentState::Unknown);
     goal_rig.minutes(50, 69).await;
-    old.minutes(50, 69).await;
     goal_rig
         .command(&goal, block(BlockKind::HostUnreachable, false))
         .await;
-    *old.states.0.lock().unwrap() = (Backend::Claude, AgentState::Idle);
     goal_rig.minutes(70, 89).await;
-    old.minutes(70, 89).await;
     // No capacity, minutes 90 to 120.
     goal_rig
         .command(&goal, block(BlockKind::Capacity, true))
         .await;
-    ferryx_hub_engine::control::set_paused(&old.pool, true)
-        .await
-        .unwrap();
     goal_rig.minutes(90, 119).await;
-    old.minutes(90, 119).await;
     goal_rig
         .command(&goal, block(BlockKind::Capacity, false))
         .await;
-    ferryx_hub_engine::control::set_paused(&old.pool, false)
-        .await
-        .unwrap();
     goal_rig.minutes(120, 130).await;
-    old.minutes(120, 130).await;
 
     // 130 minutes, 20 + 20 + 30 of them held.
-    assert_eq!(old.used_minutes("plain", 130).await, 60);
     assert_eq!(goal_rig.used_minutes(&lane, 130).await, 60);
 }
 

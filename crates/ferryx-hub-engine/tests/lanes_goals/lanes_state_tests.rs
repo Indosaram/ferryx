@@ -4,8 +4,8 @@ use ferryx_hub_engine::lanes::state::*;
 fn every_status_pair_matches_the_ported_table() {
     for from in LaneStatus::ALL {
         for to in LaneStatus::ALL {
-            let ordinary = from.can_transition_to(to, None);
-            let forced = from.can_transition_to(to, Some("forced: admin requested"));
+            let ordinary = to.allowed_from(None).contains(&from);
+            let forced = to.allowed_from(Some("forced: admin requested")).contains(&from);
             let expected = matches!(
                 (from, to),
                 (LaneStatus::Queued, LaneStatus::Working)
@@ -38,7 +38,7 @@ fn every_status_pair_matches_the_ported_table() {
                             | LaneStatus::NotDone
                     ));
             assert_eq!(
-                from.can_transition_to(to, Some(GOAL_CONVERGED_REASON)),
+                to.allowed_from(Some(GOAL_CONVERGED_REASON)).contains(&from),
                 expected_converged,
                 "converged {from:?} -> {to:?}"
             );
@@ -54,7 +54,7 @@ fn every_status_pair_matches_the_ported_table() {
                             | LaneStatus::NotDone
                     ));
             assert_eq!(
-                from.can_transition_to(to, Some(GOAL_CANCELLED_REASON)),
+                to.allowed_from(Some(GOAL_CANCELLED_REASON)).contains(&from),
                 expected_cancelled,
                 "cancelled {from:?} -> {to:?}"
             );
@@ -128,80 +128,5 @@ async fn verified_done_is_refused_until_the_lane_is_done_claimed() {
     assert_eq!(
         status_of(&pool, "lane-a").await.unwrap(),
         Some(LaneStatus::VerifiedDone)
-    );
-}
-
-#[tokio::test]
-async fn only_one_remediation_lane_can_be_live_at_a_time() {
-    let pool = ferryx_hub_core::storage::memory().await.unwrap();
-    assert!(insert_lane_sole_live(
-        &pool,
-        "cron-fix-a-0001",
-        "cron-fix-",
-        "t",
-        "lead",
-        "/tmp",
-        "done"
-    )
-    .await
-    .unwrap());
-    assert!(
-        !insert_lane_sole_live(
-            &pool,
-            "cron-fix-b-0002",
-            "cron-fix-",
-            "t",
-            "lead",
-            "/tmp",
-            "done"
-        )
-        .await
-        .unwrap(),
-        "a second problem cannot open a pane while the first lane is live"
-    );
-    // A lane of another kind neither takes nor frees the remediation slot.
-    insert_lane(&pool, "other-0003", "t", "lead", "/tmp", "done")
-        .await
-        .unwrap();
-    assert!(
-        !insert_lane_sole_live(
-            &pool,
-            "cron-fix-d-0005",
-            "cron-fix-",
-            "t",
-            "lead",
-            "/tmp",
-            "done"
-        )
-        .await
-        .unwrap(),
-        "an unrelated lane does not free the remediation slot"
-    );
-    // Settling the live lane frees the slot for the next problem. `closed` is reachable only
-    // from `verified_done`, so the lane settles the way a real one does.
-    for next in [
-        LaneStatus::Working,
-        LaneStatus::DoneClaimed,
-        LaneStatus::VerifiedDone,
-        LaneStatus::Closed,
-    ] {
-        transition(&pool, "cron-fix-a-0001", next, None)
-            .await
-            .unwrap();
-    }
-    assert!(insert_lane_sole_live(
-        &pool,
-        "cron-fix-c-0004",
-        "cron-fix-",
-        "t",
-        "lead",
-        "/tmp",
-        "done"
-    )
-    .await
-    .unwrap());
-    assert_eq!(
-        status_of(&pool, "cron-fix-a-0001").await.unwrap(),
-        Some(LaneStatus::Closed)
     );
 }

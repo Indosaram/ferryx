@@ -527,10 +527,7 @@ async fn cancel_stops_the_live_run_and_fails_the_parents_wait() {
     let scheduler = WakeScheduler::new(
         fixture.pool.clone(),
         ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        Arc::new(StateHandler::new(
-            fixture.pool.clone(),
-            ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        )),
+        Arc::new(StateHandler),
     );
     scheduler.tick(chrono::Utc::now()).await.unwrap();
     let waits = waits_of(&fixture.pool, &parent).await.unwrap();
@@ -1450,82 +1447,6 @@ async fn approve_with_nothing_to_release_is_refused_and_resume_holds_instead_of_
         .as_str()
         .unwrap()
         .starts_with("OWNER_DECISION_NEEDED"));
-}
-
-async fn legacy_pause_row(pool: &SqlitePool, lane: &str) {
-    sqlx::query("INSERT INTO lane_pauses(lane_key, paused_by, paused_at) VALUES(?, 'desktop', ?)")
-        .bind(lane)
-        .bind("2026-01-01T00:00:00Z")
-        .execute(pool)
-        .await
-        .unwrap();
-}
-
-async fn open_pause_rows(pool: &SqlitePool, lane: &str) -> i64 {
-    sqlx::query_scalar("SELECT COUNT(*) FROM lane_pauses WHERE lane_key = ? AND resumed_at IS NULL")
-        .bind(lane)
-        .fetch_one(pool)
-        .await
-        .unwrap()
-}
-
-#[tokio::test]
-async fn resume_clears_a_legacy_lane_pause_row_so_the_dispatcher_does_not_hold_it_again() {
-    let fixture = fixture().await;
-    let goal_id = admit(&fixture, "lp1").await;
-    let lane: String =
-        sqlx::query_scalar("SELECT lane_key FROM supervisor_goals WHERE goal_id = ?")
-            .bind(&goal_id)
-            .fetch_one(&fixture.pool)
-            .await
-            .unwrap();
-    // A row written by the pre-T13 legacy pause path on a supervisor lane.
-    legacy_pause_row(&fixture.pool, &lane).await;
-    handle(
-        &fixture.pool,
-        &context(OWNER),
-        goal_call("pause", &goal_id, 1, json!({})),
-    )
-    .await
-    .unwrap();
-    let resumed = handle(
-        &fixture.pool,
-        &context(OWNER),
-        goal_call("resume", &goal_id, 2, json!({})),
-    )
-    .await
-    .unwrap();
-    assert_eq!(resumed["runState"], "ready");
-    assert!(
-        open_pause_rows(&fixture.pool, &lane).await == 0,
-        "the lane pause row is cleared"
-    );
-    assert_eq!(ready_instructions(&fixture.pool, &goal_id).await.len(), 1);
-
-    // The legacy lane resume adapter on a goal that is not paused clears a stranded row too.
-    let other = admit(&fixture, "lp2").await;
-    let other_lane: String =
-        sqlx::query_scalar("SELECT lane_key FROM supervisor_goals WHERE goal_id = ?")
-            .bind(&other)
-            .fetch_one(&fixture.pool)
-            .await
-            .unwrap();
-    legacy_pause_row(&fixture.pool, &other_lane).await;
-    let changed = ferryx_hub::supervisor::request::lane_pause(
-        &fixture.pool,
-        &context(OWNER),
-        &other_lane,
-        false,
-    )
-    .await
-    .unwrap();
-    assert_eq!(changed, Some(true));
-    assert!(open_pause_rows(&fixture.pool, &other_lane).await == 0);
-    assert_eq!(
-        state(&fixture.pool, &other).await,
-        (RunState::Ready, 1),
-        "the goal itself is unchanged"
-    );
 }
 
 #[tokio::test]

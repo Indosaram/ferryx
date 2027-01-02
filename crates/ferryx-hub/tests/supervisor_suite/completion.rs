@@ -41,6 +41,7 @@ use ferryx_hub::supervisor::completion::{
 };
 use ferryx_hub::supervisor::dispatcher::{DispatchResult, LANE_PAUSED, TURN_LIMIT};
 use ferryx_hub::supervisor::goal_verdict::{self, AskState, Asker, Verdict};
+use ferryx_hub::supervisor::notice_relay::deliver_due;
 use ferryx_hub::supervisor::receipts::{record_pty_settle, PtySettle};
 use ferryx_hub::supervisor::wakes::WakeScheduler;
 use ferryx_hub::supervisor::{
@@ -1111,35 +1112,25 @@ async fn a_correction_needing_a_withheld_operation_waits_for_the_owner() {
     assert_eq!(turns_used(&pool, &lane).await, 0);
 }
 
-/// The reports the app transcript holds for `goal_id`, in the order they were written.
+/// Hands over the due notices and returns the messages the app transcript holds for `goal_id`,
+/// in the order they were written.
 pub(super) async fn reports_of(pool: &SqlitePool, goal_id: &str) -> Vec<String> {
-    use ferryx_hub::supervisor::goal_report::report_key;
-    let states = [
-        RunState::Completed,
-        RunState::Degraded,
-        RunState::AwaitingOwner,
-    ];
-    let mut texts = Vec::new();
-    let revision = ferryx_hub::supervisor::goal_of(pool, goal_id)
-        .await
-        .unwrap()
-        .unwrap()
-        .revision;
-    for state in states {
-        let text: Option<String> =
-            sqlx::query_scalar("SELECT text FROM supervisor_app_transcript WHERE request_id = ?")
-                .bind(report_key(goal_id, revision, state))
-                .fetch_optional(pool)
-                .await
-                .unwrap();
-        texts.extend(text);
-    }
-    texts
+    let rt = ferryx_hub::supervisor::SupervisorRuntime::of_test_thread();
+    let soon = Utc::now().timestamp_millis() + 1_000;
+    deliver_due(pool, &rt, soon).await.unwrap();
+    sqlx::query_scalar(
+        "SELECT t.text FROM supervisor_app_transcript t
+           JOIN work_outbox o ON o.notice_key = t.request_id
+          WHERE o.goal_id = ? ORDER BY t.rowid",
+    )
+    .bind(goal_id)
+    .fetch_all(pool)
+    .await
+    .unwrap()
 }
 
-/// A goal the verifier completes is reported to the owner once. The completion is committed by
-/// `CompletionDriver::finish` inside its own transaction, so nothing but the settle hook at that
-/// commit site can report it: without it the owner hears nothing, however the goal ended.
+/// A goal the verifier completes is reported to the owner once: the notice is written by the
+/// transaction that completes it.
 #[tokio::test]
 async fn a_goal_the_verifier_completes_is_reported_once() {
     let pool = owner_pool().await;
@@ -1248,10 +1239,14 @@ async fn a_goal_the_verifier_holds_for_the_owner_is_reported_once() {
     let reports = reports_of(&pool, &goal).await;
     assert_eq!(reports.len(), 1, "{reports:?}");
     assert!(
-        reports[0].starts_with("확인 필요: Write result.txt\n"),
+        reports[0].starts_with("승인이 필요해요: Write result.txt\n"),
         "{reports:?}"
     );
-    assert!(reports[0].contains(GRANT_EXCEEDED), "{reports:?}");
+    // The notice gives the reason without its typed code.
+    assert!(
+        reports[0].contains("which the grant withholds"),
+        "{reports:?}"
+    );
 }
 
 /// A pause and resume while the run goes bumps the goal revision but asks the worker nothing
@@ -1871,8 +1866,8 @@ pub(super) async fn worker_asks(pool: &SqlitePool, lane: &str, question: &str) {
 
 /// A worker that asked the owner a question through the typed `lane_ask`: the run is not
 /// graded (the judge is never asked), the goal waits for the owner with the question, and the
-/// question reaches the goal's origin in one report. A retried wake and a repeated settle hook
-/// for the same revision post nothing more.
+/// question reaches the goal's origin in one notice. A retried wake and another relay pass post
+/// nothing more.
 #[tokio::test]
 async fn a_blocked_worker_waits_for_the_owner_and_is_reported_once() {
     let pool = owner_pool().await;
@@ -1903,7 +1898,7 @@ async fn a_blocked_worker_waits_for_the_owner_and_is_reported_once() {
     let reports = reports_of(&pool, &goal).await;
     assert_eq!(reports.len(), 1, "{reports:?}");
     assert!(
-        reports[0].starts_with("확인 필요: Write result.txt\n"),
+        reports[0].starts_with("작업자가 물어봐요: Write result.txt\n"),
         "{reports:?}"
     );
     assert!(
@@ -1911,7 +1906,7 @@ async fn a_blocked_worker_waits_for_the_owner_and_is_reported_once() {
         "{reports:?}"
     );
 
-    // A retried wake, a second verification pass and the settle hook again: nothing new.
+    // A retried wake, a second verification pass and the relay again: nothing new.
     let later = epoch() + chrono::Duration::minutes(5);
     scheduler.tick(later).await.unwrap();
     let driver = completion_driver(&pool, &model, control);
@@ -1919,25 +1914,16 @@ async fn a_blocked_worker_waits_for_the_owner_and_is_reported_once() {
         driver.verify(&goal).await.unwrap(),
         Verification::Skipped { .. }
     ));
-    ferryx_hub::supervisor::after_settle(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal,
-        RunState::AwaitingOwner,
-    )
-    .await;
     assert_eq!(
         reports_of(&pool, &goal).await,
         reports,
         "asked once per revision"
     );
-    let transcript_rows: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM supervisor_app_transcript WHERE request_id LIKE 'goal-report:%'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert_eq!(transcript_rows, 1);
+    let notices: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM work_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(notices, 1);
     assert!(model.asks().is_empty());
     assert_eq!(goal_state(&pool, &goal).await.0, RunState::AwaitingOwner);
 }
@@ -2347,7 +2333,7 @@ async fn a_missing_verdict_is_asked_once_more_then_goes_to_the_owner() {
     assert_eq!(supervisor.asks().len(), 2, "never a third ask");
     let reports = reports_of(&pool, &goal).await;
     assert_eq!(reports.len(), 1, "{reports:?}");
-    assert!(reports[0].contains(VERDICT_MISSING), "{reports:?}");
+    assert!(reports[0].contains("the hub restarted"), "{reports:?}");
     assert!(ready_dispatches(&pool, 10).await.unwrap().is_empty());
 }
 
@@ -3180,7 +3166,7 @@ async fn a_crash_after_the_claim_completes_resumes_the_recorded_close() {
     // A check that would fail now: the resume must not re-run it.
     std::fs::write(repo.0.join("result.txt"), "BROKEN").unwrap();
 
-    let resumed = ferryx_hub::lanes::settle_driver::resume_recorded_close_intents(&pool, None)
+    let resumed = ferryx_hub::lanes::settle::resume_recorded_close_intents(&pool, None)
         .await
         .unwrap();
     assert_eq!(

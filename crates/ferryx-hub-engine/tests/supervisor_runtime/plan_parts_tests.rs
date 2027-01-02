@@ -253,7 +253,7 @@ async fn parts_wait_for_their_dependencies_and_the_parent_for_all_after_a_restar
     let scheduler = WakeScheduler::new(
         pool.clone(),
         Arc::clone(&rt),
-        Arc::new(StateHandler::new(pool.clone(), Arc::clone(&rt))),
+        Arc::new(StateHandler),
     );
     for (index, part) in stored.iter().enumerate() {
         finish(&pool, &rt, &part.goal_id).await;

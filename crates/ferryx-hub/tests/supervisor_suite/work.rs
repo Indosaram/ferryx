@@ -5,7 +5,7 @@ use ferryx_hub::supervisor::{
     SupervisorError, SupervisorGoal, SupervisorRuntime,
 };
 use ferryx_hub_work::store::{self, Applied, Context, StoreError};
-use ferryx_hub_work::{Attempt, BlockKind, Command, NotSentReason, RunOutcome, Work};
+use ferryx_hub_work::{Attempt, BlockKind, Command, NotSentReason, Phase, RunOutcome, Work};
 use sqlx::SqlitePool;
 
 pub async fn load(pool: &SqlitePool, goal_id: &str) -> Work {
@@ -94,7 +94,7 @@ pub async fn succeed(pool: &SqlitePool, goal_id: &str) {
     command(pool, goal_id, ended).await;
 }
 
-/// The check passes and the objection window runs out.
+/// The check passes and the objection window, which a plan part does not have, runs out.
 pub async fn complete(pool: &SqlitePool, goal_id: &str) {
     let request_revision = load(pool, goal_id).await.request_revision;
     let passed = Command::CheckPassed {
@@ -102,6 +102,9 @@ pub async fn complete(pool: &SqlitePool, goal_id: &str) {
         evidence_id: "evidence".to_owned(),
     };
     command(pool, goal_id, passed).await;
+    if load(pool, goal_id).await.phase == Phase::Done {
+        return;
+    }
     let rt = SupervisorRuntime::of_test_thread();
     let context = Context {
         revocations: rt.revocations(),

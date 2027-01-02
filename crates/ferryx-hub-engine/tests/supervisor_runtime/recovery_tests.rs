@@ -2208,35 +2208,34 @@ async fn a_vanished_session_is_never_reported_as_resumed() {
 #[tokio::test]
 async fn recovery_and_wakes_never_continue_a_held_lane() {
     let pool = ferryx_hub_core::storage::memory().await.unwrap();
-    ferryx_hub_engine::lanes::state::insert_lane(
-        &pool,
-        "held-lane",
-        "Held",
-        "lead-a",
-        "/tmp",
-        "done",
-    )
-    .await
-    .unwrap();
-    ferryx_hub_engine::lanes::state::transition(
-        &pool,
-        "held-lane",
-        ferryx_hub_engine::lanes::state::LaneStatus::Working,
-        Some("started"),
-    )
-    .await
-    .unwrap();
+    let goal = ferryx_hub_work::testkit::admit(&pool, "held-lane")
+        .await
+        .unwrap()
+        .goal_id;
+    ferryx_hub_work::testkit::show(&pool, &goal, "running")
+        .await
+        .unwrap();
+    let key: String = sqlx::query_scalar("SELECT lane_key FROM supervisor_goals WHERE goal_id = ?")
+        .bind(&goal)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE lanes SET lead_session_key = 'lead-a' WHERE key = ?")
+        .bind(&key)
+        .execute(&pool)
+        .await
+        .unwrap();
     ferryx_hub_engine::lanes::pause::pause(
         &pool,
         &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
-        "held-lane",
+        &key,
         "owner",
     )
     .await
     .unwrap();
     ferryx_hub_engine::lanes::threads::remember_thread_ref(
         &pool,
-        "held-lane",
+        &key,
         "slack:C123:1700000000.000001",
     )
     .await
@@ -2265,15 +2264,16 @@ async fn recovery_and_wakes_never_continue_a_held_lane() {
     rig.clock.0.fetch_add(2 * MIN, Ordering::SeqCst);
     scheduler.tick().await;
     assert!(
-        ferryx_hub_engine::lanes::pause::is_paused(&pool, "held-lane")
+        ferryx_hub_engine::lanes::pause::is_paused(&pool, &key)
             .await
             .unwrap()
     );
-    let status: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key='held-lane'")
+    let status: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key = ?")
+        .bind(&key)
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(status, "working");
+    assert_eq!(status, "blocked");
 
     let wake = ferryx_hub_engine::supervisor::wakes::WakeScheduler::new(
         pool.clone(),
@@ -2282,7 +2282,7 @@ async fn recovery_and_wakes_never_continue_a_held_lane() {
     );
     wake.tick(chrono::Utc::now()).await.unwrap();
     assert!(
-        ferryx_hub_engine::lanes::pause::is_paused(&pool, "held-lane")
+        ferryx_hub_engine::lanes::pause::is_paused(&pool, &key)
             .await
             .unwrap()
     );
@@ -2307,10 +2307,10 @@ async fn recovery_and_wakes_never_continue_a_held_lane() {
         1,
         "the lead is told once when a held lane starts working: {first:?}"
     );
-    assert_eq!(first[0].1.as_deref(), Some("held-lane"));
+    assert_eq!(first[0].1.as_deref(), Some(key.as_str()));
     assert_eq!(first[0].2, "lead-a");
     assert!(
-        first[0].3.contains("held-lane") && first[0].3.contains("local:lead-a"),
+        first[0].3.contains(&key) && first[0].3.contains("local:lead-a"),
         "{}",
         first[0].3
     );
@@ -2349,12 +2349,12 @@ async fn recovery_and_wakes_never_continue_a_held_lane() {
         )
         .await
         .unwrap(),
-        vec!["held-lane".to_owned()]
+        vec![key.clone()]
     );
     assert!(ferryx_hub_engine::lanes::pause::pause(
         &pool,
         &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
-        "held-lane",
+        &key,
         "owner"
     )
     .await
@@ -2369,15 +2369,16 @@ async fn recovery_and_wakes_never_continue_a_held_lane() {
         "one notice per active stretch, never per pass"
     );
     assert!(
-        ferryx_hub_engine::lanes::pause::is_paused(&pool, "held-lane")
+        ferryx_hub_engine::lanes::pause::is_paused(&pool, &key)
             .await
             .unwrap()
     );
-    let status: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key='held-lane'")
+    let status: String = sqlx::query_scalar("SELECT status FROM lanes WHERE key = ?")
+        .bind(&key)
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(status, "working");
+    assert_eq!(status, "blocked");
 }
 
 #[tokio::test]

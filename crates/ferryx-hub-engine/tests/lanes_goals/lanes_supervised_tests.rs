@@ -2,18 +2,20 @@ use ferryx_hub_engine::goals::types::GoalMode;
 use ferryx_hub_engine::lanes::pause::pause;
 use ferryx_hub_engine::lanes::state::{insert_lane, set_pane, transition, LaneStatus};
 use ferryx_hub_engine::lanes::supervised::*;
+use ferryx_hub_work::testkit;
 
 #[tokio::test]
 async fn live_lanes_carry_their_pane_goal_and_pause() {
     let pool = ferryx_hub_core::storage::memory().await.unwrap();
     let rt = ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread();
-    insert_lane(&pool, "ledger", "Ledger", "lead", "/repo", "file marker")
+    let goal = testkit::admit(&pool, "ledger").await.unwrap().goal_id;
+    testkit::show(&pool, &goal, "running").await.unwrap();
+    let key: String = sqlx::query_scalar("SELECT lane_key FROM supervisor_goals WHERE goal_id = ?")
+        .bind(&goal)
+        .fetch_one(&pool)
         .await
         .unwrap();
-    transition(&pool, "ledger", LaneStatus::Working, Some("launched"))
-        .await
-        .unwrap();
-    set_pane(&pool, "ledger", "pane-1").await.unwrap();
+    set_pane(&pool, &key, "pane-1").await.unwrap();
     insert_lane(&pool, "old", "Old", "lead", "/repo", "file marker")
         .await
         .unwrap();
@@ -23,7 +25,8 @@ async fn live_lanes_carry_their_pane_goal_and_pause() {
     transition(&pool, "old", LaneStatus::Failed, Some("gave up"))
         .await
         .unwrap();
-    sqlx::query("INSERT INTO external_sessions(lane_key, goal, send_key, cursor_revision, cursor_text) VALUES('ledger','Get tests green','ext-ledger','r','')")
+    sqlx::query("INSERT INTO external_sessions(lane_key, goal, send_key, cursor_revision, cursor_text) VALUES(?,'Get tests green','ext-ledger','r','')")
+            .bind(&key)
             .execute(&pool)
             .await
             .unwrap();
@@ -37,10 +40,18 @@ async fn live_lanes_carry_their_pane_goal_and_pause() {
     assert_eq!(lanes[0].session_id.as_deref(), Some("pane-1"));
     assert_eq!(lanes[0].goal.as_deref(), Some("Get tests green"));
     assert!(!lanes[0].paused);
-    assert_eq!(lanes[0].last_reason.as_deref(), Some("launched"));
+    let newest: Option<String> = sqlx::query_scalar(
+        "SELECT reason FROM lane_history WHERE lane_key = ? ORDER BY id DESC LIMIT 1",
+    )
+    .bind(&key)
+    .fetch_optional(&pool)
+    .await
+    .unwrap()
+    .flatten();
+    assert_eq!(lanes[0].last_reason, newest);
     assert!(!session_paused(&pool, "pane-1").await.unwrap());
 
-    assert!(pause(&pool, &rt, "ledger", "desktop").await.unwrap());
+    assert!(pause(&pool, &rt, &key, "desktop").await.unwrap());
     let paused = &supervised_lanes(&pool).await.unwrap()[0];
     assert!(paused.paused);
     assert_eq!(paused.last_reason.as_deref(), Some("paused"));

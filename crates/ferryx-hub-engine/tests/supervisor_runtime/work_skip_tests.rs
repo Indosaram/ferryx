@@ -233,11 +233,14 @@ struct Publisher(Arc<SupervisorRuntime>);
 
 #[async_trait]
 impl ferryx_hub_engine::cron_remediate::Runtime for Publisher {
-    async fn open_lane(
+    async fn open_work(
         &self,
-        _: ferryx_hub_engine::cron_remediate::LaneRequest,
-    ) -> ferryx_hub_core::error::Result<()> {
-        Ok(())
+        request: ferryx_hub_engine::cron_remediate::LaneRequest,
+    ) -> ferryx_hub_core::error::Result<ferryx_hub_engine::cron_remediate::Opened> {
+        Ok(ferryx_hub_engine::cron_remediate::Opened::Goal {
+            goal_id: "replay".into(),
+            lane_key: request.key,
+        })
     }
 
     async fn rerun(

@@ -1,20 +1,17 @@
-//! The due-claim driver and the startup resume. Time is tokio's paused clock: nothing sleeps.
+//! Settling due claims and the startup resume. Time is passed in: nothing sleeps.
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use chrono::DateTime;
 use chrono::Utc;
 use ferryx_hub_core::error::Result;
-use ferryx_hub_engine::lanes::settle::{claim_done, ClaimRequest};
+use ferryx_hub_engine::lanes::settle::{
+    claim_done, resume_recorded_close_intents, settle_due, ClaimRequest, Settler,
+};
 use ferryx_hub_engine::lanes::settle_close::close_intent;
 use ferryx_hub_engine::lanes::settle_close::record_close_intent;
-use ferryx_hub_engine::lanes::settle_driver::*;
 use ferryx_hub_engine::lanes::settle_stop::SessionStopper;
 use ferryx_hub_engine::lanes::state::{insert_lane, status_of, transition, LaneStatus};
 use sqlx::SqlitePool;
-use std::sync::Arc;
-use std::time::Duration;
-use tokio::sync::Notify;
 
 fn git(root: &Path, args: &[&str]) {
     let output = ferryx_hub_core::child_env::std_command("git")
@@ -66,20 +63,16 @@ async fn working_lane(pool: &SqlitePool, key: &str, cwd: &Path) {
 
 #[tokio::test]
 async fn a_claim_without_a_supervisor_goal_settles_when_its_window_elapses() {
-    // Given a claimed lane that has no supervisor_goals row, so no wake is ever scheduled for it
+    // Given a claimed lane that has no supervisor_goals row
+    ferryx_hub_engine::install();
     let pool = ferryx_hub_core::storage::memory().await.unwrap();
+    let rt = ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread();
     let root = repo();
     working_lane(&pool, "lane-a", &root).await;
-    // The driver's clock follows tokio's clock, so the frozen advance below moves both.
-    let start = tokio::time::Instant::now();
-    let base = Utc::now();
-    let clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync> = Arc::new(move || {
-        base + chrono::Duration::from_std(tokio::time::Instant::now() - start).unwrap()
-    });
     let cwd = root.to_string_lossy().into_owned();
-    claim_done(
+    let claim = claim_done(
         &pool,
-        &ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
+        &rt,
         ClaimRequest {
             target: ferryx_hub_engine::lanes::settle::SettleTarget {
                 key: "lane-a",
@@ -88,91 +81,30 @@ async fn a_claim_without_a_supervisor_goal_settles_when_its_window_elapses() {
             evidence: "marker exists",
             advisory: None,
         },
-        clock(),
+        Utc::now(),
     )
     .await
     .unwrap();
-    let mut driver = DueDriver::new(
-        pool.clone(),
-        ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread(),
-        None,
-    );
-    driver.clock = clock;
-    let (armed, settled) = (driver.armed.clone(), driver.settled.clone());
-    let wake = Arc::new(Notify::new());
-    let task = tokio::spawn(driver.run(wake));
-    armed.notified().await;
+    let settler = Settler {
+        pool: &pool,
+        runtime: &rt,
+        stopper: None,
+    };
+
+    // While the objection window is open nothing settles
+    let early = claim.close_at - chrono::Duration::seconds(1);
+    assert!(settle_due(settler, early).await.unwrap());
     assert_eq!(
         status_of(&pool, "lane-a").await.unwrap(),
         Some(LaneStatus::DoneClaimed)
     );
 
-    // When the objection window elapses. The clock is frozen only for the advance: sqlx waits
-    // on its worker thread, and a frozen clock would auto-advance past its acquire timeout.
-    let settled_once = settled.notified();
-    tokio::pin!(settled_once);
-    settled_once.as_mut().enable();
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(5 * 60)).await;
-    tokio::time::resume();
-    settled_once.await;
-
-    // Then the driver settled it without anyone calling settle_claim
+    // Then the elapsed window settles it without anyone calling settle_claim
+    assert!(settle_due(settler, claim.close_at).await.unwrap());
     assert_eq!(
         status_of(&pool, "lane-a").await.unwrap(),
         Some(LaneStatus::VerifiedDone)
     );
-    task.abort();
-    std::fs::remove_dir_all(&root).unwrap();
-}
-
-/// A claim recorded through another generation's runtime pokes no wake of this driver; its
-/// bounded rescan still finds it.
-#[tokio::test]
-async fn a_claim_recorded_through_another_runtime_is_found_by_the_rescan() {
-    let pool = ferryx_hub_core::storage::memory().await.unwrap();
-    let root = repo();
-    working_lane(&pool, "lane-a", &root).await;
-    let start = tokio::time::Instant::now();
-    let base = Utc::now();
-    let clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync> = Arc::new(move || {
-        base + chrono::Duration::from_std(tokio::time::Instant::now() - start).unwrap()
-    });
-    let mut driver = DueDriver::new(
-        pool.clone(),
-        ferryx_hub_engine::supervisor::SupervisorRuntime::new(),
-        None,
-    );
-    driver.clock = clock.clone();
-    let (armed, idle) = (driver.armed.clone(), driver.idle.clone());
-    let task = tokio::spawn(driver.run(Arc::new(Notify::new())));
-    // The driver read the store, found nothing due and parked.
-    idle.notified().await;
-    let cwd = root.to_string_lossy().into_owned();
-    let elsewhere = ferryx_hub_engine::supervisor::SupervisorRuntime::new();
-    claim_done(
-        &pool,
-        &elsewhere,
-        ClaimRequest {
-            target: ferryx_hub_engine::lanes::settle::SettleTarget {
-                key: "lane-a",
-                cwd: &cwd,
-            },
-            evidence: "marker exists",
-            advisory: None,
-        },
-        clock(),
-    )
-    .await
-    .unwrap();
-    // Frozen only for the advance, as above.
-    tokio::time::pause();
-    tokio::time::advance(ferryx_hub_engine::supervisor::dispatcher::DISPATCH_RESCAN).await;
-    tokio::time::resume();
-    tokio::time::timeout(Duration::from_secs(10), armed.notified())
-        .await
-        .expect("the rescan found the claim and parked on its deadline");
-    task.abort();
     std::fs::remove_dir_all(&root).unwrap();
 }
 

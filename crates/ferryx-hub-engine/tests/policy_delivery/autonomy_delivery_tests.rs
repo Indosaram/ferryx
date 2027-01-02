@@ -84,14 +84,15 @@ async fn action_loop_sets_quiet_wake_policy_for_bot_handled_items_while_owner_ur
         "owner-urgent items must keep wake policy"
     );
 
-    // When: action_loop flushes an enqueued item that is owner-urgent.
-    let older = (now - chrono::Duration::minutes(35)).to_rfc3339();
+    // When: action_loop gives an ignored owner-urgent item to the lead once more.
+    let older = now - chrono::Duration::hours(25);
     sqlx::query(
-        "INSERT INTO action_loop_outcomes(item_key, kind, source, line, status, attempts, enqueued_at, updated_at)
-         VALUES('inbox:stale-urgent', 'inbox_urgent', 'imessage', 'urgent item', 'enqueued', 1, ?, ?)",
+        "INSERT INTO action_loop_outcomes(item_key, kind, source, line, status, attempts, enqueued_at, updated_at, delivered_at_ms)
+         VALUES('inbox:stale-urgent', 'inbox_urgent', 'imessage', 'urgent item', 'enqueued', 1, ?, ?, ?)",
     )
-    .bind(&older)
-    .bind(&older)
+    .bind(older.to_rfc3339())
+    .bind(older.to_rfc3339())
+    .bind(older.timestamp_millis())
     .execute(&pool)
     .await
     .unwrap();

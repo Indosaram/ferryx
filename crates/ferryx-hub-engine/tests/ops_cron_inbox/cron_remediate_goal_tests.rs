@@ -340,7 +340,6 @@ pub async fn goal_hub(checkout: &Path, cwd: &Path, job: &str) -> (SqlitePool, i6
 /// The hub runtime with the owner DM set, posting nothing (its gate still records decisions).
 pub fn quiet_hub(pool: &SqlitePool, dir: &Path) -> Remediator {
     let mut hub = HubRuntime::new(pool.clone(), Some("owner-dm".into()));
-    hub.briefs = dir.join("briefs");
     hub.log_paths = vec![dir.join("missing.log")];
     hub.transport = false;
     Remediator {

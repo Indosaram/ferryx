@@ -648,6 +648,7 @@ async fn s09_a_cron_goal_whose_verifier_passes_completes_with_one_report() {
 
 #[tokio::test]
 async fn s10_a_cron_job_that_recovers_on_its_own_cancels_its_goal_silently() {
+    use super::completion::reports_of;
     use ferryx_hub::cron_remediate::tests::{clean_run, goal_hub, job_checkout, quiet_hub};
     let checkout = job_checkout(true);
     let cwd = checkout.join("jobs");
@@ -664,7 +665,7 @@ async fn s10_a_cron_job_that_recovers_on_its_own_cancels_its_goal_silently() {
         ferryx_hub::schedule::STARTED_BY_SCHEDULED,
     )
     .await;
-    let (_, _, state, detail) = the_goal(&pool).await;
+    let (goal_id, _, state, detail) = the_goal(&pool).await;
     assert_eq!(state, "cancelled");
     assert!(
         detail
@@ -678,13 +679,9 @@ async fn s10_a_cron_job_that_recovers_on_its_own_cancels_its_goal_silently() {
         "no message"
     );
     assert_eq!(
-        count(
-            &pool,
-            "SELECT COUNT(*) FROM supervisor_app_transcript WHERE request_id LIKE 'goal-report:%'"
-        )
-        .await,
-        0,
-        "no goal report"
+        reports_of(&pool, &goal_id).await,
+        Vec::<String>::new(),
+        "no goal notice"
     );
     let _ = std::fs::remove_dir_all(checkout);
 }

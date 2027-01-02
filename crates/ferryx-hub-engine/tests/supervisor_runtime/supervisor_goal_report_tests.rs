@@ -5,12 +5,15 @@ use ferryx_hub_engine::goals::contract::RequirementSpec;
 use ferryx_hub_engine::goals::types::GoalMode;
 use ferryx_hub_engine::supervisor::admission::OperationClass;
 use ferryx_hub_engine::supervisor::goal_report::*;
+use ferryx_hub_engine::supervisor::notice_relay::deliver_due;
 use ferryx_hub_engine::supervisor::ChannelProvider;
 use ferryx_hub_engine::supervisor::RunState;
 use ferryx_hub_engine::supervisor::{
     admit_request_bound, bind_channel, bind_project_host, create_project, ensure_identity,
-    AdmitRequest, AdmitTerms, ChannelAddress, ExecutionKind, ExecutionTarget,
+    AdmitRequest, AdmitTerms, ChannelAddress, ExecutionKind, ExecutionTarget, SupervisorRuntime,
 };
+use ferryx_hub_work::store::{self, Context};
+use ferryx_hub_work::{Attempt, BlockKind, Command, RunOutcome, Work};
 
 const OWNER: &str = "slack:T1:U-owner";
 const HOST: &str = "host-a";
@@ -82,19 +85,102 @@ impl Fixture {
     }
 }
 
-/// Moves the goal in the table the way a settle from the run would, without a live worker.
-/// A terminal state settles its lane first, in the same write order the goal path uses
-/// (migration 0067 refuses a goal that outran its lane).
-async fn settle(pool: &SqlitePool, goal_id: &str, state: RunState, detail: Option<&str>) {
-    ferryx_hub_work::testkit::show(pool, goal_id, state.as_str())
-        .await
-        .unwrap();
-    sqlx::query("UPDATE supervisor_goals SET state_detail = ? WHERE goal_id = ?")
-        .bind(detail)
+async fn load(pool: &SqlitePool, goal_id: &str) -> Work {
+    let mut conn = pool.acquire().await.unwrap();
+    store::load(&mut conn, goal_id).await.unwrap()
+}
+
+impl Fixture {
+    async fn command(&self, goal_id: &str, command: Command, now_ms: i64) {
+        let context = Context {
+            revocations: self.rt.revocations(),
+            now_ms,
+            delivery: None,
+        };
+        store::apply(&self.pool, &context, goal_id, command)
+            .await
+            .unwrap();
+    }
+
+    async fn hold(&self, goal_id: &str, kind: BlockKind, detail: &str) {
+        let hold = Command::OpenBlock {
+            kind,
+            reference: None,
+            detail: Some(detail.to_owned()),
+        };
+        self.command(goal_id, hold, now_ms()).await;
+    }
+
+    /// Claims the ready request and records that a worker started it.
+    async fn start(&self, goal_id: &str) -> Attempt {
+        let claim = Command::Claim {
+            run_id: format!("run-{goal_id}"),
+            harness_id: String::new(),
+            account_id: String::new(),
+        };
+        self.command(goal_id, claim, now_ms()).await;
+        let work = load(&self.pool, goal_id).await;
+        let dispatch = work.attempt().expect("an attempt in flight");
+        let attempt = Attempt {
+            request: dispatch.request,
+            generation: dispatch.generation,
+            run_id: dispatch
+                .run_id
+                .clone()
+                .expect("a claimed attempt names its run"),
+        };
+        let started = Command::Started {
+            attempt: attempt.clone(),
+            session: "pane-report".to_owned(),
+        };
+        self.command(goal_id, started, now_ms()).await;
+        attempt
+    }
+
+    /// Runs the goal to the end: the run succeeds, the check passes and the window runs out.
+    async fn complete(&self, goal_id: &str) {
+        let ended = Command::RunEnded {
+            attempt: self.start(goal_id).await,
+            outcome: RunOutcome::Ok {
+                response: "done".to_owned(),
+                waits: Vec::new(),
+            },
+            usage: None,
+        };
+        self.command(goal_id, ended, now_ms()).await;
+        let request_revision = load(&self.pool, goal_id).await.request_revision;
+        let passed = Command::CheckPassed {
+            request_revision,
+            evidence_id: "evidence".to_owned(),
+        };
+        self.command(goal_id, passed, now_ms()).await;
+        let finish = Command::Finish { request_revision };
+        self.command(goal_id, finish, now_ms() + WEEK_MS).await;
+    }
+
+    async fn deliver(&self) -> usize {
+        deliver_due(&self.pool, &self.rt, later()).await.unwrap()
+    }
+}
+
+const WEEK_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+fn now_ms() -> i64 {
+    chrono::Utc::now().timestamp_millis()
+}
+
+/// A time at which every notice written so far is due, one of a finished goal included.
+fn later() -> i64 {
+    now_ms() + WEEK_MS + 60_000
+}
+
+/// The transcript id and chat topic of the only notice of `goal_id`.
+async fn notice_key(pool: &SqlitePool, goal_id: &str) -> String {
+    sqlx::query_scalar("SELECT notice_key FROM work_outbox WHERE goal_id = ?")
         .bind(goal_id)
-        .execute(pool)
+        .fetch_one(pool)
         .await
-        .unwrap();
+        .unwrap()
 }
 
 async fn transcripts(pool: &SqlitePool) -> i64 {
@@ -116,111 +202,40 @@ async fn transcript_text(pool: &SqlitePool, request_id: &str) -> String {
 async fn a_completed_desktop_goal_is_reported_in_the_app_transcript_once() {
     let fx = fixture().await;
     let goal_id = fx.goal(fx.request(ChannelProvider::DESKTOP, None)).await;
-    settle(
-        &fx.pool,
-        &goal_id,
-        RunState::Completed,
-        Some("the fetch cache is wired"),
-    )
-    .await;
-    assert!(report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
+    fx.complete(&goal_id).await;
+    assert_eq!(fx.deliver().await, 1);
     assert_eq!(transcripts(&fx.pool).await, 1);
-    let text = transcript_text(&fx.pool, &report_key(&goal_id, 1, RunState::Completed)).await;
+    let text = transcript_text(&fx.pool, &notice_key(&fx.pool, &goal_id).await).await;
     assert!(text.starts_with("완료: Finish the fetch cache\n"), "{text}");
-    assert!(text.contains("the fetch cache is wired"), "{text}");
+    // Five parts; requirements nobody ran are not listed as checked.
+    for part in [
+        "결과: Ferryx가 모든 요구사항을 직접 확인했습니다.",
+        "바뀐 것:",
+        "확인한 것: 없음",
+        "확인하지 못한 것: ",
+        "다음:",
+    ] {
+        assert!(text.contains(part), "{part} missing from {text}");
+    }
     assert!(!text.contains("전달:"), "a goal with no delivery: {text}");
-    // The same settle again writes nothing.
-    assert!(!report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
+    // The same pass again writes nothing.
+    assert_eq!(fx.deliver().await, 0);
     assert_eq!(transcripts(&fx.pool).await, 1);
 }
 
 #[tokio::test]
-async fn a_degraded_phone_goal_is_reported_in_the_app_transcript() {
+async fn a_failed_phone_goal_is_reported_in_the_app_transcript() {
     let fx = fixture().await;
     let goal_id = fx.goal(fx.request(ChannelProvider::PHONE, None)).await;
-    settle(
-        &fx.pool,
-        &goal_id,
-        RunState::Degraded,
-        Some("the verifier failed"),
-    )
-    .await;
-    assert!(report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
-    assert_eq!(transcripts(&fx.pool).await, 1);
-    let text = transcript_text(&fx.pool, &report_key(&goal_id, 1, RunState::Degraded)).await;
-    assert!(text.starts_with("실패: Finish the fetch cache\n"), "{text}");
-}
-
-#[tokio::test]
-async fn an_awaiting_owner_goal_is_queued_into_its_slack_thread() {
-    let fx = fixture().await;
-    let address = ChannelAddress {
-        provider: ferryx_hub_engine::chat::slack::PROVIDER,
-        workspace_id: "T1".into(),
-        account_id: "B1".into(),
-        channel_id: "C1".into(),
-        thread_id: "111.222".into(),
-        owner_principal: OWNER.into(),
-    };
-    let binding = bind_channel(&fx.pool, &fx.supervisor_id, &address, None, None)
-        .await
-        .unwrap();
-    let goal_id = fx
-        .goal(fx.request(
-            ferryx_hub_engine::chat::slack::PROVIDER,
-            Some(binding.binding_id.clone()),
-        ))
+    fx.hold(&goal_id, BlockKind::RunFailed, "the verifier failed")
         .await;
-    let goal = ferryx_hub_engine::supervisor::goal_of(&fx.pool, &goal_id)
-        .await
-        .unwrap()
-        .unwrap();
-    // The transition hook is what reports a settle, so the goal moves the real way.
-    let hold = ferryx_hub_work::Command::OpenBlock {
-        kind: ferryx_hub_work::BlockKind::OwnerDecision,
-        reference: None,
-        detail: Some("which project should this run in?".to_owned()),
-    };
-    let context = ferryx_hub_work::store::Context {
-        revocations: fx.rt.revocations(),
-        now_ms: chrono::Utc::now().timestamp_millis(),
-        delivery: None,
-    };
-    ferryx_hub_work::store::apply(&fx.pool, &context, &goal.goal_id, hold)
-        .await
-        .unwrap();
-    ferryx_hub_engine::supervisor::after_settle(
-        &fx.pool,
-        &fx.rt,
-        &goal_id,
-        RunState::AwaitingOwner,
-    )
-    .await;
-    let session = session_of(
-        ferryx_hub_engine::chat::slack::PROVIDER,
-        "C1",
-        "111.222",
-        OWNER,
-    )
-    .storage_key();
-    let queued: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_outbox WHERE session_key = ?")
-        .bind(&session)
-        .fetch_one(&fx.pool)
-        .await
-        .unwrap();
-    assert_eq!(queued, 1);
-    let text: String = sqlx::query_scalar("SELECT text FROM chat_outbox WHERE session_key = ?")
-        .bind(&session)
-        .fetch_one(&fx.pool)
-        .await
-        .unwrap();
+    assert_eq!(fx.deliver().await, 1);
+    assert_eq!(transcripts(&fx.pool).await, 1);
+    let text = transcript_text(&fx.pool, &notice_key(&fx.pool, &goal_id).await).await;
     assert!(
-        text.starts_with("확인 필요: Finish the fetch cache\n"),
+        text.starts_with("실행에 실패했어요: Finish the fetch cache\n"),
         "{text}"
     );
-    assert_eq!(transcripts(&fx.pool).await, 0);
-    // Reporting it again finds the same topic in the same state and queues nothing.
-    assert!(!report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
 }
 
 /// A goal the owner asked for in his Telegram chat reports back in that chat, posted at
@@ -261,21 +276,10 @@ async fn a_telegram_goal_is_reported_in_its_private_chat_at_once() {
             Some(binding.binding_id),
         ))
         .await;
-    settle(
-        &fx.pool,
-        &goal_id,
-        RunState::Completed,
-        Some("the fetch cache is wired"),
-    )
-    .await;
+    fx.complete(&goal_id).await;
     let sent = std::sync::Arc::new(Sent(std::sync::Mutex::new(Vec::new())));
-    let reported = ferryx_hub_engine::chat::reply::with_transport(
-        sent.clone(),
-        report_settled(&fx.pool, &fx.rt, &goal_id),
-    )
-    .await
-    .unwrap();
-    assert!(reported);
+    let reported = ferryx_hub_engine::chat::reply::with_transport(sent.clone(), fx.deliver()).await;
+    assert_eq!(reported, 1);
     let session = session_of(
         ferryx_hub_engine::chat::telegram::PROVIDER,
         "4242",
@@ -316,8 +320,8 @@ async fn a_telegram_goal_is_reported_in_its_private_chat_at_once() {
 async fn a_running_goal_reports_nothing() {
     let fx = fixture().await;
     let goal_id = fx.goal(fx.request(ChannelProvider::DESKTOP, None)).await;
-    settle(&fx.pool, &goal_id, RunState::Running, Some("working")).await;
-    assert!(!report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
+    fx.start(&goal_id).await;
+    assert_eq!(fx.deliver().await, 0);
     assert_eq!(transcripts(&fx.pool).await, 0);
 }
 
@@ -325,15 +329,14 @@ async fn a_running_goal_reports_nothing() {
 async fn a_credential_line_never_reaches_the_report() {
     let fx = fixture().await;
     let goal_id = fx.goal(fx.request(ChannelProvider::DESKTOP, None)).await;
-    settle(
-        &fx.pool,
+    fx.hold(
         &goal_id,
-        RunState::Degraded,
-        Some("the verifier failed\n-----BEGIN PRIVATE KEY-----\nabc123"),
+        BlockKind::RunFailed,
+        "the verifier failed\n-----BEGIN PRIVATE KEY-----\nabc123",
     )
     .await;
-    assert!(report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
-    let text = transcript_text(&fx.pool, &report_key(&goal_id, 1, RunState::Degraded)).await;
+    assert_eq!(fx.deliver().await, 1);
+    let text = transcript_text(&fx.pool, &notice_key(&fx.pool, &goal_id).await).await;
     assert!(text.contains("the verifier failed"), "{text}");
     assert!(!text.contains("BEGIN"), "{text}");
 }
@@ -375,31 +378,13 @@ async fn outbox_texts(pool: &SqlitePool, session: &str) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn the_report_has_five_parts_and_unmet_requirements_are_checks_not_run() {
-    let fx = fixture().await;
-    let goal_id = fx.goal(fx.request(ChannelProvider::DESKTOP, None)).await;
-    settle(&fx.pool, &goal_id, RunState::Completed, Some("wired")).await;
-    report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap();
-    let text = transcript_text(&fx.pool, &report_key(&goal_id, 1, RunState::Completed)).await;
-    for part in [
-        "결과: wired",
-        "바뀐 것:",
-        "확인한 것: 없음",
-        "확인하지 못한 것: ",
-        "다음:",
-    ] {
-        assert!(text.contains(part), "{part} missing from {text}");
-    }
-}
-
-#[tokio::test]
 async fn a_phone_goal_reports_in_the_app_transcript_and_raises_one_push_notice() {
     let fx = fixture().await;
     let goal_id = fx.goal(fx.request(ChannelProvider::PHONE, None)).await;
     let mut notices = fx.rt.reports().subscribe();
-    settle(&fx.pool, &goal_id, RunState::Completed, Some("wired")).await;
-    assert!(report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
-    assert!(!report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
+    fx.complete(&goal_id).await;
+    assert_eq!(fx.deliver().await, 1);
+    assert_eq!(fx.deliver().await, 0);
     let mut mine = Vec::new();
     while let Ok(notice) = notices.try_recv() {
         if notice.goal_id == goal_id {
@@ -416,13 +401,13 @@ async fn a_phone_goal_reports_in_the_app_transcript_and_raises_one_push_notice()
 #[tokio::test]
 async fn a_report_notice_reaches_only_its_own_generations_forwarder() {
     let fx = fixture().await;
-    let ended = ferryx_hub_engine::supervisor::SupervisorRuntime::new();
-    let current = ferryx_hub_engine::supervisor::SupervisorRuntime::new();
+    let ended = SupervisorRuntime::new();
+    let current = SupervisorRuntime::new();
     let mut ended_notices = ended.reports().subscribe();
     let mut current_notices = current.reports().subscribe();
     let goal_id = fx.goal(fx.request(ChannelProvider::PHONE, None)).await;
-    settle(&fx.pool, &goal_id, RunState::Completed, Some("wired")).await;
-    assert!(report_settled(&fx.pool, &current, &goal_id).await.unwrap());
+    fx.complete(&goal_id).await;
+    assert_eq!(deliver_due(&fx.pool, &current, later()).await.unwrap(), 1);
     let notice = tokio::time::timeout(std::time::Duration::from_secs(5), current_notices.recv())
         .await
         .expect("the current generation's notice arrives")
@@ -445,17 +430,12 @@ async fn a_report_written_between_generations_reaches_the_fallback_forwarder() {
         .lock()
         .await;
     let fx = fixture().await;
-    let mut forwarded = ferryx_hub_engine::supervisor::SupervisorRuntime::fallback()
-        .reports()
-        .subscribe();
+    let mut forwarded = SupervisorRuntime::fallback().reports().subscribe();
     let goal_id = fx.goal(fx.request(ChannelProvider::PHONE, None)).await;
-    settle(&fx.pool, &goal_id, RunState::Completed, Some("wired")).await;
-    let between = ferryx_hub_engine::supervisor::SupervisorRuntime::current();
-    assert_eq!(
-        between.id(),
-        ferryx_hub_engine::supervisor::SupervisorRuntime::fallback().id()
-    );
-    assert!(report_settled(&fx.pool, &between, &goal_id).await.unwrap());
+    fx.complete(&goal_id).await;
+    let between = SupervisorRuntime::current();
+    assert_eq!(between.id(), SupervisorRuntime::fallback().id());
+    assert_eq!(deliver_due(&fx.pool, &between, later()).await.unwrap(), 1);
     let notice = loop {
         let notice = tokio::time::timeout(std::time::Duration::from_secs(5), forwarded.recv())
             .await
@@ -473,8 +453,8 @@ async fn a_desktop_goal_raises_no_push_notice() {
     let fx = fixture().await;
     let goal_id = fx.goal(fx.request(ChannelProvider::DESKTOP, None)).await;
     let mut notices = fx.rt.reports().subscribe();
-    settle(&fx.pool, &goal_id, RunState::Degraded, Some("failed")).await;
-    report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap();
+    fx.hold(&goal_id, BlockKind::RunFailed, "failed").await;
+    assert_eq!(fx.deliver().await, 1);
     while let Ok(notice) = notices.try_recv() {
         assert_ne!(notice.goal_id, goal_id);
     }
@@ -482,18 +462,19 @@ async fn a_desktop_goal_raises_no_push_notice() {
 
 #[tokio::test]
 async fn each_settle_kind_of_a_slack_goal_is_queued_in_its_thread_once() {
-    for (state, headline) in [
-        (RunState::Completed, "완료: Finish the fetch cache"),
-        (RunState::Degraded, "실패: Finish the fetch cache"),
+    for (failed, headline) in [
+        (false, "완료: Finish the fetch cache"),
+        (true, "실행에 실패했어요: Finish the fetch cache"),
     ] {
         let fx = fixture().await;
         let (goal_id, session) = slack_goal(&fx).await;
-        settle(&fx.pool, &goal_id, state, Some("detail")).await;
-        assert!(report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
-        assert!(
-            !report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap(),
-            "replay after a restart"
-        );
+        if failed {
+            fx.hold(&goal_id, BlockKind::RunFailed, "detail").await;
+        } else {
+            fx.complete(&goal_id).await;
+        }
+        assert_eq!(fx.deliver().await, 1);
+        assert_eq!(fx.deliver().await, 0, "replay after a restart");
         let texts = outbox_texts(&fx.pool, &session).await;
         assert_eq!(texts.len(), 1, "{texts:?}");
         assert!(texts[0].starts_with(headline), "{}", texts[0]);
@@ -509,28 +490,25 @@ async fn each_settle_kind_of_a_slack_goal_is_queued_in_its_thread_once() {
 async fn a_second_owner_hold_of_a_new_revision_is_a_new_report() {
     let fx = fixture().await;
     let (goal_id, session) = slack_goal(&fx).await;
-    settle(
-        &fx.pool,
-        &goal_id,
-        RunState::AwaitingOwner,
-        Some("which project?"),
-    )
-    .await;
-    assert!(report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
-    sqlx::query("UPDATE supervisor_goals SET revision = 3 WHERE goal_id = ?")
-        .bind(&goal_id)
-        .execute(&fx.pool)
-        .await
-        .unwrap();
-    assert!(report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
+    fx.hold(&goal_id, BlockKind::OwnerDecision, "which project?")
+        .await;
+    assert_eq!(fx.deliver().await, 1);
+    let approve = Command::Approve {
+        revision: load(&fx.pool, &goal_id).await.revision,
+        grant_present: true,
+    };
+    fx.command(&goal_id, approve, now_ms()).await;
+    fx.hold(&goal_id, BlockKind::OwnerDecision, "which project?")
+        .await;
+    assert_eq!(fx.deliver().await, 1);
     assert_eq!(outbox_texts(&fx.pool, &session).await.len(), 2);
 }
 
 #[cfg(feature = "hub-slack")]
 async fn uncertain_report(fx: &Fixture) -> (String, i64) {
     let (goal_id, session) = slack_goal(fx).await;
-    settle(&fx.pool, &goal_id, RunState::Completed, Some("wired")).await;
-    report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap();
+    fx.complete(&goal_id).await;
+    assert_eq!(fx.deliver().await, 1);
     let outbox: i64 = sqlx::query_scalar("SELECT id FROM chat_outbox WHERE session_key = ?")
         .bind(&session)
         .fetch_one(&fx.pool)
@@ -616,57 +594,21 @@ async fn an_uncertain_report_missing_from_the_thread_stays_uncertain_and_is_not_
     assert_eq!(posted(&calls), 0);
 }
 
-const FIVE_PARTS: [&str; 5] = [
-    "결과: which project?",
-    "바뀐 것:",
-    "확인한 것:",
-    "확인하지 못한 것:",
-    "다음:",
-];
-
 #[tokio::test]
-async fn an_app_needs_owner_settle_posts_one_five_part_report_and_a_replay_adds_none() {
-    let fx = fixture().await;
-    let goal_id = fx.goal(fx.request(ChannelProvider::DESKTOP, None)).await;
-    settle(
-        &fx.pool,
-        &goal_id,
-        RunState::AwaitingOwner,
-        Some("which project?"),
-    )
-    .await;
-    assert!(report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
-    let text = transcript_text(&fx.pool, &report_key(&goal_id, 1, RunState::AwaitingOwner)).await;
-    assert!(
-        text.starts_with("확인 필요: Finish the fetch cache\n"),
-        "{text}"
-    );
-    for part in FIVE_PARTS {
-        assert!(text.contains(part), "{part} missing from {text}");
-    }
-    // The same settle called again, as after a restart, writes no second row.
-    assert!(!report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
-    assert_eq!(transcripts(&fx.pool).await, 1);
-}
-
-#[tokio::test]
-async fn a_phone_needs_owner_settle_posts_one_report_and_one_push_notice_and_a_replay_adds_none() {
+async fn a_phone_needs_owner_hold_posts_one_report_and_one_push_notice_and_a_replay_adds_none() {
     let fx = fixture().await;
     let goal_id = fx.goal(fx.request(ChannelProvider::PHONE, None)).await;
     let mut notices = fx.rt.reports().subscribe();
-    settle(
-        &fx.pool,
-        &goal_id,
-        RunState::AwaitingOwner,
-        Some("which project?"),
-    )
-    .await;
-    assert!(report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
-    assert!(!report_settled(&fx.pool, &fx.rt, &goal_id).await.unwrap());
-    let text = transcript_text(&fx.pool, &report_key(&goal_id, 1, RunState::AwaitingOwner)).await;
-    for part in FIVE_PARTS {
-        assert!(text.contains(part), "{part} missing from {text}");
-    }
+    fx.hold(&goal_id, BlockKind::OwnerDecision, "which project?")
+        .await;
+    assert_eq!(fx.deliver().await, 1);
+    assert_eq!(fx.deliver().await, 0);
+    let text = transcript_text(&fx.pool, &notice_key(&fx.pool, &goal_id).await).await;
+    assert!(
+        text.starts_with("승인이 필요해요: Finish the fetch cache\n"),
+        "{text}"
+    );
+    assert!(text.contains("which project?"), "{text}");
     assert_eq!(transcripts(&fx.pool).await, 1);
     let mut mine = Vec::new();
     while let Ok(notice) = notices.try_recv() {

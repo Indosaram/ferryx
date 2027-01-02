@@ -12,7 +12,7 @@ use sqlx::SqlitePool;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
 
-use super::completion::{git, judge, ScriptedSupervisor, Turn, COMPLETE, HOST};
+use super::completion::{git, judge, reports_of, ScriptedSupervisor, Turn, COMPLETE, HOST};
 use ferryx_hub::agent_control::RecordingControl;
 use ferryx_hub::error::Result;
 use ferryx_hub::goals::contract::RequirementSpec;
@@ -21,7 +21,6 @@ use ferryx_hub::supervisor::admission::OperationClass;
 use ferryx_hub::supervisor::completion::{
     CompletionDriver, Verification, REVIEW_DEFECTS, REVIEW_PENDING,
 };
-use ferryx_hub::supervisor::goal_report::report_settled;
 use ferryx_hub::supervisor::orchestration::{AgentHost, HarnessInfo, RunEnd, RunEvent, RunRequest};
 use ferryx_hub::supervisor::owner_commands::resume;
 use ferryx_hub::supervisor::parts_finish::{committed_files, integrate, Integration};
@@ -253,9 +252,10 @@ impl Split {
 
     /// Completes a goal as a committed settlement does, without reporting it.
     pub(super) async fn complete(&self, goal_id: &str) {
-        ferryx_hub_work::testkit::put(&self.pool, goal_id, ferryx_hub_work::Phase::Done, &[])
+        ferryx_hub_work::testkit::put(&self.pool, goal_id, ferryx_hub_work::Phase::Checking, &[])
             .await
             .unwrap();
+        crate::work::complete(&self.pool, goal_id).await;
     }
 
     /// The parent's queued run settled and is about to be graded.
@@ -622,15 +622,12 @@ async fn a_crash_between_merge_and_report_still_gives_one_report() {
     ));
     split.complete(&split.parent).await;
 
-    assert!(!report_settled(&split.pool, &split.rt, &child)
-        .await
-        .unwrap());
-    assert!(report_settled(&split.pool, &split.rt, &split.parent)
-        .await
-        .unwrap());
-    assert!(!report_settled(&split.pool, &split.rt, &split.parent)
-        .await
-        .unwrap());
+    assert_eq!(
+        reports_of(&split.pool, &child).await,
+        Vec::<String>::new(),
+        "the parent speaks for its part"
+    );
+    assert_eq!(reports_of(&split.pool, &split.parent).await.len(), 1);
 
     let reports: Vec<String> = sqlx::query_scalar("SELECT text FROM supervisor_app_transcript")
         .fetch_all(&split.pool)
@@ -753,13 +750,9 @@ async fn paired_host_goal_completes_without_review_and_reports_not_reviewed() {
             .is_none()
     );
     split.complete(&split.parent).await;
-    assert!(report_settled(&split.pool, &split.rt, &split.parent)
-        .await
-        .unwrap());
-    let report: String = sqlx::query_scalar("SELECT text FROM supervisor_app_transcript LIMIT 1")
-        .fetch_one(&split.pool)
-        .await
-        .unwrap();
+    let reports = reports_of(&split.pool, &split.parent).await;
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    let report = &reports[0];
     assert!(
         report.contains("not reviewed") || report.contains("리뷰하지 않음"),
         "{report}"
@@ -789,13 +782,9 @@ async fn unsplit_goal_with_own_worktree_unchanged_reports_no_not_reviewed_note()
     let split = Split::new("a.txt").await;
     split.parent_tree().await;
     split.complete(&split.parent).await;
-    assert!(report_settled(&split.pool, &split.rt, &split.parent)
-        .await
-        .unwrap());
-    let report: String = sqlx::query_scalar("SELECT text FROM supervisor_app_transcript LIMIT 1")
-        .fetch_one(&split.pool)
-        .await
-        .unwrap();
+    let reports = reports_of(&split.pool, &split.parent).await;
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    let report = &reports[0];
     assert!(
         !report.contains("not reviewed") && !report.contains("리뷰하지 않음"),
         "{report}"
@@ -808,13 +797,9 @@ async fn unsplit_goal_with_uncommitted_changes_and_no_commits_reports_not_review
     let tree = split.parent_tree().await;
     std::fs::write(tree.join("untracked.txt"), "draft\n").unwrap();
     split.complete(&split.parent).await;
-    assert!(report_settled(&split.pool, &split.rt, &split.parent)
-        .await
-        .unwrap());
-    let report: String = sqlx::query_scalar("SELECT text FROM supervisor_app_transcript LIMIT 1")
-        .fetch_one(&split.pool)
-        .await
-        .unwrap();
+    let reports = reports_of(&split.pool, &split.parent).await;
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    let report = &reports[0];
     assert!(
         report.contains("not reviewed") || report.contains("리뷰하지 않음"),
         "{report}"
@@ -827,13 +812,9 @@ async fn unsplit_goal_with_deleted_worktree_still_delivers_report() {
     let tree = split.parent_tree().await;
     std::fs::remove_dir_all(&tree).unwrap();
     split.complete(&split.parent).await;
-    assert!(report_settled(&split.pool, &split.rt, &split.parent)
-        .await
-        .unwrap());
-    let report: String = sqlx::query_scalar("SELECT text FROM supervisor_app_transcript LIMIT 1")
-        .fetch_one(&split.pool)
-        .await
-        .unwrap();
+    let reports = reports_of(&split.pool, &split.parent).await;
+    assert_eq!(reports.len(), 1, "{reports:?}");
+    let report = &reports[0];
     assert!(
         !report.contains("not reviewed") && !report.contains("리뷰하지 않음"),
         "{report}"

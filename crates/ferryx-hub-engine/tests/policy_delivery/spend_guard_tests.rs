@@ -507,6 +507,24 @@ async fn goal_waits(pool: &SqlitePool, reason: Option<&str>) {
         .unwrap();
 }
 
+/// [`pinned_goal`] with its result under check, the wait of a goal that is told here.
+async fn checking_goal(pool: &SqlitePool) -> String {
+    let goal = pinned_goal(pool, "provider/large").await;
+    testkit::put(pool, &goal, Phase::Checking, &[])
+        .await
+        .unwrap();
+    goal
+}
+
+/// A task that is to run is told by its `capacity` block, not by a line here.
+#[tokio::test]
+async fn a_task_held_before_its_run_has_no_line_of_its_own() {
+    let pool = ferryx_hub_core::storage::memory().await.unwrap();
+    pinned_goal(&pool, "provider/large").await;
+    goal_waits(&pool, Some("over the limit")).await;
+    assert!(waiting_here(&pool).await.is_empty());
+}
+
 /// The lines of what waits here now.
 async fn waiting_here(pool: &SqlitePool) -> Vec<(String, String)> {
     waits(&mut pool.acquire().await.unwrap()).await.unwrap()
@@ -540,7 +558,7 @@ async fn a_waiting_task_is_told_only_while_it_waits() {
         ),
     ] {
         let pool = ferryx_hub_core::storage::memory().await.unwrap();
-        let goal = pinned_goal(&pool, "provider/large").await;
+        let goal = checking_goal(&pool).await;
         for why in ["harness omo is not installed", "harness claude is fenced"] {
             goal_waits(&pool, Some(why)).await;
             for _ in 0..2 {
@@ -597,7 +615,7 @@ async fn a_held_delivery_review_is_told_while_it_waits() {
 #[tokio::test]
 async fn a_wait_is_told_once_a_day_and_only_its_delivery_counts() {
     let pool = ferryx_hub_core::storage::memory().await.unwrap();
-    pinned_goal(&pool, "provider/large").await;
+    checking_goal(&pool).await;
     let day = chrono::Utc::now().date_naive();
     for _ in 0..2 {
         goal_waits(&pool, Some("over the limit")).await;
@@ -671,7 +689,7 @@ async fn only_a_check_that_is_not_repeated_is_kept_as_missed() {
 #[tokio::test]
 async fn what_waits_on_a_standby_is_not_told() {
     let pool = ferryx_hub_core::storage::memory().await.unwrap();
-    pinned_goal(&pool, "provider/large").await;
+    checking_goal(&pool).await;
     goal_waits(&pool, Some("harness omo is not installed")).await;
     let cause = ferryx_hub_engine::usage::CallCause::new(ferryx_hub_engine::lanes::kibitzer::CAUSE);
     let held = note_check(&pool, Some("signed out"));
@@ -691,7 +709,7 @@ async fn what_waits_on_a_standby_is_not_told() {
 #[tokio::test]
 async fn nothing_that_waits_is_told_under_a_stop() {
     let pool = ferryx_hub_core::storage::memory().await.unwrap();
-    pinned_goal(&pool, "provider/large").await;
+    checking_goal(&pool).await;
     goal_waits(&pool, Some("over the limit")).await;
     assert_eq!(waiting_here(&pool).await.len(), 1);
     ferryx_hub_engine::supervisor::owner_commands::stop_all(&pool)
