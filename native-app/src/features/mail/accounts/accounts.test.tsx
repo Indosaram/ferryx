@@ -397,10 +397,10 @@ test("an Exchange account shows one server field and saves it to both hosts", as
   const ews = {
     ...full("e"),
     protocol: "ews",
-    imap_host: "[https://mail.corp.example/ews](https://mail.corp.example/ews)",
+    imap_host: "https://mail.corp.example/ews",
     imap_port: 443,
     imap_encryption: "Tls",
-    smtp_host: "[https://mail.corp.example/ews](https://mail.corp.example/ews)",
+    smtp_host: "https://mail.corp.example/ews",
     smtp_port: 443,
     smtp_encryption: "Tls",
   } as Account;
@@ -408,11 +408,11 @@ test("an Exchange account shows one server field and saves it to both hosts", as
   const phone = await openMail(mail);
   await press("mail-account-e");
   await phone.settled();
-  expect(screen.getByTestId("account-server").props.value).toBe("[https://mail.corp.example/ews](https://mail.corp.example/ews)");
+  expect(screen.getByTestId("account-server").props.value).toBe("https://mail.corp.example/ews");
   expect(screen.queryByTestId("imap-host")).toBeNull();
   expect(screen.queryByTestId("smtp-host")).toBeNull();
-  await type("account-server", "[https://mail2.corp.example/ews](https://mail2.corp.example/ews)");
+  await type("account-server", "https://mail2.corp.example/ews");
   await press("account-save");
   await phone.settled();
-  expect(mail.called("UpdateAccount")).toEqual([[{ id: "e", imap_host: "[https://mail2.corp.example/ews](https://mail2.corp.example/ews)", smtp_host: "[https://mail2.corp.example/ews](https://mail2.corp.example/ews)" }]]);
+  expect(mail.called("UpdateAccount")).toEqual([[{ id: "e", imap_host: "https://mail2.corp.example/ews", smtp_host: "https://mail2.corp.example/ews" }]]);
 });
