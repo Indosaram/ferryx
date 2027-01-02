@@ -116,6 +116,54 @@ pub async fn push_apns_unsubscribe(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `POST /api/v1/push/fcm`: an Android install registers its FCM registration token (and
+/// optional E2EE `sealKeyB64`), returning `{ ok: true, grant }`.
+pub async fn push_fcm_subscribe(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+    Json(payload): Json<crate::remote::push::PushFcmSubscribeRequest>,
+) -> Result<Json<PushRegisterResponse>, (StatusCode, String)> {
+    let device = authenticate_bearer(&state, &headers).await?;
+    let device_id = device.id.clone();
+    let prefs = (payload.phone_finished_mode.is_some()
+        || payload.phone_error_enabled.is_some()
+        || payload.phone_loudness.is_some())
+    .then_some(crate::remote::push::PushPreferences {
+        phone_needs_input: Some(payload.phone_needs_input),
+        phone_finished_mode: payload.phone_finished_mode,
+        phone_error_enabled: payload.phone_error_enabled,
+        phone_loudness: payload.phone_loudness,
+    });
+    let seal_key_update = payload.seal_key_b64.map(Some);
+    push_store_write(&state, move |store| {
+        store.subscribe_fcm_with_options(
+            &device_id,
+            &payload.token,
+            payload.phone_needs_input,
+            prefs.as_ref(),
+            seal_key_update,
+        )
+    })
+    .await?;
+    Ok(Json(PushRegisterResponse {
+        ok: true,
+        grant: device.id,
+    }))
+}
+
+/// `POST /api/v1/push/fcm/unsubscribe`: drops every FCM registration owned by the calling device.
+pub async fn push_fcm_unsubscribe(
+    State(state): State<Arc<RemoteGatewayState>>,
+    headers: HeaderMap,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let device = authenticate_bearer(&state, &headers).await?;
+    push_store_write(&state, move |store| {
+        store.unsubscribe_fcm_device(&device.id)
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub async fn push_preferences(
     State(state): State<Arc<RemoteGatewayState>>,
     headers: HeaderMap,
@@ -215,19 +263,18 @@ pub async fn push_test(
 ) -> Result<Json<PushTestResponse>, (StatusCode, String)> {
     use crate::remote::push::{AgentStateNotification, SendOutcome};
     let device = authenticate_bearer(&state, &headers).await?;
-    let apns_targets = state.push.store.apns_for_device(&device.id);
+    let targets = state.push.store.subscriptions_for_device(&device.id);
     if apns_targets.is_empty() || state.auth_manager.live_device(&device.id).is_none() {
         return Err((
             StatusCode::NOT_FOUND,
             "No push subscription for this device".into(),
         ));
     }
-    // A token is registered but this daemon holds no Apple key, so nothing can be sent to it.
-    // Answering 200 would tell the phone its alerts work when the alert never left here.
-    if state.push.apns().await.is_none() {
+    if state.push.apns().await.is_none() && state.push.relay().is_none() {
         return Err((
             StatusCode::BAD_GATEWAY,
-            "APNs is not configured on this computer, so the test alert was not sent".into(),
+            "No push transport is configured on this computer, so the test alert was not sent"
+                .into(),
         ));
     }
     let notification = AgentStateNotification {
@@ -241,8 +288,8 @@ pub async fn push_test(
     };
     // Route through PushActor's serialized FIFO outbound queue so per-device seal_seqs stay
     // strictly monotonic with concurrent alert and clear deliveries.
-    let mut outcomes = Vec::with_capacity(apns_targets.len());
-    for sub in apns_targets {
+    let mut outcomes = Vec::with_capacity(targets.len());
+    for sub in targets {
         outcomes.push(
             state
                 .push_actor
@@ -255,14 +302,20 @@ pub async fn push_test(
         .filter(|o| **o == SendOutcome::Delivered)
         .count();
     let removed = outcomes.iter().filter(|o| **o == SendOutcome::Gone).count();
-    if delivered == 0 && removed < outcomes.len() {
+    if delivered == 0 {
         let reason = outcomes
             .iter()
             .find_map(|outcome| match outcome {
                 SendOutcome::Failed(reason) => Some(reason.clone()),
                 _ => None,
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|| {
+                if removed > 0 {
+                    "Push token was rejected by the push service and removed".into()
+                } else {
+                    "No test alert was delivered".into()
+                }
+            });
         return Err((StatusCode::BAD_GATEWAY, reason));
     }
     Ok(Json(PushTestResponse {

@@ -301,6 +301,123 @@ pub struct PushApnsSubscribeRequest {
     pub seal_key_b64: Option<String>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PushFcmSubscribeRequest {
+    pub token: String,
+    #[serde(default = "default_true")]
+    pub phone_needs_input: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone_finished_mode: Option<FinishedMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone_error_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phone_loudness: Option<LoudnessOverridesPatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seal_key_b64: Option<String>,
+}
+
+/// A registered Android device: its Firebase Cloud Messaging registration token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FcmSubscription {
+    pub device_id: String,
+    pub token: String,
+    #[serde(default = "default_true")]
+    pub needs_input: bool,
+    #[serde(default)]
+    pub finished_mode: FinishedMode,
+    #[serde(default = "default_true")]
+    pub error_enabled: bool,
+    #[serde(default)]
+    pub loudness: LoudnessOverrides,
+}
+
+impl FcmSubscription {
+    /// Non-empty bounded printable ASCII without whitespace or control characters.
+    pub fn valid_token(token: &str) -> bool {
+        (1..=4096).contains(&token.len())
+            && token
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && !b.is_ascii_whitespace())
+    }
+}
+
+/// Delivery channel for a stored mobile push registration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PushChannel {
+    Apns {
+        environment: crate::apns::ApnsEnvironment,
+    },
+    Fcm,
+}
+
+/// Unified view of either an APNs or an FCM registration for arbitration and dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushSubscription {
+    pub device_id: String,
+    pub token: String,
+    pub channel: PushChannel,
+    pub needs_input: bool,
+    pub finished_mode: FinishedMode,
+    pub error_enabled: bool,
+    pub loudness: LoudnessOverrides,
+}
+
+impl PushSubscription {
+    pub fn alert_key(&self) -> String {
+        match self.channel {
+            PushChannel::Apns { .. } => format!("apns:{}", self.token),
+            PushChannel::Fcm => format!("fcm:{}", self.token),
+        }
+    }
+
+    pub fn as_apns(&self) -> Option<crate::apns::ApnsSubscription> {
+        let PushChannel::Apns { environment } = self.channel else {
+            return None;
+        };
+        Some(crate::apns::ApnsSubscription {
+            device_id: self.device_id.clone(),
+            token: self.token.clone(),
+            environment,
+            needs_input: self.needs_input,
+            finished_mode: self.finished_mode,
+            error_enabled: self.error_enabled,
+            loudness: self.loudness,
+        })
+    }
+}
+
+impl From<crate::apns::ApnsSubscription> for PushSubscription {
+    fn from(sub: crate::apns::ApnsSubscription) -> Self {
+        Self {
+            device_id: sub.device_id,
+            token: sub.token,
+            channel: PushChannel::Apns {
+                environment: sub.environment,
+            },
+            needs_input: sub.needs_input,
+            finished_mode: sub.finished_mode,
+            error_enabled: sub.error_enabled,
+            loudness: sub.loudness,
+        }
+    }
+}
+
+impl From<FcmSubscription> for PushSubscription {
+    fn from(sub: FcmSubscription) -> Self {
+        Self {
+            device_id: sub.device_id,
+            token: sub.token,
+            channel: PushChannel::Fcm,
+            needs_input: sub.needs_input,
+            finished_mode: sub.finished_mode,
+            error_enabled: sub.error_enabled,
+            loudness: sub.loudness,
+        }
+    }
+}
+
 /// Body of `POST /api/push/preferences`. Absent fields keep their stored value; explicit `null`
 /// on a `phoneLoudness` field clears that kind back to its default.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -324,6 +441,9 @@ struct PersistedPushStore {
     /// iOS devices registered through APNs, keyed by device token.
     #[serde(default)]
     apns: Vec<crate::apns::ApnsSubscription>,
+    /// Android devices registered through Firebase Cloud Messaging, keyed by registration token.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    fcm: Vec<FcmSubscription>,
     /// Session refs the owner muted: they stay in the panel and never push.
     #[serde(default)]
     muted_sessions: BTreeSet<String>,
@@ -388,12 +508,79 @@ impl SealSeqState {
     }
 }
 
-/// APNs registrations, each owned by one paired device id.
+fn normalize_seal_key_update(
+    seal_key_b64: Option<Option<String>>,
+) -> Result<Option<Option<String>>, PushStoreError> {
+    match seal_key_b64 {
+        Some(Some(ref key)) => {
+            use base64::Engine as _;
+            let decoded = ferryx_remote_core::push_seal::decode_key_b64(key)
+                .map_err(|_| PushStoreError::InvalidEndpoint)?;
+            Ok(Some(Some(
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(decoded.as_ref()),
+            )))
+        }
+        Some(None) => Ok(Some(None)),
+        None => Ok(None),
+    }
+}
+
+fn apply_seal_key_update(
+    device_id: &str,
+    seal_update: Option<Option<String>>,
+    seal_keys: &mut HashMap<String, String>,
+    seal_seqs: &mut SealSeqState,
+) {
+    let Some(seal_update) = seal_update else {
+        return;
+    };
+    match seal_update {
+        Some(key) => {
+            let unchanged = seal_keys
+                .get(device_id)
+                .is_some_and(|existing| existing == &key);
+            seal_keys.insert(device_id.to_string(), key);
+            if !unchanged {
+                seal_seqs.remove(device_id);
+            }
+        }
+        None => {
+            seal_keys.remove(device_id);
+            seal_seqs.remove(device_id);
+        }
+    }
+}
+
+fn apply_prefs_fields(
+    needs_input: &mut bool,
+    finished_mode: &mut FinishedMode,
+    error_enabled: &mut bool,
+    loudness: &mut LoudnessOverrides,
+    prefs: &PushPreferences,
+) {
+    if let Some(val) = prefs.phone_needs_input {
+        *needs_input = val;
+    }
+    if let Some(mode) = prefs.phone_finished_mode {
+        *finished_mode = mode;
+    }
+    if let Some(val) = prefs.phone_error_enabled {
+        *error_enabled = val;
+    }
+    if let Some(patch) = &prefs.phone_loudness {
+        loudness.apply_patch(patch);
+    }
+}
+
+/// Mobile push registrations (APNs and FCM), each owned by one paired device id.
+/// Canonical lock order: `apns -> fcm -> muted -> seal_keys -> seal_seqs`.
 #[derive(Debug, Default)]
 pub struct PushStore {
     /// iOS tokens, keyed by the token itself so one device cannot register twice.
     apns: Mutex<HashMap<String, crate::apns::ApnsSubscription>>,
-    /// Locked only while `apns` is held or alone, never the other way round.
+    /// Android FCM tokens, keyed by the token itself.
+    fcm: Mutex<HashMap<String, FcmSubscription>>,
+    /// Locked only after `apns`/`fcm` or alone, never before them.
     muted: Mutex<BTreeSet<String>>,
     /// Per-device E2EE push seal keys keyed by `device_id`.
     seal_keys: Mutex<HashMap<String, String>>,
@@ -419,10 +606,11 @@ impl PushStore {
                 None
             }
         });
-        let (apns, muted, seal_keys, seal_seqs) = persisted
+        let (apns, fcm, muted, seal_keys, seal_seqs) = persisted
             .map(|store| {
                 (
                     store.apns,
+                    store.fcm,
                     store.muted_sessions,
                     store.seal_keys,
                     store.seal_seqs,
@@ -433,8 +621,13 @@ impl PushStore {
             .into_iter()
             .map(|sub| (sub.token.clone(), sub))
             .collect();
+        let fcm = fcm
+            .into_iter()
+            .map(|sub| (sub.token.clone(), sub))
+            .collect();
         Self {
             apns: Mutex::new(apns),
+            fcm: Mutex::new(fcm),
             muted: Mutex::new(muted),
             seal_keys: Mutex::new(seal_keys),
             seal_seqs: Mutex::new(SealSeqState::from_persisted(seal_seqs)),
@@ -445,6 +638,7 @@ impl PushStore {
     fn persist_locked(
         &self,
         apns: &HashMap<String, crate::apns::ApnsSubscription>,
+        fcm: &HashMap<String, FcmSubscription>,
         muted: &BTreeSet<String>,
         seal_keys: &HashMap<String, String>,
         seal_seqs: &SealSeqState,
@@ -454,10 +648,13 @@ impl PushStore {
         };
         let mut apns: Vec<_> = apns.values().cloned().collect();
         apns.sort_by(|a, b| a.token.cmp(&b.token));
+        let mut fcm: Vec<_> = fcm.values().cloned().collect();
+        fcm.sort_by(|a, b| a.token.cmp(&b.token));
         ferryx_foundation::remote_paths::write_private_json(
             path,
             &PersistedPushStore {
                 apns,
+                fcm,
                 muted_sessions: muted.clone(),
                 seal_keys: seal_keys.clone(),
                 seal_seqs: seal_seqs.persisted_snapshot(),
@@ -468,11 +665,12 @@ impl PushStore {
     fn persist(
         &self,
         apns: &HashMap<String, crate::apns::ApnsSubscription>,
+        fcm: &HashMap<String, FcmSubscription>,
         muted: &BTreeSet<String>,
     ) -> std::io::Result<()> {
         let seal_keys = self.seal_keys.lock();
         let seal_seqs = self.seal_seqs.lock();
-        self.persist_locked(apns, muted, &seal_keys, &seal_seqs)
+        self.persist_locked(apns, fcm, muted, &seal_keys, &seal_seqs)
     }
 
     /// Registers or rotates the E2EE push seal key for `device_id`. If the key changed, its
@@ -483,41 +681,18 @@ impl PushStore {
         device_id: &str,
         seal_key_b64: Option<String>,
     ) -> Result<(), PushStoreError> {
-        use base64::Engine as _;
-        let normalized = match seal_key_b64 {
-            Some(ref key) => {
-                let decoded = ferryx_remote_core::push_seal::decode_key_b64(key)
-                    .map_err(|_| PushStoreError::InvalidEndpoint)?;
-                Some(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(decoded.as_ref()))
-            }
-            None => None,
-        };
+        let normalized = normalize_seal_key_update(Some(seal_key_b64))?;
         let apns = self.apns.lock();
+        let fcm = self.fcm.lock();
         let muted = self.muted.lock();
-        let prev_keys;
-        let prev_seqs;
-        {
-            let mut keys = self.seal_keys.lock();
-            let mut seqs = self.seal_seqs.lock();
-            prev_keys = keys.clone();
-            prev_seqs = seqs.clone();
-            match normalized {
-                Some(key) => {
-                    let unchanged = keys.get(device_id).is_some_and(|existing| existing == &key);
-                    keys.insert(device_id.to_string(), key);
-                    if !unchanged {
-                        seqs.remove(device_id);
-                    }
-                }
-                None => {
-                    keys.remove(device_id);
-                    seqs.remove(device_id);
-                }
-            }
-        }
-        if let Err(error) = self.persist(&apns, &muted) {
-            *self.seal_keys.lock() = prev_keys;
-            *self.seal_seqs.lock() = prev_seqs;
+        let mut keys = self.seal_keys.lock();
+        let mut seqs = self.seal_seqs.lock();
+        let prev_keys = keys.clone();
+        let prev_seqs = seqs.clone();
+        apply_seal_key_update(device_id, normalized, &mut keys, &mut seqs);
+        if let Err(error) = self.persist_locked(&apns, &fcm, &muted, &keys, &seqs) {
+            *keys = prev_keys;
+            *seqs = prev_seqs;
             return Err(error.into());
         }
         Ok(())
@@ -534,7 +709,7 @@ impl PushStore {
     /// and floor advance) if persistence fails.
     pub fn next_seal_seq(&self, device_id: &str) -> Result<u64, PushStoreError> {
         // Fast path: advance strictly in memory when `next` is still within the already-persisted
-        // high-water floor, avoiding `apns`/`muted` contention and atomic disk writes.
+        // high-water floor, avoiding map contention and atomic disk writes.
         {
             let mut seqs = self.seal_seqs.lock();
             let current = seqs.current.get(device_id).copied().unwrap_or(0);
@@ -546,9 +721,9 @@ impl PushStore {
             }
         }
 
-        // Slow path: acquire locks in canonical order (`apns -> muted -> seal_keys -> seal_seqs`)
-        // and persist a new high-water mark (`next + SEAL_SEQ_PERSIST_STRIDE - 1`).
+        // Slow path: acquire locks in canonical order and persist a new high-water mark.
         let apns = self.apns.lock();
+        let fcm = self.fcm.lock();
         let muted = self.muted.lock();
         let seal_keys = self.seal_keys.lock();
         let mut seqs = self.seal_seqs.lock();
@@ -569,7 +744,7 @@ impl PushStore {
         seqs.persisted_floors
             .insert(device_id.to_string(), new_floor);
 
-        if let Err(error) = self.persist_locked(&apns, &muted, &seal_keys, &seqs) {
+        if let Err(error) = self.persist_locked(&apns, &fcm, &muted, &seal_keys, &seqs) {
             match prev_current {
                 Some(prev) => {
                     seqs.current.insert(device_id.to_string(), prev);
@@ -604,6 +779,7 @@ impl PushStore {
         muted: bool,
     ) -> Result<bool, PushStoreError> {
         let apns = self.apns.lock();
+        let fcm = self.fcm.lock();
         let mut set = self.muted.lock();
         let changed = if muted {
             set.insert(session_ref.to_string())
@@ -611,7 +787,7 @@ impl PushStore {
             set.remove(session_ref)
         };
         if changed {
-            if let Err(error) = self.persist(&apns, &set) {
+            if let Err(error) = self.persist(&apns, &fcm, &set) {
                 if muted {
                     set.remove(session_ref);
                 } else {
@@ -627,30 +803,63 @@ impl PushStore {
         self.muted.lock().contains(session_ref)
     }
 
-    /// Applies preferences to every registration the device owns; returns how many it has.
+    /// Mutates the APNs and FCM maps under canonical locks and persists; a failed write rolls both
+    /// back atomically.
+    fn mutate_subscriptions<T>(
+        &self,
+        change: impl FnOnce(
+            &mut HashMap<String, crate::apns::ApnsSubscription>,
+            &mut HashMap<String, FcmSubscription>,
+        ) -> Result<T, PushStoreError>,
+    ) -> Result<T, PushStoreError> {
+        let mut apns = self.apns.lock();
+        let mut fcm = self.fcm.lock();
+        let before_apns = apns.clone();
+        let before_fcm = fcm.clone();
+        let result = change(&mut apns, &mut fcm)?;
+        if *apns != before_apns || *fcm != before_fcm {
+            if let Err(error) = self.persist(&apns, &fcm, &self.muted.lock()) {
+                *apns = before_apns;
+                *fcm = before_fcm;
+                return Err(error.into());
+            }
+        }
+        Ok(result)
+    }
+
+    /// Applies preferences to every APNs and FCM registration the device owns; returns how many
+    /// registrations it has.
     pub fn set_preferences(
         &self,
         device_id: &str,
         prefs: &PushPreferences,
     ) -> Result<usize, PushStoreError> {
-        self.mutate_apns(|apns| {
+        self.mutate_subscriptions(|apns, fcm| {
             let mut count = 0;
             for stored in apns
                 .values_mut()
                 .filter(|stored| stored.device_id == device_id)
             {
-                if let Some(needs_input) = prefs.phone_needs_input {
-                    stored.needs_input = needs_input;
-                }
-                if let Some(mode) = prefs.phone_finished_mode {
-                    stored.finished_mode = mode;
-                }
-                if let Some(error_enabled) = prefs.phone_error_enabled {
-                    stored.error_enabled = error_enabled;
-                }
-                if let Some(loudness) = &prefs.phone_loudness {
-                    stored.loudness.apply_patch(loudness);
-                }
+                apply_prefs_fields(
+                    &mut stored.needs_input,
+                    &mut stored.finished_mode,
+                    &mut stored.error_enabled,
+                    &mut stored.loudness,
+                    prefs,
+                );
+                count += 1;
+            }
+            for stored in fcm
+                .values_mut()
+                .filter(|stored| stored.device_id == device_id)
+            {
+                apply_prefs_fields(
+                    &mut stored.needs_input,
+                    &mut stored.finished_mode,
+                    &mut stored.error_enabled,
+                    &mut stored.loudness,
+                    prefs,
+                );
                 count += 1;
             }
             Ok(count)
@@ -661,32 +870,47 @@ impl PushStore {
     /// device remains paired. Preserves `seal_keys` and `seal_seqs` so re-enabling alerts with
     /// the same seal key keeps sequence numbers monotonic with the mobile `SeqLedger`.
     pub fn unsubscribe_apns_device(&self, device_id: &str) -> Result<(), PushStoreError> {
-        self.mutate_apns(|apns| {
+        self.mutate_subscriptions(|apns, _| {
             apns.retain(|_, stored| stored.device_id != device_id);
             Ok(())
         })
     }
 
-    /// Drops every APNs token and E2EE seal state (`seal_keys`, `seal_seqs`) the device owns,
-    /// after the device itself was revoked. Apple has no push endpoint to delete, so this row is
-    /// the only record that the install is gone.
-    pub fn revoke_apns_device(&self, device_id: &str) -> Result<(), PushStoreError> {
+    /// Drops every FCM token owned by `device_id` while preserving `seal_keys` and `seal_seqs`.
+    pub fn unsubscribe_fcm_device(&self, device_id: &str) -> Result<(), PushStoreError> {
+        self.mutate_subscriptions(|_, fcm| {
+            fcm.retain(|_, stored| stored.device_id != device_id);
+            Ok(())
+        })
+    }
+
+    /// Drops every APNs and FCM token and E2EE seal state (`seal_keys`, `seal_seqs`) the device
+    /// owns, after the device itself was revoked.
+    pub fn revoke_device(&self, device_id: &str) -> Result<(), PushStoreError> {
         let mut apns = self.apns.lock();
+        let mut fcm = self.fcm.lock();
         let muted = self.muted.lock();
         let mut seal_keys = self.seal_keys.lock();
         let mut seal_seqs = self.seal_seqs.lock();
 
         let prev_apns = apns.clone();
+        let prev_fcm = fcm.clone();
         let prev_keys = seal_keys.clone();
         let prev_seqs = seal_seqs.clone();
 
         apns.retain(|_, stored| stored.device_id != device_id);
+        fcm.retain(|_, stored| stored.device_id != device_id);
         seal_keys.remove(device_id);
         seal_seqs.remove(device_id);
 
-        if *apns != prev_apns || *seal_keys != prev_keys || *seal_seqs != prev_seqs {
-            if let Err(error) = self.persist_locked(&apns, &muted, &seal_keys, &seal_seqs) {
+        if *apns != prev_apns
+            || *fcm != prev_fcm
+            || *seal_keys != prev_keys
+            || *seal_seqs != prev_seqs
+        {
+            if let Err(error) = self.persist_locked(&apns, &fcm, &muted, &seal_keys, &seal_seqs) {
                 *apns = prev_apns;
+                *fcm = prev_fcm;
                 *seal_keys = prev_keys;
                 *seal_seqs = prev_seqs;
                 return Err(error.into());
@@ -695,23 +919,9 @@ impl PushStore {
         Ok(())
     }
 
-    /// Mutates the APNs map under its lock and persists; a failed write rolls the change back.
-    fn mutate_apns<T>(
-        &self,
-        change: impl FnOnce(
-            &mut HashMap<String, crate::apns::ApnsSubscription>,
-        ) -> Result<T, PushStoreError>,
-    ) -> Result<T, PushStoreError> {
-        let mut apns = self.apns.lock();
-        let before = apns.clone();
-        let result = change(&mut apns)?;
-        if *apns != before {
-            if let Err(error) = self.persist(&apns, &self.muted.lock()) {
-                *apns = before;
-                return Err(error.into());
-            }
-        }
-        Ok(result)
+    /// Backwards-compatible alias for [`Self::revoke_device`].
+    pub fn revoke_apns_device(&self, device_id: &str) -> Result<(), PushStoreError> {
+        self.revoke_device(device_id)
     }
 
     /// Atomically registers an APNs token for `device_id` (enforcing a single active token per
@@ -731,20 +941,10 @@ impl PushStore {
         if !crate::apns::ApnsSubscription::valid_token(token) {
             return Err(PushStoreError::InvalidEndpoint);
         }
-        let normalized_seal_key = match seal_key_b64 {
-            Some(Some(ref key)) => {
-                use base64::Engine as _;
-                let decoded = ferryx_remote_core::push_seal::decode_key_b64(key)
-                    .map_err(|_| PushStoreError::InvalidEndpoint)?;
-                Some(Some(
-                    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(decoded.as_ref()),
-                ))
-            }
-            Some(None) => Some(None),
-            None => None,
-        };
+        let normalized_seal_key = normalize_seal_key_update(seal_key_b64)?;
 
         let mut apns = self.apns.lock();
+        let fcm = self.fcm.lock();
         let muted = self.muted.lock();
         let mut seal_keys = self.seal_keys.lock();
         let mut seal_seqs = self.seal_seqs.lock();
@@ -780,42 +980,94 @@ impl PushStore {
             loudness: previous.map(|stored| stored.loudness).unwrap_or_default(),
         };
         if let Some(prefs) = preferences {
-            if let Some(needs_input) = prefs.phone_needs_input {
-                sub.needs_input = needs_input;
-            }
-            if let Some(mode) = prefs.phone_finished_mode {
-                sub.finished_mode = mode;
-            }
-            if let Some(error_enabled) = prefs.phone_error_enabled {
-                sub.error_enabled = error_enabled;
-            }
-            if let Some(loudness) = &prefs.phone_loudness {
-                sub.loudness.apply_patch(loudness);
-            }
+            apply_prefs_fields(
+                &mut sub.needs_input,
+                &mut sub.finished_mode,
+                &mut sub.error_enabled,
+                &mut sub.loudness,
+                prefs,
+            );
         }
         apns.insert(token.to_string(), sub);
-
-        if let Some(seal_update) = normalized_seal_key {
-            match seal_update {
-                Some(key) => {
-                    let unchanged = seal_keys
-                        .get(device_id)
-                        .is_some_and(|existing| existing == &key);
-                    seal_keys.insert(device_id.to_string(), key);
-                    if !unchanged {
-                        seal_seqs.remove(device_id);
-                    }
-                }
-                None => {
-                    seal_keys.remove(device_id);
-                    seal_seqs.remove(device_id);
-                }
-            }
-        }
+        apply_seal_key_update(device_id, normalized_seal_key, &mut seal_keys, &mut seal_seqs);
 
         if *apns != prev_apns || *seal_keys != prev_keys || *seal_seqs != prev_seqs {
-            if let Err(error) = self.persist_locked(&apns, &muted, &seal_keys, &seal_seqs) {
+            if let Err(error) = self.persist_locked(&apns, &fcm, &muted, &seal_keys, &seal_seqs) {
                 *apns = prev_apns;
+                *seal_keys = prev_keys;
+                *seal_seqs = prev_seqs;
+                return Err(error.into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Atomically registers an FCM token for `device_id`, enforcing single active FCM token per
+    /// device, foreign-device rejection, preference preservation across rotation, and optional
+    /// E2EE seal key update.
+    pub fn subscribe_fcm_with_options(
+        &self,
+        device_id: &str,
+        token: &str,
+        needs_input: bool,
+        preferences: Option<&PushPreferences>,
+        seal_key_b64: Option<Option<String>>,
+    ) -> Result<(), PushStoreError> {
+        if !FcmSubscription::valid_token(token) {
+            return Err(PushStoreError::InvalidEndpoint);
+        }
+        let normalized_seal_key = normalize_seal_key_update(seal_key_b64)?;
+
+        let apns = self.apns.lock();
+        let mut fcm = self.fcm.lock();
+        let muted = self.muted.lock();
+        let mut seal_keys = self.seal_keys.lock();
+        let mut seal_seqs = self.seal_seqs.lock();
+
+        if fcm
+            .get(token)
+            .is_some_and(|stored| stored.device_id != device_id)
+        {
+            return Err(PushStoreError::ForeignEndpoint);
+        }
+
+        let prev_fcm = fcm.clone();
+        let prev_keys = seal_keys.clone();
+        let prev_seqs = seal_seqs.clone();
+
+        let previous = fcm.get(token).cloned().or_else(|| {
+            fcm.values()
+                .filter(|stored| stored.device_id == device_id)
+                .min_by(|a, b| a.token.cmp(&b.token))
+                .cloned()
+        });
+        fcm.retain(|_, stored| stored.device_id != device_id);
+        let mut sub = FcmSubscription {
+            device_id: device_id.to_string(),
+            token: token.to_string(),
+            needs_input,
+            finished_mode: previous
+                .as_ref()
+                .map(|stored| stored.finished_mode)
+                .unwrap_or_default(),
+            error_enabled: previous.as_ref().is_none_or(|stored| stored.error_enabled),
+            loudness: previous.map(|stored| stored.loudness).unwrap_or_default(),
+        };
+        if let Some(prefs) = preferences {
+            apply_prefs_fields(
+                &mut sub.needs_input,
+                &mut sub.finished_mode,
+                &mut sub.error_enabled,
+                &mut sub.loudness,
+                prefs,
+            );
+        }
+        fcm.insert(token.to_string(), sub);
+        apply_seal_key_update(device_id, normalized_seal_key, &mut seal_keys, &mut seal_seqs);
+
+        if *fcm != prev_fcm || *seal_keys != prev_keys || *seal_seqs != prev_seqs {
+            if let Err(error) = self.persist_locked(&apns, &fcm, &muted, &seal_keys, &seal_seqs) {
+                *fcm = prev_fcm;
                 *seal_keys = prev_keys;
                 *seal_seqs = prev_seqs;
                 return Err(error.into());
@@ -837,9 +1089,19 @@ impl PushStore {
         self.subscribe_apns_with_options(device_id, token, environment, needs_input, None, None)
     }
 
+    /// Registers an FCM token for `device_id`.
+    pub fn subscribe_fcm(
+        &self,
+        device_id: &str,
+        token: &str,
+        needs_input: bool,
+    ) -> Result<(), PushStoreError> {
+        self.subscribe_fcm_with_options(device_id, token, needs_input, None, None)
+    }
+
     /// Drops an APNs token. Only its owner may remove it.
     pub fn unsubscribe_apns(&self, device_id: &str, token: &str) -> Result<(), PushStoreError> {
-        self.mutate_apns(|apns| {
+        self.mutate_subscriptions(|apns, _| {
             if apns
                 .get(token)
                 .is_some_and(|stored| stored.device_id != device_id)
@@ -851,10 +1113,41 @@ impl PushStore {
         })
     }
 
+    /// Drops an FCM token. Only its owner may remove it.
+    pub fn unsubscribe_fcm(&self, device_id: &str, token: &str) -> Result<(), PushStoreError> {
+        self.mutate_subscriptions(|_, fcm| {
+            if fcm
+                .get(token)
+                .is_some_and(|stored| stored.device_id != device_id)
+            {
+                return Err(PushStoreError::ForeignEndpoint);
+            }
+            fcm.remove(token);
+            Ok(())
+        })
+    }
+
     pub fn list_apns(&self) -> Vec<crate::apns::ApnsSubscription> {
         let mut subs: Vec<_> = self.apns.lock().values().cloned().collect();
         subs.sort_by(|a, b| a.token.cmp(&b.token));
         subs
+    }
+
+    pub fn list_fcm(&self) -> Vec<FcmSubscription> {
+        let mut subs: Vec<_> = self.fcm.lock().values().cloned().collect();
+        subs.sort_by(|a, b| a.token.cmp(&b.token));
+        subs
+    }
+
+    /// All APNs and FCM registrations in deterministic order.
+    pub fn list_subscriptions(&self) -> Vec<PushSubscription> {
+        let mut out: Vec<PushSubscription> = self
+            .list_apns()
+            .into_iter()
+            .map(PushSubscription::from)
+            .collect();
+        out.extend(self.list_fcm().into_iter().map(PushSubscription::from));
+        out
     }
 
     pub fn apns_for_device(&self, device_id: &str) -> Vec<crate::apns::ApnsSubscription> {
@@ -864,36 +1157,77 @@ impl PushStore {
             .collect()
     }
 
-    /// Drops a token APNs reported as unregistered.
-    pub fn remove_gone_apns(&self, token: &str) -> Result<(), PushStoreError> {
-        self.mutate_apns(|apns| {
-            apns.remove(token);
+    pub fn fcm_for_device(&self, device_id: &str) -> Vec<FcmSubscription> {
+        self.list_fcm()
+            .into_iter()
+            .filter(|stored| stored.device_id == device_id)
+            .collect()
+    }
+
+    pub fn subscriptions_for_device(&self, device_id: &str) -> Vec<PushSubscription> {
+        self.list_subscriptions()
+            .into_iter()
+            .filter(|stored| stored.device_id == device_id)
+            .collect()
+    }
+
+    /// Drops a token that APNs or FCM reported as unregistered.
+    pub fn remove_gone(&self, channel: PushChannel, token: &str) -> Result<(), PushStoreError> {
+        self.mutate_subscriptions(|apns, fcm| {
+            match channel {
+                PushChannel::Apns { .. } => {
+                    apns.remove(token);
+                }
+                PushChannel::Fcm => {
+                    fcm.remove(token);
+                }
+            }
             Ok(())
         })
     }
 
-    /// Drops every APNs token and E2EE seal state (`seal_keys`, `seal_seqs`) whose device
+    /// Drops a token APNs reported as unregistered.
+    pub fn remove_gone_apns(&self, token: &str) -> Result<(), PushStoreError> {
+        self.remove_gone(
+            PushChannel::Apns {
+                environment: crate::apns::ApnsEnvironment::Production,
+            },
+            token,
+        )
+    }
+
+    /// Drops a token FCM reported as unregistered.
+    pub fn remove_gone_fcm(&self, token: &str) -> Result<(), PushStoreError> {
+        self.remove_gone(PushChannel::Fcm, token)
+    }
+
+    /// Drops every APNs and FCM token and E2EE seal state (`seal_keys`, `seal_seqs`) whose device
     /// `is_live` rejects.
-    pub fn retain_apns_devices(
-        &self,
-        is_live: impl Fn(&str) -> bool,
-    ) -> Result<(), PushStoreError> {
+    pub fn retain_devices(&self, is_live: impl Fn(&str) -> bool) -> Result<(), PushStoreError> {
         let mut apns = self.apns.lock();
+        let mut fcm = self.fcm.lock();
         let muted = self.muted.lock();
         let mut seal_keys = self.seal_keys.lock();
         let mut seal_seqs = self.seal_seqs.lock();
 
         let prev_apns = apns.clone();
+        let prev_fcm = fcm.clone();
         let prev_keys = seal_keys.clone();
         let prev_seqs = seal_seqs.clone();
 
         apns.retain(|_, stored| is_live(&stored.device_id));
+        fcm.retain(|_, stored| is_live(&stored.device_id));
         seal_keys.retain(|device_id, _| is_live(device_id));
         seal_seqs.retain(|device_id| is_live(device_id));
 
-        if *apns != prev_apns || *seal_keys != prev_keys || *seal_seqs != prev_seqs {
-            if let Err(error) = self.persist_locked(&apns, &muted, &seal_keys, &seal_seqs) {
+        if *apns != prev_apns
+            || *fcm != prev_fcm
+            || *seal_keys != prev_keys
+            || *seal_seqs != prev_seqs
+        {
+            if let Err(error) = self.persist_locked(&apns, &fcm, &muted, &seal_keys, &seal_seqs) {
                 *apns = prev_apns;
+                *fcm = prev_fcm;
                 *seal_keys = prev_keys;
                 *seal_seqs = prev_seqs;
                 return Err(error.into());
@@ -901,15 +1235,95 @@ impl PushStore {
         }
         Ok(())
     }
+
+    /// Backwards-compatible alias for [`Self::retain_devices`].
+    pub fn retain_apns_devices(
+        &self,
+        is_live: impl Fn(&str) -> bool,
+    ) -> Result<(), PushStoreError> {
+        self.retain_devices(is_live)
+    }
 }
+
+/// Maximum serialized byte size of a `SealedEnvelope` sent through the relay (3 KiB).
+pub const RELAY_ENVELOPE_MAX_BYTES: usize = 3 * 1024;
+
+/// Target push platform carried across the relay push trait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RelayPushPlatform {
+    Apns,
+    Fcm,
+}
+
+/// One sealed push send handed to [`RelayPushSender`].
+#[derive(Debug, Clone)]
+pub struct RelayPushRequest {
+    pub platform: RelayPushPlatform,
+    pub token: String,
+    pub sandbox: bool,
+    pub urgent: bool,
+    pub envelope: serde_json::Value,
+}
+
+/// Terminal delivery result from [`RelayPushSender`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayPushOutcome {
+    Delivered,
+    /// Provider reported the token unregistered; caller removes it.
+    Gone,
+}
+
+/// Typed relay push failure; every variant keeps the stored token.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RelayPushError {
+    #[error("computer is not enrolled in a relay account")]
+    NoAccount,
+    #[error("relay control channel is not connected")]
+    NotConnected,
+    #[error("relay does not advertise push-alert-v1")]
+    Unsupported,
+    #[error("relay control channel dropped the push request")]
+    Dropped,
+    #[error("relay did not answer the push request in time")]
+    Timeout,
+    #[error("relay rate-limited push alerts")]
+    RateLimited,
+    #[error("relay refused push alert: {0}")]
+    Refused(String),
+    #[error("relay push provider unavailable: {0}")]
+    Unavailable(String),
+}
+
+/// Seam implemented by `ferryx-remote-relay-client` to forward sealed alerts over the control
+/// socket.
+#[async_trait::async_trait]
+pub trait RelayPushSender: Send + Sync {
+    async fn send_push(&self, request: RelayPushRequest) -> Result<RelayPushOutcome, RelayPushError>;
+}
+
+pub type SharedRelayPush = Arc<dyn RelayPushSender>;
 
 /// How one send ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SendOutcome {
     Delivered,
-    /// APNs reported the token dead; it has been deleted.
+    /// Provider reported the token dead; it has been deleted.
     Gone,
     Failed(String),
+}
+
+/// A ready-to-send push payload routed to either direct APNs or the relay.
+pub(crate) enum PreparedPush {
+    DirectApns {
+        sender: crate::apns::SharedApns,
+        sub: crate::apns::ApnsSubscription,
+        payload: crate::apns::ApnsPayload,
+    },
+    Relay {
+        relay: SharedRelayPush,
+        channel: PushChannel,
+        request: RelayPushRequest,
+    },
 }
 
 /// Registrations and the async HTTP client.
@@ -917,6 +1331,9 @@ pub struct PushService {
     pub store: PushStore,
     /// `None` means APNs is unconfigured; the flag stops a repeated env probe.
     apns: OnceLock<Option<crate::apns::SharedApns>>,
+    /// Optional relay push sender for FCM and for APNs when no local Apple key is configured.
+    /// The relay connection of now; another one takes its place when the relay changes.
+    relay: parking_lot::RwLock<Option<SharedRelayPush>>,
     client: reqwest::Client,
 }
 
@@ -940,8 +1357,18 @@ impl PushService {
         Self {
             store,
             apns: OnceLock::new(),
+            relay: parking_lot::RwLock::new(None),
             client,
         }
+    }
+
+    /// Attaches the relay push sender once (wired where `RelayClient` is created).
+    pub fn set_relay_push(&self, relay: SharedRelayPush) {
+        *self.relay.write() = Some(relay);
+    }
+
+    pub fn relay(&self) -> Option<SharedRelayPush> {
+        self.relay.read().clone()
     }
 
     /// The APNs sender for `FERRYX_APNS_*`, probed once. `None` means no phone alert can be
@@ -1010,6 +1437,187 @@ impl PushService {
         })
         .await
         .map_err(|error| error.message)
+    }
+
+    async fn seal_envelope_for_device(
+        self: &Arc<Self>,
+        device_id: &str,
+        seal_key_b64: &str,
+        kind: &str,
+        structural_key: &str,
+        plaintext: &[u8],
+    ) -> Result<ferryx_remote_core::push_seal::SealedEnvelope, String> {
+        let key = ferryx_remote_core::push_seal::decode_key_b64(seal_key_b64)
+            .map_err(|error| format!("invalid push seal key: {error}"))?;
+        let wire_skey = ferryx_remote_core::push_seal::opaque_structural_key(&key, structural_key);
+        let seq = self.allocate_seal_seq(device_id).await?;
+        let id = uuid::Uuid::new_v4().to_string();
+        ferryx_remote_core::push_seal::seal_push_envelope(
+            &key,
+            device_id,
+            &id,
+            kind,
+            seq,
+            &wire_skey,
+            plaintext,
+        )
+        .map_err(|error| format!("push sealing failed: {error}"))
+    }
+
+    fn encode_relay_envelope(
+        envelope: &ferryx_remote_core::push_seal::SealedEnvelope,
+    ) -> Result<serde_json::Value, String> {
+        let bytes = serde_json::to_vec(envelope).map_err(|e| e.to_string())?;
+        if bytes.len() > RELAY_ENVELOPE_MAX_BYTES {
+            return Err(format!(
+                "sealed push envelope exceeds {RELAY_ENVELOPE_MAX_BYTES} bytes"
+            ));
+        }
+        serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+    }
+
+    pub(crate) async fn prepare_push_payload(
+        self: &Arc<Self>,
+        apns_sender: Option<&crate::apns::SharedApns>,
+        sub: &PushSubscription,
+        notif: &AgentStateNotification,
+        loudness: AlertLoudness,
+        structural_key: &str,
+    ) -> Result<PreparedPush, String> {
+        if let (Some(sender), Some(apns_sub)) = (apns_sender, sub.as_apns()) {
+            let payload = self
+                .prepare_apns_payload_with_options(&apns_sub, notif, loudness, structural_key)
+                .await?;
+            return Ok(PreparedPush::DirectApns {
+                sender: Arc::clone(sender),
+                sub: apns_sub,
+                payload,
+            });
+        }
+        let Some(relay) = self.relay() else {
+            return Err(RelayPushError::NoAccount.to_string());
+        };
+        let Some(seal_key_b64) = self.store.device_seal_key(&sub.device_id) else {
+            return Err("device has no push seal key; refusing unsealed relay alert".into());
+        };
+        let notif = notif.public();
+        let inner = format_agent_push_payload_with_loudness(&notif, loudness)?;
+        let envelope = self
+            .seal_envelope_for_device(
+                &sub.device_id,
+                &seal_key_b64,
+                &notif.state,
+                structural_key,
+                inner.as_bytes(),
+            )
+            .await?;
+        let envelope = Self::encode_relay_envelope(&envelope)?;
+        let (platform, sandbox) = match sub.channel {
+            PushChannel::Apns { environment } => (
+                RelayPushPlatform::Apns,
+                environment == crate::apns::ApnsEnvironment::Sandbox,
+            ),
+            PushChannel::Fcm => (RelayPushPlatform::Fcm, false),
+        };
+        Ok(PreparedPush::Relay {
+            relay,
+            channel: sub.channel,
+            request: RelayPushRequest {
+                platform,
+                token: sub.token.clone(),
+                sandbox,
+                urgent: loudness != AlertLoudness::Passive,
+                envelope,
+            },
+        })
+    }
+
+    pub(crate) async fn prepare_clear_payload(
+        self: &Arc<Self>,
+        apns_sender: Option<&crate::apns::SharedApns>,
+        sub: &PushSubscription,
+        structural_key: &str,
+    ) -> Result<Option<PreparedPush>, String> {
+        if let (Some(sender), Some(apns_sub)) = (apns_sender, sub.as_apns()) {
+            return Ok(self
+                .prepare_clear_apns_payload(&apns_sub, structural_key)
+                .await?
+                .map(|payload| PreparedPush::DirectApns {
+                    sender: Arc::clone(sender),
+                    sub: apns_sub,
+                    payload,
+                }));
+        }
+        let (Some(relay), Some(seal_key_b64)) =
+            (self.relay(), self.store.device_seal_key(&sub.device_id))
+        else {
+            return Ok(None);
+        };
+        let envelope = self
+            .seal_envelope_for_device(
+                &sub.device_id,
+                &seal_key_b64,
+                "clear",
+                structural_key,
+                br#"{"state":"clear"}"#,
+            )
+            .await?;
+        let envelope = Self::encode_relay_envelope(&envelope)?;
+        let (platform, sandbox) = match sub.channel {
+            PushChannel::Apns { environment } => (
+                RelayPushPlatform::Apns,
+                environment == crate::apns::ApnsEnvironment::Sandbox,
+            ),
+            PushChannel::Fcm => (RelayPushPlatform::Fcm, false),
+        };
+        Ok(Some(PreparedPush::Relay {
+            relay,
+            channel: sub.channel,
+            request: RelayPushRequest {
+                platform,
+                token: sub.token.clone(),
+                sandbox,
+                urgent: false,
+                envelope,
+            },
+        }))
+    }
+
+    pub(crate) async fn dispatch_prepared_push(
+        self: &Arc<Self>,
+        prepared: &PreparedPush,
+    ) -> SendOutcome {
+        match prepared {
+            PreparedPush::DirectApns {
+                sender,
+                sub,
+                payload,
+            } => self.dispatch_apns_payload(sender, sub, payload).await,
+            PreparedPush::Relay {
+                relay,
+                channel,
+                request,
+            } => match relay.send_push(request.clone()).await {
+                Ok(RelayPushOutcome::Delivered) => SendOutcome::Delivered,
+                Ok(RelayPushOutcome::Gone) => {
+                    let service = Arc::clone(self);
+                    let channel = *channel;
+                    let token = request.token.clone();
+                    let removed = ferryx_foundation::blocking::run_blocking(move || {
+                        service
+                            .store
+                            .remove_gone(channel, &token)
+                            .map_err(ferryx_foundation::ipc_error::IpcError::internal)
+                    })
+                    .await;
+                    if let Err(error) = removed {
+                        tracing::warn!("dropping a dead push token failed: {}", error.message);
+                    }
+                    SendOutcome::Gone
+                }
+                Err(error) => SendOutcome::Failed(error.to_string()),
+            },
+        }
     }
 
     pub(crate) async fn dispatch_apns_payload(

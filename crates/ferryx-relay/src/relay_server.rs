@@ -982,7 +982,7 @@ async fn send_supervisor_lease_ack(
     )
 }
 
-/// Answers a bot registry request and sends the ack; `false` ends the socket.
+/// Sends the answer to a phone alert; `false` ends the socket.
 async fn send_push_alert_ack(socket: &mut WebSocket, ack: &PushAlertAck) -> bool {
     let Ok(payload) = serde_json::to_string(ack) else {
         return false;
@@ -995,6 +995,7 @@ async fn send_push_alert_ack(socket: &mut WebSocket, ack: &PushAlertAck) -> bool
     true
 }
 
+/// Answers a bot registry request and sends the ack; `false` ends the socket.
 async fn send_supervisor_bot_ack(
     socket: &mut WebSocket,
     state: &RelayState,

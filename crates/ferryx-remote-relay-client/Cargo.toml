@@ -13,12 +13,15 @@ default = []
 test-support = ["ferryx-remote-core/test-support"]
 
 [dependencies]
+async-trait = "0.1"
 # Same versions and features src-tauri already resolves.
 ferryx-daemon-client = { path = "../ferryx-daemon-client" }
 ferryx-foundation = { path = "../ferryx-foundation" }
 ferryx-paired-host = { path = "../ferryx-paired-host" }
 ferryx-paired-host-runtime = { path = "../ferryx-paired-host-runtime" }
 ferryx-remote-core = { path = "../ferryx-remote-core" }
+# Carries sealed phone alerts to the relay.
+ferryx-remote-push = { path = "../ferryx-remote-push" }
 anyhow = "1.0"
 futures-util = "0.3"
 parking_lot = "0.12"
