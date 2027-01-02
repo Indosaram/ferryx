@@ -31,7 +31,7 @@ export function Tiles({ named, files, uploading, onDrop, onRemove }: TilesProps)
   return (
     <ScrollView horizontal keyboardShouldPersistTaps="always" showsHorizontalScrollIndicator={false} contentContainerStyle={styles.tiles}>
       {named.map((thing) => <Tile key={thing.link} icon={thing.quote ? "chat" : "link"} label={thing.label} onRemove={() => onDrop(thing)} />)}
-      {files.map((file) => <Tile key={file.receipt.attachmentId} icon={file.receipt.mediaType.startsWith("image/") ? "photo" : "document"} label={file.receipt.displayName} detail={formatFileSize(file.receipt.sizeBytes)} onRemove={() => onRemove(file)} />)}
+      {files.map((file) => <Tile key={file.receipt.attachmentId} icon={file.receipt.mediaType.startsWith("image/") ? "photo" : "document"} label={file.displayName} detail={formatFileSize(file.receipt.sizeBytes)} onRemove={() => onRemove(file)} />)}
       {uploading > 0 ? <Loading label={say.files.uploading(uploading)} inline /> : null}
     </ScrollView>
   );

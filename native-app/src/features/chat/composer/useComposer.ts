@@ -278,7 +278,7 @@ export function useComposer({ lane, facts, transcript, ref }: ComposerProps) {
   async function save(): Promise<boolean> {
     const text = stores.drafts.read(place).text;
     if (text.trim() === "") return false;
-    const saved = await saveDraft(stores, text, named.map(({ receipt }) => receipt.displayName), () => stores.drafts.set(place, ""));
+    const saved = await saveDraft(stores, text, named.map(({ displayName }) => displayName), () => stores.drafts.set(place, ""));
     setNotice(saved ? { text: say.saved.done, problem: false } : { text: say.saved.failed, problem: true });
     return saved;
   }

@@ -83,10 +83,10 @@ export function Composer(props: ComposerProps) {
     }
     if (pressed === "escape") return asked ? shelf.current?.fold() : undefined;
     // Keys that write belong to the text while there is some.
-    const free = !input.current?.isFocused() || draft.body === "";
+    const free = !writing || draft.body === "";
     if (asked && free && /^[1-9]$/.test(pressed)) return card.current?.digit(Number(pressed));
     if (asked && free && (pressed === "left" || pressed === "right")) return shelf.current?.step(pressed === "left" ? -1 : 1);
-    if ((pressed === "up" || pressed === "down") && input.current?.isFocused()) box.recallStep(pressed);
+    if ((pressed === "up" || pressed === "down") && writing) box.recallStep(pressed);
   });
 
   const decisions: Decision[] = [

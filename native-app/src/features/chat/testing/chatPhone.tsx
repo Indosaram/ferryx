@@ -63,6 +63,8 @@ type Options = {
   readonly stored?: Record<string, string>;
   readonly pullRequest?: boolean;
   readonly providerSession?: unknown;
+  /** What the computer says of its sessions: `{ sessionId, state }`. */
+  readonly attention?: object[];
   readonly before?: (computer: ReturnType<typeof agentComputer>) => void;
 };
 
@@ -108,13 +110,14 @@ function agentComputer() {
   };
 }
 
-export async function chatPhone({ facts = {}, capabilities = [QUEUE], sessions = [agent("one"), agent("two")], pullRequest = false, providerSession, before, stored = SIGNED_IN }: Options = {}) {
+export async function chatPhone({ facts = {}, capabilities = [QUEUE], sessions = [agent("one"), agent("two")], pullRequest = false, providerSession, attention = [], before, stored = SIGNED_IN }: Options = {}) {
   shown = fresh(facts);
   shown.providerSession = providerSession;
   const chat = agentComputer();
   before?.(chat);
   const login = worktree("app", "login", pullRequest ? { pullRequest: { prNumber: 12, repo: "me/app", url: "https://github.com/me/app/pull/12" } as never } : {});
   const studio = worktreeComputer({ projects: [project("app", [login])], sessions, capabilities });
+  studio.has.attention = attention;
   const { connection } = studio;
   const plain = connection.fetch.bind(connection);
   connection.fetch = async (path, init) => {

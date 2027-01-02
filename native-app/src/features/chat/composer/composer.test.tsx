@@ -63,6 +63,10 @@ it("the previous messages come back with the arrow keys and from the menu", asyn
   await fireEvent(screen.getByTestId("message"), "focus");
   await phone.choose("attach", say.recall);
   expect(text()).toBe("second");
+  await act(async () => key("up"));
+  expect(text()).toBe("first");
+  await act(async () => key("down"));
+  expect(text()).toBe("second");
 });
 
 it("a draft is saved for later, listed with its files and used again", async () => {
@@ -104,9 +108,9 @@ it("a long paste becomes a file and the typed text stays", async () => {
   await type("look at this: ");
   await fireEvent.changeText(screen.getByTestId("message"), `look at this: ${"x".repeat(40_000)}`);
   await phone.settled();
-  expect(chat.of("POST files").map(({ body }) => body?.params?.name)).toEqual(["pasted-text.txt"]);
+  expect(chat.of("POST files").map(({ body }) => body?.params?.name)).toEqual(["pasted_text.txt"]);
   expect(text()).toContain("look at this:");
-  expect(text()).toContain("@.ferryx/pasted-text.txt");
+  expect(text()).toContain("@.ferryx/pasted_text.txt");
   expect(text()).not.toContain("xxx");
   screen.getByText(say.files.pastedText);
 });
@@ -124,6 +128,7 @@ it("pictures and files are uploaded, named in the message and sent with it", asy
   willPick({ photos: [picked("a.png", "image/png"), picked("b.png", "image/png", "other")] });
   await phone.choose("attach", say.files.photos);
   expect(screen.getAllByTestId("tile")).toHaveLength(2);
+  screen.getByText("a.png");
   expect(text()).toContain("@.ferryx/a.png");
   await press("send");
   expect(chat.of("POST submit")[0]?.body?.params?.text).toContain("@.ferryx/b.png");

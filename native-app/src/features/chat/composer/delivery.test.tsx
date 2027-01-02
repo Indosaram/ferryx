@@ -237,3 +237,23 @@ it("text that does not answer the open question is held, not typed into it", asy
   screen.getByText(say.held.title(1));
   expect(text()).toBe("");
 });
+
+it("an answer from a server in between that gave up is no answer", async () => {
+  const { type, press, text } = await chatPhone({ before: ({ has }) => void (has.routes["POST submit"] = () => ({ status: 502, headers: {}, body: new TextEncoder().encode("Bad gateway") })) });
+  await type("deploy it");
+  await press("send");
+  screen.getByText(say.unknown.title);
+  expect(text()).toBe("");
+});
+
+it("a send that the person signed out of brings nothing back", async () => {
+  const gate = deferred<ResponseLike>();
+  const { phone, type } = await chatPhone({ before: ({ has }) => void (has.routes["POST submit"] = () => gate.promise) });
+  await type("secret");
+  await fireEvent.press(screen.getByTestId("send"));
+  await phone.settled();
+  await act(async () => void (await phone.data.signOut()));
+  await act(async () => gate.resolve(refusal("FORBIDDEN", 403)));
+  await phone.pass(1_000);
+  expect([...phone.kept.values()].filter((value) => value.includes("secret"))).toEqual([]);
+});

@@ -87,7 +87,8 @@ export declare function referenceNativeKindIsNative(kind: string): boolean;
 
 // Files of a message.
 export interface FileReceipt {
-  readonly receipt: { readonly attachmentId: string; readonly displayName: string; readonly mediaType: string; readonly sizeBytes: number };
+  readonly receipt: { readonly attachmentId: string; readonly mediaType: string; readonly sizeBytes: number };
+  readonly displayName: string;
   /** "@" and the path of the file on the computer, as the message names it. */
   readonly mentionText: string;
 }
