@@ -1814,6 +1814,20 @@ mod tests {
         use crate::lanes::state::set_pane;
         let control = Arc::new(RecordingControl::default());
         let pool = crate::storage::memory().await.unwrap();
+        let identity = crate::supervisor::ensure_identity(&pool, "slack:T1:U-owner")
+            .await
+            .unwrap();
+        let project = crate::supervisor::create_project(
+            &pool,
+            &identity.supervisor_id,
+            "ferryx",
+            "github.com/example/ferryx",
+        )
+        .await
+        .unwrap();
+        crate::supervisor::bind_project_host(&pool, &project.project_id, "local", "/repo/.git")
+            .await
+            .unwrap();
         let context = McpContext {
             runtime: crate::supervisor::SupervisorRuntime::of_test_thread(),
             control: control.clone(),

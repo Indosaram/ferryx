@@ -442,7 +442,7 @@ async fn reconcile_goal(
     .fetch_one(&mut *conn)
     .await?;
     if hub_run {
-        return Ok(Step::Left);
+        return Ok(waiting);
     }
     let command = if binding.observed {
         Command::ObservedEnded {

@@ -199,9 +199,16 @@ async fn thread_goal(
         SubmitOutcome::Admitted(work) => work.receipt.goal_id,
         other => panic!("expected an admitted goal, got {other:?}"),
     };
-    ferryx_hub_work::testkit::show(pool, &goal_id, state.as_str())
-        .await
-        .unwrap();
+    if detail.is_some_and(crate::supervisor::is_config_launch_failure) {
+        let blocks = [(ferryx_hub_work::BlockKind::SetupMissing, None)];
+        ferryx_hub_work::testkit::put(pool, &goal_id, ferryx_hub_work::Phase::Queued, &blocks)
+            .await
+            .unwrap();
+    } else {
+        ferryx_hub_work::testkit::show(pool, &goal_id, state.as_str())
+            .await
+            .unwrap();
+    }
     sqlx::query("UPDATE supervisor_goals SET state_detail = ? WHERE goal_id = ?")
         .bind(detail)
         .bind(&goal_id)

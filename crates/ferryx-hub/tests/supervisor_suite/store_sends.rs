@@ -1444,8 +1444,9 @@ async fn a_run_whose_pane_closed_before_its_end_was_recorded_is_stopped() {
 /// after the upgrade, never typed again, and goes to the owner when nothing proves it.
 #[tokio::test]
 async fn a_send_in_flight_at_the_upgrade_is_asked_about_and_not_typed_again() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("hub.sqlite");
+    let dir = std::env::temp_dir().join(format!("ferryx-hub-in-flight-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("hub.sqlite");
     let claimed = old_states::named()
         .into_iter()
         .find(|case| case.name == "dispatching")

@@ -110,6 +110,14 @@ async fn goal_of_ledger(pool: &SqlitePool, run_state: &str) {
     .execute(pool)
     .await
     .unwrap();
+    sqlx::query(
+        "INSERT INTO supervisor_execution_bindings(goal_id, kind, host_id, generation, updated_at)
+         SELECT goal_id, 'pty', 'local', 1, 'now' FROM supervisor_goals
+          WHERE lane_key = 'ledger'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
     put_ledger(pool, run_state).await;
 }
 

@@ -370,10 +370,10 @@ mod tests {
     async fn degrade(pool: &SqlitePool, goal_id: &str, detail: &str) {
         // A launch that failed on the setup shows `degraded`; a run that failed for good waits
         // for the owner.
-        let kind = if detail.starts_with("RUN_FAILED") {
-            BlockKind::RunFailed
-        } else {
+        let kind = if detail.starts_with("LAUNCH_FAILED_CONFIG") {
             BlockKind::SetupMissing
+        } else {
+            BlockKind::RunFailed
         };
         testkit::put(pool, goal_id, Phase::Queued, &[(kind, None)])
             .await

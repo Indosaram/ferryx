@@ -194,7 +194,8 @@ async fn creating_a_lane_without_an_owner_returns_conflict_and_writes_nothing() 
         "/lanes",
         &json!({
             "title": "Import the ledger",
-            "brief": "Owner request: import it",
+            "brief": "Owner request: import it\nSource: slack:C123:1700000000.000100",
+            "thread": "slack:C123:1700000000.000100",
             "cwd": "/work",
             "done": "merged acme/app#12",
             "key_base": "AGT-7",

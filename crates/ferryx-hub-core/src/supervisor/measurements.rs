@@ -1266,7 +1266,7 @@ mod tests {
                  VALUES(?, '11111111-1111-4111-8111-111111111111',
                         '22222222-2222-4222-8222-222222222222', ?, 'owner', ?, ?, ?)",
             )
-            .bind(id)
+            .bind(format!("{id:-<36}"))
             .bind(&lane_key)
             .bind(phase)
             .bind(created)
@@ -1295,13 +1295,14 @@ mod tests {
             sqlx::query(
                 "INSERT INTO work_blocks(goal_id, kind, releaser, ref, goal_revision, opened_at_ms,
                      notice_key, escalate_at_ms, closed_at_ms)
-                 VALUES('g-open', ?1, ?2, ?3, 1, 0, ?3, ?4, ?5)",
+                 VALUES(?6, ?1, ?2, ?3, 1, 0, ?3, ?4, ?5)",
             )
             .bind(kind)
             .bind(releaser)
             .bind(format!("b{n}"))
             .bind(escalate_at_ms)
             .bind(closed_at_ms)
+            .bind(format!("{:-<36}", "g-open"))
             .execute(&pool)
             .await
             .expect("seed work block");

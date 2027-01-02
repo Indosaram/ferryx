@@ -171,12 +171,15 @@ impl ActionLoop {
         let stamp = now.to_rfc3339();
         let mut owned = Vec::new();
         for item in items {
-            // An item the lead already received (or that ran) is closed: listing it again
-            // would hand the lead the same notice and the upsert below would reopen it.
+            // An item that ran is closed, and one the lead holds is due again only through
+            // `requeue_stale`: listing either would hand the lead the same notice.
             let closed: Option<String> = sqlx::query_scalar(
-                "SELECT status FROM action_loop_outcomes WHERE item_key = ? AND status IN ('executed', 'verified')",
+                "SELECT status FROM action_loop_outcomes WHERE item_key = ?
+                   AND (status IN ('executed', 'verified')
+                        OR (status = 'enqueued' AND delivered_at_ms > ?))",
             )
             .bind(&item.item_key)
+            .bind(unanswered_cutoff_ms(now))
             .fetch_optional(&self.pool)
             .await?;
             if closed.is_some() || foreign.iter().any(|key| key == &item.item_key) {
