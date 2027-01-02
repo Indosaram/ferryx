@@ -1,4 +1,5 @@
 import { fireEvent } from "@testing-library/react-native";
+import { layOut, openRow } from "../../testing/phone";
 import { render } from "../../testing/render";
 
 import { createMemoryThemeStorage, ThemeProvider } from "../../../ui";
@@ -58,7 +59,8 @@ describe("SearchScreen", () => {
     await fireEvent(input, "focus");
     expect(getByTestId("search-autocomplete-list")).toBeTruthy();
 
-    await fireEvent.press(getByTestId("search-result-m-1"));
+    await layOut("search-results-list");
+    await openRow("search-result-m-1");
     expect(onPressResult).toHaveBeenCalledWith(SAMPLE_EMAIL);
     expect(queryByTestId("search-autocomplete-list")).toBeNull();
   });

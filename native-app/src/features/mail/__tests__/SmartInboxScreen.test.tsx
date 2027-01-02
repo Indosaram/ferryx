@@ -1,5 +1,6 @@
 import { StrictMode, useState } from "react";
 import { fireEvent } from "@testing-library/react-native";
+import { layOut, openRow } from "../../testing/phone";
 import { render } from "../../testing/render";
 
 import { createMemoryThemeStorage, ThemeProvider } from "../../../ui";
@@ -45,7 +46,8 @@ describe("SmartInboxScreen", () => {
       </StrictMode>,
     );
 
-    await fireEvent.press(getByTestId("smart-section-toggle-personal"));
+    await layOut("smart-inbox-screen");
+    await openRow("smart-section-toggle-personal");
     expect(onChangeSpy).toHaveBeenCalledTimes(1);
     expect(consoleErrorSpy).not.toHaveBeenCalled();
 

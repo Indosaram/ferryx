@@ -1,9 +1,9 @@
-import { act, fireEvent, render, waitFor, within } from "@testing-library/react-native";
+import { act, fireEvent, render, waitFor, within, screen } from "@testing-library/react-native";
 import * as ReactNative from "react-native";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 
 import { createMemoryThemeStorage, ThemeProvider } from "../../../ui";
-import { layOut, openRow } from "../../testing/phone";
+import { layOut } from "../../testing/phone";
 import {
   type CalendarApiActions,
   type CalendarPlatformActions,
@@ -133,6 +133,9 @@ const SAFE_AREA_METRICS = {
   frame: { x: 0, y: 0, width: 390, height: 844 },
   insets: { top: 0, left: 0, right: 0, bottom: 0 },
 };
+
+/** Chooses an entry of the system menu that the button opens. */
+const pick = (button: string, entry: string) => fireEvent(screen.getByTestId(button), "pressAction", { nativeEvent: { event: entry } });
 
 async function renderCalendar(overrides?: Partial<CalendarScreenProps>) {
   const storage = createMemoryThemeStorage();
@@ -383,10 +386,8 @@ describe("CalendarScreen", () => {
     });
     await layOut("calendar-event-list");
 
-    await openRow("calendar-event-menu-ev-1");
-    await fireEvent.press(getByText("Select"));
-    await openRow("calendar-event-menu-ev-ro");
-    await fireEvent.press(getByText("Select"));
+    await pick("calendar-event-menu-ev-1", "Select");
+    await pick("calendar-event-menu-ev-ro", "Select");
 
     await fireEvent.press(getByTestId("calendar-bulk-delete"));
     await waitFor(() => {
@@ -469,10 +470,8 @@ describe("CalendarScreen", () => {
     });
     await layOut("calendar-event-list");
 
-    await openRow("calendar-event-menu-ev-rec-1");
-    await fireEvent.press(getByText("Select"));
-    await openRow("calendar-event-menu-ev-rec-2");
-    await fireEvent.press(getByText("Select"));
+    await pick("calendar-event-menu-ev-rec-1", "Select");
+    await pick("calendar-event-menu-ev-rec-2", "Select");
 
     await fireEvent.press(getByTestId("calendar-bulk-move"));
     await fireEvent.press(getByTestId("calendar-move-target-cal-2"));
@@ -505,8 +504,7 @@ describe("CalendarScreen", () => {
     });
     await layOut("calendar-event-list");
 
-    await openRow("calendar-event-menu-ev-1");
-    await fireEvent.press(getByText("Export ICS"));
+    await pick("calendar-event-menu-ev-1", "Export ICS");
 
     await waitFor(() => {
       expect(platform.showToast).toHaveBeenCalledWith("error", "Couldn't export the event.");
