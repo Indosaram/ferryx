@@ -12,6 +12,7 @@ import { reconnectingText } from "../lib/supervisorConnection";
 import { toastError } from "../lib/toastError";
 import { errorDetail, plainError, type PlainError } from "../lib/userFacingError";
 import { matchesAttachTuple } from "../lib/localSplitContract";
+import { isPairedNotSentError, notifyPairedNotSent } from "../lib/pairedRemoteWatcher";
 import { persistNativeBinding } from "../lib/localSplitLifecycle";
 import { appendNativeRecoveryEvent, nativeQaEnabled, nativeQaKnownOff, observeNativeOutput, recordNativeBindingPersisted, writeNativeRecoverySnapshot, registerNativeSnapshotPane, installNativeSnapshotObserver, type NativeRecoverySnapshot } from "../lib/nativeQaReceipts";
 import type { PaneAttachTuple, PanePresentationReceipt } from "../lib/types";
@@ -2411,6 +2412,9 @@ export function NativeTerminalPane({
             backendSessionId: currentSessionId,
             error: String(recoveryError),
           });
+          if (isPairedNotSentError(recoveryError) && sessionRef.current?.remoteConnectionState === "connected") {
+            notifyPairedNotSent(currentSessionId);
+          }
           reportNativeTerminalIpcFailure("cmd_native_terminal_send_input", recoveryError);
           setError(plainError(recoveryError, "Failed to send terminal input."));
         } else {
@@ -2418,6 +2422,9 @@ export function NativeTerminalPane({
             backendSessionId: currentSessionId,
             error: String(error),
           });
+          if (isPairedNotSentError(error) && sessionRef.current?.remoteConnectionState === "connected") {
+            notifyPairedNotSent(currentSessionId);
+          }
           reportNativeTerminalIpcFailure("cmd_native_terminal_send_input", error);
           setError(plainError(error, "Failed to send terminal input."));
         }
