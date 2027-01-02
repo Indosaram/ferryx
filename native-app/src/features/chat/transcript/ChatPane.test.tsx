@@ -121,18 +121,15 @@ describe("the phone's own copy", () => {
     await act(async () => first.phone.navigation.goBack());
     await first.phone.settled();
     expect(screen.queryByText("kept words")).toBeNull();
-    // Nothing comes from the computer now.
-    first.world.routes = { "/api/v1/capabilities": () => new Promise(() => {}), "/api/v1/reference-chat/one/history": () => new Promise(() => {}) };
+    first.world.refuse = "HOST_BUSY";
     await pressInList(screen.getByTestId("session:one"));
     await first.phone.settled();
     await layOut("transcript");
     seen("kept words");
     screen.getByTestId("stored");
     expect(screen.queryByLabelText(say.loading)).toBeNull();
-    first.world.routes = {};
+    first.world.refuse = null;
     await first.write([said("u1", "kept words"), answered("a1", [words("new words")])]);
-    await first.phone.pass(60_000);
-    await first.phone.settled();
     seen("new words");
     expect(screen.queryByTestId("stored")).toBeNull();
   });
@@ -396,6 +393,7 @@ describe("pictures", () => {
   it("holding a picture opens it with its actions", async () => {
     await openChat([answered("a1", [{ kind: "image", mediaType: "image/png", ref: "i1" }])]);
     await fireEvent(screen.getByTestId("image-i1"), "longPress");
+    await act(async () => undefined);
     screen.getByTestId("picture-copy");
     screen.getByTestId("picture-share");
   });
@@ -423,8 +421,8 @@ describe("reading", () => {
 
   it("the page keys of a keyboard move by most of a screen", async () => {
     await openChat([said("u1", "hi"), answered("a1", [words("hello")])]);
-    const moved = jest.spyOn(mockList.current!, "scrollToOffset").mockReturnValue(undefined);
     await scroll(1_000);
+    const moved = jest.spyOn(mockList.current!, "scrollToOffset").mockReturnValue(undefined);
     await fireEvent(screen.getByTestId("session"), "keyDown", { nativeEvent: { key: "PageUp" } });
     await fireEvent(screen.getByTestId("session"), "keyDown", { nativeEvent: { key: "PageDown" } });
     expect(moved.mock.calls.map(([to]) => (to as { offset: number }).offset)).toEqual([405, 1_595]);
