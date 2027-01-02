@@ -19,6 +19,18 @@ pub fn broken_rule(work: &Work) -> Option<&'static str> {
             return Some("a live question outlived its run");
         }
     }
+    // Done only from a check of the request as it is now.
+    if work.phase == Phase::Done
+        && work
+            .evidence
+            .as_ref()
+            .is_none_or(|evidence| evidence.request_revision != work.request_revision)
+    {
+        return Some("finished work without a current check");
+    }
+    if work.phase == Phase::Checking && work.attempt_revision < work.request_revision {
+        return Some("a check while a correction is undelivered");
+    }
     if work.phase.is_final() {
         return (!work.blocks.is_empty()).then_some("finished work has an open block");
     }

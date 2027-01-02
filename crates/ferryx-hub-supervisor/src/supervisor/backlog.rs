@@ -425,7 +425,8 @@ pub async fn cancel_item_and_goal(
             if let Some(goal) = goal_of(pool, &goal_id).await? {
                 if !goal.run_state.is_terminal() {
                     let detail = reason.unwrap_or("cancelled by owner");
-                    request::cancel_goal(pool, rt, &goal, goal.revision, detail, control)
+                    let by = request::CancelCause::Owner;
+                    request::cancel_goal(pool, rt, &goal, goal.revision, by, detail, control)
                         .await
                         .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
                 }

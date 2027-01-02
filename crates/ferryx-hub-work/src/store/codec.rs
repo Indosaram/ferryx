@@ -4,8 +4,8 @@ use chrono::{DateTime, SecondsFormat};
 use ferryx_hub_core::supervisor::{dispatch_request_id, SupervisorError};
 
 use crate::{
-    BlockKind, BlockRef, Dependency, ImpossibleWait, LaneStatus, NoticeKind, Phase, Releaser,
-    RequestId,
+    BlockKind, BlockRef, CancelCause, Dependency, ImpossibleWait, LaneStatus, NoticeKind, Phase,
+    Releaser, RequestId,
 };
 
 const PHASES: [(Phase, &str); 6] = [
@@ -42,6 +42,12 @@ const LANES: [(LaneStatus, &str); 6] = [
     (LaneStatus::DoneClaimed, "done_claimed"),
     (LaneStatus::VerifiedDone, "verified_done"),
     (LaneStatus::Failed, "failed"),
+];
+
+const CANCEL_CAUSES: [(CancelCause, &str); 3] = [
+    (CancelCause::Owner, "owner"),
+    (CancelCause::CronRecovered, "cron_recovered"),
+    (CancelCause::GoalReplaced, "goal_replaced"),
 ];
 
 const UNMAPPED: &str = "REMOTE_HOST_UNMAPPED";
@@ -197,6 +203,14 @@ pub(super) fn parse_reference(goal_id: &str, kind: BlockKind, text: String) -> O
     })
 }
 
+pub(super) fn cancel_cause_name(cause: CancelCause) -> &'static str {
+    name(&CANCEL_CAUSES, cause)
+}
+
+pub(super) fn cancel_cause(text: &str) -> Result<CancelCause, SupervisorError> {
+    value(&CANCEL_CAUSES, "cancel cause", text)
+}
+
 pub(super) fn notice_kind(kind: &NoticeKind) -> String {
     match kind {
         NoticeKind::Block(kind) => kind_name(*kind).to_owned(),
@@ -212,6 +226,7 @@ pub(super) fn subject(text: &str) -> Result<super::Subject, SupervisorError> {
         "done" => NoticeKind::Done,
         "cancelled" => NoticeKind::Cancelled,
         "stopped_at_upgrade" => return Ok(super::Subject::StoppedAtUpgrade),
+        "line" => return Ok(super::Subject::Line),
         _ => match text.split_once(':') {
             Some(("late", block)) => NoticeKind::Late(kind(block)?),
             Some(("reminder", block)) => NoticeKind::Reminder(kind(block)?),

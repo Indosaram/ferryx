@@ -15,10 +15,10 @@ use std::time::Instant;
 
 use ferryx_hub_work::limits::REMINDER_DELAY_MS;
 use ferryx_hub_work::{
-    decide, project_lane_status, Attempt, Block, BlockKind, BlockRef, Change, Command, Dependency,
-    DependencyState, DispatchEnd, DispatchMark, DispatchState, Effect, LaneStatus, NotSentReason,
-    NoticeKind, Phase, Refusal, Releaser, RequestId, RunFailure, RunOutcome, RunRowState,
-    SendResolution, TextSource, WaitRequest, Work,
+    decide, project_lane_status, Attempt, Block, BlockKind, BlockRef, CancelCause, Change,
+    Command, Dependency, DependencyState, DispatchEnd, DispatchMark, DispatchState, Effect,
+    LaneStatus, NotSentReason, NoticeKind, Phase, Refusal, Releaser, RequestId, RunFailure,
+    RunOutcome, RunRowState, SendResolution, TextSource, WaitRequest, Work,
 };
 
 const NOW: i64 = 1_000_000_000_000;
@@ -692,6 +692,15 @@ fn broken_step(
     after: &Sim,
 ) -> Option<&'static str> {
     let (a, b) = (&before.work, &after.work);
+    if let Command::Cancel { cause, .. } = command {
+        let told = change
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::Notice(n) if n.kind == NoticeKind::Cancelled));
+        if told != (*cause == CancelCause::Owner) {
+            return Some("only the owner's own cancel is told to the owner");
+        }
+    }
     let mut replayed = a.clone();
     for effect in &change.effects {
         replayed.apply(effect);
@@ -1209,10 +1218,17 @@ fn actions(scope: &Scope, sim: &Sim) -> Vec<Action> {
         });
     }
     for cancelled_with in [Vec::new(), vec!["plan".to_owned()]] {
-        commands.push(Command::Cancel {
-            revision,
-            cancelled_with: cancelled_with.clone(),
-        });
+        for cause in [
+            CancelCause::Owner,
+            CancelCause::CronRecovered,
+            CancelCause::GoalReplaced,
+        ] {
+            commands.push(Command::Cancel {
+                revision,
+                cause,
+                cancelled_with: cancelled_with.clone(),
+            });
+        }
     }
     // Answering a finished worker's question is a correction, however many came before.
     let asked = w.blocks.iter().any(|b| {

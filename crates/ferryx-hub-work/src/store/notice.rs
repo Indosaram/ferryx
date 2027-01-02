@@ -40,6 +40,35 @@ pub enum Subject {
     Work(NoticeKind),
     /// The cut-over stopped it; one message per conversation names all of them.
     StoppedAtUpgrade,
+    /// One line its writer worded; the payload's `body` is sent as it is.
+    Line,
+}
+
+/// Queues one worded line about a goal, once per `key`, inside the transaction of what it
+/// tells of.
+///
+/// # Errors
+/// Storage errors.
+pub async fn tell_in(
+    conn: &mut SqliteConnection,
+    goal_id: &str,
+    key: &str,
+    body: &str,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT OR IGNORE INTO work_outbox(notice_key, goal_id, goal_revision, kind, payload,
+                created_at_ms, next_attempt_at_ms)
+         SELECT ?1, goal_id, revision, 'line', json_object('body', ?3), ?4, ?4
+           FROM supervisor_goals WHERE goal_id = ?2",
+    )
+    .bind(key)
+    .bind(goal_id)
+    .bind(body)
+    .bind(now_ms)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// A notice nobody took yet.

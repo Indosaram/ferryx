@@ -109,7 +109,8 @@ pub async fn deliver_due(
         BTreeMap::new();
     for notice in &notices {
         let outcome = match &notice.subject {
-            Subject::Work(kind) => deliver_one(pool, rt, notice, kind, now_ms).await,
+            Subject::Work(kind) => deliver_one(pool, rt, notice, Some(kind), now_ms).await,
+            Subject::Line => deliver_one(pool, rt, notice, None, now_ms).await,
             Subject::StoppedAtUpgrade => match upgrade_entry(pool, notice).await {
                 Ok((destination, line)) => {
                     let conversation = match &destination {
@@ -221,10 +222,14 @@ async fn deliver_one(
     pool: &SqlitePool,
     rt: &SupervisorRuntime,
     notice: &DueNotice,
-    kind: &NoticeKind,
+    kind: Option<&NoticeKind>,
     now_ms: i64,
 ) -> Result<usize, SupervisorError> {
-    let text = match spoken_by_other(pool, notice, kind).await? {
+    let other = match kind {
+        Some(kind) => spoken_by_other(pool, notice, kind).await?,
+        None => None,
+    };
+    let text = match other {
         Some(acceptance) => Err(acceptance),
         None => notice_text::build(pool, notice)
             .await?

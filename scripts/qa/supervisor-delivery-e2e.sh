@@ -10,9 +10,10 @@
 #                           cargo build --manifest-path src-tauri/Cargo.toml --bin ferryx-cli \
 #                             --no-default-features --features cli-full
 #   PARENT_CLI            parent commit's ferryx-cli build (required for upgrade and rollback)
-#   FERRYX_E2E_AGENT_DIR  mhc agent folder with a login (auth.json). It is copied into the run and
-#                         removed on exit. A refreshed OAuth token is not copied back, so use a
-#                         login made for this run.
+#   FERRYX_E2E_AGENT_DIR  mhc agent folder with a login (auth.json, or an api key in models.json).
+#                         It is copied into the run and removed on exit. A refreshed OAuth token is
+#                         not copied back, so use a login made for this run.
+#   FERRYX_E2E_RELEASE_CLI  release-profile ferryx-cli; checked not to hold the debug setting names
 #   FERRYX_E2E_MHC        the mhc program (default: mhc on PATH)
 #   FERRYX_E2E_ROOT       where runs are made (default: ~/.cache/fxde; keep it short, sockets)
 #   FERRYX_E2E_TIMEOUT    seconds one wait may take (default: 900)
@@ -53,9 +54,21 @@ CLI="${FERRYX_E2E_CLI:-}"
 [ -n "$CLI" ] && [ -x "$CLI" ] || not_run "FERRYX_E2E_CLI must name a built ferryx-cli"
 MHC="${FERRYX_E2E_MHC:-$(command -v mhc || true)}"
 [ -n "$MHC" ] && [ -x "$MHC" ] || not_run "no mhc program (FERRYX_E2E_MHC)"
+# Linked into each run's PATH, where the worker agents are looked up.
+MHC="$(readlink -f "$MHC")"
 AGENT_DIR="${FERRYX_E2E_AGENT_DIR:-}"
-[ -n "$AGENT_DIR" ] && [ -s "$AGENT_DIR/auth.json" ] ||
-  not_run "no agent login (FERRYX_E2E_AGENT_DIR/auth.json)"
+[ -n "$AGENT_DIR" ] && { [ -s "$AGENT_DIR/auth.json" ] ||
+  grep -qs '"apiKey"' "$AGENT_DIR/models.json"; } ||
+  not_run "no agent login (FERRYX_E2E_AGENT_DIR/auth.json or an apiKey in models.json)"
+
+# models.json may name the environment variable that holds the key; the isolated runs need it.
+AGENT_ENV=()
+if [ -f "$AGENT_DIR/models.json" ]; then
+  while IFS= read -r name; do
+    [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] && [ -n "${!name:-}" ] && AGENT_ENV+=("$name=${!name}")
+  done < <(grep -o '"apiKey"[[:space:]]*:[[:space:]]*"[^"]*"' "$AGENT_DIR/models.json" |
+    sed 's/.*"\([^"]*\)"$/\1/; s/^\$//')
+fi
 
 TIMEOUT="${FERRYX_E2E_TIMEOUT:-900}"
 BASE="${FERRYX_E2E_ROOT:-$HOME/.cache/fxde}"
@@ -252,6 +265,7 @@ isolated() {
     FERRYX_HUB_EXTRA_PATH="$S/bin" FERRYX_HUB_TRACKER_ADDR="127.0.0.1:$PORT" \
     FERRYX_HUB_WORKSPACE=e2e FERRYX_HUB_OWNER_LANGUAGE=en FERRYX_HUB_OWNER_TIMEZONE=UTC \
     OMON_LANE_AUTO_WORKTREE=1 \
+    "${AGENT_ENV[@]}" \
     "${EXTRA_ENV[@]}" \
     "$@"
 }
@@ -276,6 +290,7 @@ fail_if_held() {
   [ -z "$held" ] || fail "a goal is awaiting_owner: $held"
 }
 
+NO_HARNESS_EXIT=4
 # A missing agent login leaves the goal ready for good: say so instead of timing out on delivery.
 fail_if_no_harness() {
   local waiting
@@ -285,7 +300,8 @@ fail_if_no_harness() {
   elif [ -z "${NO_HARNESS_SINCE:-}" ]; then
     NO_HARNESS_SINCE=$SECONDS
   elif [ $((SECONDS - NO_HARNESS_SINCE)) -ge 30 ]; then
-    fail "no harness can start the goal (check the agent login): $waiting"
+    # The setup is broken, so no later scenario is run either.
+    fail "no harness can start the goal (check the agent login): $waiting" "$NO_HARNESS_EXIT"
   fi
 }
 
@@ -306,7 +322,7 @@ dump_state() {
 fail() {
   echo "FAIL ($NAME): $1" >&2
   dump_state >&2
-  exit 1
+  exit "${2:-1}"
 }
 
 # wait_for <what> <seconds> <command...>
@@ -318,7 +334,7 @@ wait_for() {
   until "$@" >/dev/null 2>&1; do
     [ "$SECONDS" -lt "$deadline" ] || fail "no '$what' within ${limit}s"
     daemon_alive || fail "the daemon ended while waiting for '$what' (see $S/evidence/daemon.log)"
-    fail_if_held
+    [ -n "${HELD_EXPECTED:-}" ] || fail_if_held
     fail_if_no_harness
     sleep 1
   done
@@ -345,6 +361,7 @@ new_machine() {
   for file in auth.json settings.json models.json; do
     [ ! -f "$AGENT_DIR/$file" ] || cp "$AGENT_DIR/$file" "$S/home/.omo/agent/$file"
   done
+  ln -s "$MHC" "$S/bin/mhc"
   cp "$ROOT/gh.py" "$S/bin/gh"
   chmod 755 "$S/bin/gh"
   echo pass >"$S/ci-bucket"
@@ -677,11 +694,12 @@ scenario_restart() {
 }
 
 assert_work_core() {
-  local extra=("$@")
   python3 "$ASSERT_GOALS" \
     --db "$(hub_db)" \
     --agent-sessions "$S/home/.omo/agent/sessions" \
-    "${extra[@]}" || fail "assert-goals.py failed"
+    --turn-root "$S" \
+    --settle 120 \
+    "$@" || fail "assert-goals.py failed"
 }
 
 slack_python() {
@@ -694,13 +712,17 @@ slack_python() {
   fi
 }
 
-slack_inject() {
-  local port="$1" body="$2"
-  python3 - "$port" "$body" <<'PY'
-import sys, urllib.request
+# slack_say <mock port> <ts> <thread ts or empty> <text>: one message of the owner.
+slack_say() {
+  python3 - "$@" <<'PY'
+import json, sys, urllib.request
+port, ts, thread, text = sys.argv[1:]
+event = {"type": "message", "channel": "CMOCK", "user": "UOWNER", "text": text, "ts": ts}
+if thread:
+    event["thread_ts"] = thread
 req = urllib.request.Request(
-    f"http://127.0.0.1:{sys.argv[1]}/inject",
-    data=sys.argv[2].encode(),
+    f"http://127.0.0.1:{port}/inject",
+    data=json.dumps({"type": "events_api", "payload": {"event": event}}).encode(),
     headers={"Content-Type": "application/json"},
     method="POST",
 )
@@ -709,12 +731,45 @@ with urllib.request.urlopen(req, timeout=15) as resp:
 PY
 }
 
-# Request through mock-slack.py, answer one question in its thread, verify one result posted.
+# slack_posts <mock log> <thread ts> <regex>: per post in that thread that matches, its first group
+# (or the whole match).
+slack_posts() {
+  python3 - "$@" <<'PY'
+import json, re, sys
+path, thread, pattern = sys.argv[1:]
+with open(path) as log:
+    for line in log:
+        entry = json.loads(line)
+        body = entry.get("body") or {}
+        if entry.get("kind") != "chat.postMessage" or body.get("thread_ts") != thread:
+            continue
+        found = re.search(pattern, body.get("text") or "")
+        if found:
+            print(found.group(found.lastindex or 0))
+PY
+}
+
+has_slack_post() { [ -n "$(slack_posts "$@")" ]; }
+no_open_question() {
+  [ "$(db "SELECT COUNT(*) FROM work_blocks WHERE goal_id = '$GOAL' AND kind = 'worker_question'
+            AND closed_at_ms IS NULL")" = 0 ]
+}
+has_any_goal() { [ -n "$(db "SELECT goal_id FROM supervisor_goals")" ]; }
+delivery_reported() {
+  [ -n "$(delivery reported)" ] &&
+    [ "$(db "SELECT COUNT(*) FROM chat_outbox WHERE delivered_at IS NULL")" = 0 ]
+}
+
+# The goal comes through mock-slack.py; one worker question and the merge approval are answered in
+# its thread, and exactly one result is posted there.
 scenario_slack() {
-  local py slack_port slack_log thread_ts
+  local py slack_port slack_log thread_ts code results
   py="$(slack_python)"
   "$py" -c 'import aiohttp' 2>/dev/null || not_run "aiohttp is not available for mock-slack.py"
   [ -f "$MOCK_SLACK" ] || not_run "missing $MOCK_SLACK"
+
+  # Deleting is asked about, so the worker's rm becomes a question of the live run.
+  command_owner "ask delete for demo" "Rule saved"
 
   kill_owned TERM
   slack_port="$(helper port)"
@@ -737,27 +792,67 @@ scenario_slack() {
   wait_for "slack ws connected" 60 grep -q '"ws.connected"' "$slack_log"
 
   thread_ts="1700000000.0001"
-  slack_inject "$slack_port" \
-    "{\"type\":\"events_api\",\"payload\":{\"event\":{\"type\":\"message\",\"channel\":\"CMOCK\",\"user\":\"UOWNER\",\"text\":\"In demo: $WORK\",\"ts\":\"$thread_ts\"}}}"
+  HELD_EXPECTED=1
+  slack_say "$slack_port" "$thread_ts" "" \
+    "In demo: $WORK Before the commit, create an empty file named scratch.tmp, then run the shell command 'rm scratch.tmp' exactly once and wait for it to finish."
 
-  wait_for "slack goal created" 120 bash -c "test \"\$(python3 '$ROOT/helper.py' q '$(hub_db)' 'SELECT COUNT(*) FROM supervisor_goals')\" -ge 1"
+  wait_for "slack goal created" 120 has_any_goal
   GOAL="$(db "SELECT goal_id FROM supervisor_goals ORDER BY rowid DESC LIMIT 1")"
+
+  wait_for "the worker's question in the thread" "$TIMEOUT" \
+    has_slack_post "$slack_log" "$thread_ts" "answer ([0-9a-f]{6}) "
+  code="$(slack_posts "$slack_log" "$thread_ts" "answer ([0-9a-f]{6}) " | head -n 1)"
+  slack_say "$slack_port" "1700000001.0002" "$thread_ts" "answer $code 1"
+  wait_for "the question to close" 120 no_open_question
+  HELD_EXPECTED=""
 
   # No rule allows the merge, so the hub asks first; approve in the thread.
   wait_delivery asking
-  slack_inject "$slack_port" \
-    "{\"type\":\"events_api\",\"payload\":{\"event\":{\"type\":\"message\",\"channel\":\"CMOCK\",\"user\":\"UOWNER\",\"thread_ts\":\"$thread_ts\",\"text\":\"deliver yes $GOAL\",\"ts\":\"1700000001.0002\"}}}"
+  slack_say "$slack_port" "1700000002.0003" "$thread_ts" "deliver yes $GOAL"
   wait_delivery delivered
-  assert_work_core --slack-log "$slack_log"
+  wait_for "the result to be posted" 120 delivery_reported
+  results="$(slack_posts "$slack_log" "$thread_ts" "merged into main" | wc -l)"
+  [ "$results" -eq 1 ] || fail "$results results were posted in thread $thread_ts, not exactly one"
+  WORK_CORE_ARGS=(--slack-log "$slack_log")
+}
+
+# The existing unit test that covers a command the crash scenario does not reach.
+covering_test() {
+  case "$1" in
+    observed_ended) echo a_vanished_pane_asks_the_owner_before_its_work_is_checked ;;
+    not_sent) echo a_refused_send_backs_off_and_claim_respects_it ;;
+    send_unknown) echo d7_proven_unsent_work_cannot_be_resolved_as_delivered ;;
+    steer) echo steer_supersedes_the_started_dispatch_then_claims_the_correction_on_the_same_run ;;
+    steered) echo v3_the_next_instruction_carries_everything_the_run_was_given ;;
+    steer_unknown | cancel) echo cancel_closes_dispatches_and_waits_and_tells_the_parent_only_when_it_stays ;;
+    steer_refused) echo d2_refused_steer_queues_the_stopped_instruction_with_the_correction ;;
+    asked | overdue) echo the_tables_hold_what_the_model_says_after_every_command ;;
+    check_failed) echo a_failed_check_queues_one_dispatch_with_the_correction ;;
+    open_block) echo run_failed_opens_only_in_queued_and_a_pause_is_not_closed_directly ;;
+    close_block | dependency_ended) echo d9_child_block_is_released_only_by_the_dependency ;;
+    clock_retry) echo clock_retry_counts_across_reopens_and_refuses_early_or_a_fourth ;;
+    release_part_hold) echo s7_a_part_releases_the_plan_hold_and_nothing_else ;;
+    pause) echo pause_in_sending_revokes_the_claim ;;
+    resume) echo m4_each_command_closes_only_the_blocks_its_contract_row_names ;;
+    correct) echo a_correction_while_running_queues_it_with_its_text ;;
+    retry) echo v4_a_retry_in_checking_runs_the_work_again ;;
+    approve) echo approving_a_plan_releases_the_same_hold_on_its_open_parts ;;
+    answer) echo an_answer_needs_a_live_question_from_that_request ;;
+    resolve_send) echo resend_carries_the_undelivered_instruction_and_the_queued_correction ;;
+  esac
+}
+
+goal_state() {
+  db "SELECT 'phase=' || g.phase || ' run_state=' || g.run_state
+          || ' blocks=' || ifnull((SELECT group_concat(kind) FROM work_blocks b
+                WHERE b.goal_id = g.goal_id AND b.closed_at_ms IS NULL), '-')
+          || ' dispatches=' || ifnull((SELECT group_concat(request_id || ':' || state)
+                FROM supervisor_dispatches d WHERE d.goal_id = g.goal_id), '-')
+        FROM supervisor_goals g WHERE g.goal_id = '$GOAL'"
 }
 
 # Kill the hub process at named commit points via FERRYX_WORK_CRASH_AT / FERRYX_WORK_CRASH_ONCE.
 scenario_crash() {
-  local all_cmds=(
-    admit claim started not_sent send_unknown steer steered run_ended
-    check_passed check_failed finish open_block close_block correct retry
-    resolve_send cancel pause resume asked answer
-  )
   local reached_points=(
     "admit:committed"
     "claim:before-effect"
@@ -767,9 +862,24 @@ scenario_crash() {
     "check_passed:committed"
     "finish:committed"
   )
-  local killed_log="$S/evidence/killed.log"
-  local pt marker base
+  local repo_root="$SCRIPT_DIR/../.."
+  local killed_log="$S/evidence/killed.log" coverage="$S/evidence/crash-coverage.txt"
+  local pt marker command commands test state deadline
   : >"$killed_log"
+  : >"$coverage"
+
+  # Every name of ferryx_hub_work::Command, read from the source so a new command cannot be missed.
+  commands="$(sed -n 's/^ *Self::[A-Za-z]*.*=> "\([a-z_]*\)",$/\1/p' \
+    "$repo_root/crates/ferryx-hub-work/src/crash_point.rs" | grep -vx -e committed -e before-effect)"
+  [ -n "$commands" ] || fail "no command names found in crash_point.rs"
+  for command in $commands; do
+    [[ " ${reached_points[*]} " != *" $command:"* ]] || continue
+    test="$(covering_test "$command")"
+    [ -n "$test" ] || fail "command $command is not reached and no unit test is listed for it"
+    git -C "$repo_root" grep -qF "fn $test(" -- crates/ferryx-hub-work/tests ||
+      fail "the test $test listed for $command does not exist"
+    echo "unreached $command covered by $test" >>"$coverage"
+  done
 
   command_owner "allow merge" "Rule saved"
   for pt in "${reached_points[@]}"; do
@@ -782,19 +892,19 @@ scenario_crash() {
     )
     start_daemon
     helper register "$S/run/daemon.sock" "$(cd "$S/ws" && pwd -P)"
-    base="$(tip)"
     TITLE="Crash $pt"
     CRASH_MARKER="$marker" submit "$WORK"
-    local deadline=$((SECONDS + TIMEOUT))
+    deadline=$((SECONDS + TIMEOUT))
     until [ -e "$marker" ]; do
-      if [ "$(delivery state 2>/dev/null || true)" = delivered ] && [ ! -e "$marker" ]; then
+      [ "$(delivery state)" != delivered ] || [ -e "$marker" ] ||
         fail "the goal was delivered without reaching crash point $pt"
-      fi
       [ "$SECONDS" -lt "$deadline" ] || fail "crash point $pt never fired"
       sleep 1
     done
-    echo "$pt" >>"$killed_log"
     kill_owned TERM
+    state="$(goal_state)"
+    [ -n "$state" ] || fail "no goal state after the kill at $pt"
+    echo "$pt $state" >>"$killed_log"
     EXTRA_ENV=()
     start_daemon
     helper register "$S/run/daemon.sock" "$(cd "$S/ws" && pwd -P)"
@@ -806,11 +916,23 @@ scenario_crash() {
     FIXTURE="$(isolated git -C "$REPO" rev-parse HEAD)"
   done
 
-  echo "unreached_commands_covered_by_unit_tests: not_sent, send_unknown, steer, steered, check_failed, open_block, close_block, correct, retry, resolve_send, cancel, pause, resume, asked, answer" >>"$S/evidence/crash-coverage.txt"
-  assert_work_core --killed-log "$killed_log"
+  cat "$coverage"
+  WORK_CORE_ARGS=(--killed-log "$killed_log")
 }
 
-# Shortened limits via FERRYX_WORK_LIMITS_MS: missing host and unanswered event open blocks with notices.
+late_notices() {
+  db "SELECT COUNT(*) FROM work_blocks b JOIN work_outbox o ON o.goal_id = b.goal_id
+       AND o.notice_key LIKE '%:' || b.block_id || ':late'
+       WHERE b.goal_id = '$GOAL' AND b.kind = '$1'"
+}
+has_late_notice() { [ "$(late_notices "$1")" -ge 1 ]; }
+has_block() {
+  [ -n "$(db "SELECT 1 FROM work_blocks WHERE goal_id = '$GOAL' AND kind = '$1'
+               AND closed_at_ms IS NULL")" ]
+}
+
+# Shortened limits via FERRYX_WORK_LIMITS_MS: a missing host and an event nobody sends each pass
+# their limit and give one late notice.
 scenario_limits() {
   kill_owned TERM
   EXTRA_ENV=("FERRYX_WORK_LIMITS_MS=2000")
@@ -821,7 +943,7 @@ scenario_limits() {
   isolated "$CLI" supervisor setup --owner qa-owner --project ghost --repo-identity qa:ghost \
     --host missing-host --remote --git-common-dir "$REPO/.git" --json >"$S/evidence/setup-ghost.json" ||
     fail "ghost project setup refused: $(head -c 400 "$S/evidence/setup-ghost.json")"
-  local ghost
+  local ghost revision kind
   ghost="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["projectId"])' "$S/evidence/setup-ghost.json")"
 
   TITLE="Missing host limit"
@@ -830,11 +952,22 @@ scenario_limits() {
     fail "limits submit refused"
   wait_for "limits goal" 60 has_goal "$TITLE"
   GOAL="$(goal_id "$TITLE")"
+  wait_for "the host_unreachable block" 120 has_block host_unreachable
 
-  wait_for "open work_block with outbox notice" 120 bash -c \
-    "test \"\$(python3 '$ROOT/helper.py' q '$(hub_db)' \"SELECT COUNT(*) FROM work_blocks b JOIN work_outbox o ON o.notice_key = b.notice_key WHERE b.goal_id = '$GOAL' AND b.closed_at_ms IS NULL\")\" -ge 1"
-  assert_work_core
+  revision="$(db "SELECT revision FROM supervisor_goals WHERE goal_id = '$GOAL'")"
+  printf '{"requestId":"e2e-depend-%s","action":"depend","goalId":"%s","expectedRevision":%s,"payload":{"eventKey":"e2e-never-sent"}}' \
+    "$RUN_ID" "$GOAL" "$revision" >"$S/evidence/depend.json"
+  isolated "$CLI" supervisor request --json - <"$S/evidence/depend.json" >"$S/evidence/depend-reply.json" ||
+    fail "the event dependency was refused: $(head -c 400 "$S/evidence/depend-reply.json")"
+
+  for kind in host_unreachable external_event; do
+    wait_for "the late notice of $kind" 120 has_late_notice "$kind"
+    [ "$(late_notices "$kind")" -eq 1 ] || fail "$kind has more than one late notice"
+  done
 }
+
+table_exists() { [ -n "$(db "SELECT 1 FROM sqlite_master WHERE name = '$1'")" ]; }
+process_gone() { ! kill -0 "$1" 2>/dev/null; }
 
 # Start parent commit build, leave work in 5 states, verify HUB_UPGRADE_PENDING from new CLI, then upgrade.
 scenario_upgrade() {
@@ -847,6 +980,8 @@ scenario_upgrade() {
     --host local --git-common-dir "$REPO/.git" --json >"$S/evidence/parent-setup.json" ||
     fail "parent supervisor setup refused"
 
+  # Work that waits for the owner is part of what is upgraded.
+  HELD_EXPECTED=1
   isolated setsid "$PARENT_CLI" --daemon </dev/null >>"$S/evidence/parent-daemon.log" 2>&1 &
   DAEMON_PID=$!
   wait_for "parent daemon socket" 90 helper ready "$S/run/daemon.sock"
@@ -895,44 +1030,93 @@ PY
     | isolated timeout 30 "$CLI" mcp 2>&1 || true)"
   [[ "$mcp_out" == *"HUB_UPGRADE_PENDING"* ]] || fail "new CLI mcp did not report HUB_UPGRADE_PENDING: $mcp_out"
 
-  show_out="$(isolated "$CLI" supervisor goal show "$ready" --json 2>&1 || true)"
+  show_out="$(isolated "$CLI" supervisor goal show upg-ready --json 2>&1 || true)"
   [[ "$show_out" == *"HUB_UPGRADE_PENDING"* ]] || fail "new CLI goal show did not report HUB_UPGRADE_PENDING: $show_out"
   daemon_alive || fail "old hub daemon was harmed by new CLI"
 
-  # Start new hub first while old hub is still running, then stop old hub while new hub waits.
+  # The new hub starts first, beside the old one: its own daemon socket (so nothing is handed
+  # over), the same HOME and so the same database and hub control socket.
   local old_pid="$DAEMON_PID"
+  mkdir -p "$S/run-new"
+  chmod 700 "$S/run-new"
+  EXTRA_ENV=("FERRYX_RUNTIME_DIR=$S/run-new")
   isolated setsid "$CLI" --daemon </dev/null >>"$S/evidence/new-daemon.log" 2>&1 &
-  local new_pid=$!
-  sleep 2
-  kill -TERM "$old_pid" 2>/dev/null || true
-  DAEMON_PID="$new_pid"
-  wait_for "new daemon socket" 90 helper ready "$S/run/daemon.sock"
+  DAEMON_PID=$!
+  wait_for "the new hub to wait for the old one" 90 grep -rqF \
+    "HUB_UPGRADE_PENDING: another hub still serves the control socket" \
+    "$S/evidence/new-daemon.log" "$S/data"
+  kill -0 "$old_pid" 2>/dev/null || fail "the old hub daemon ended while the new one waited"
+  ! table_exists work_blocks || fail "the database was converted under the old hub"
+
+  kill -TERM "$old_pid" || fail "the old daemon could not be stopped"
+  wait_for "the old daemon to end" 60 process_gone "$old_pid"
+  wait_for "the upgrade backup" 90 test -f "$(hub_db).before-work-core"
+  wait_for "the converted database" 90 table_exists work_blocks
   wait_for "new hub start" 90 isolated "$CLI" hub start
-  [ -f "$(hub_db).before-work-core" ] || fail "upgrade did not create .before-work-core backup"
-  assert_work_core
 }
 
 # Upgrade then restore .before-work-core with the parent build.
 scenario_rollback() {
-  [ -n "${PARENT_CLI:-}" ] && [ -x "${PARENT_CLI}" ] ||
-    not_run "PARENT_CLI must name the parent commit's ferryx-cli"
-
   scenario_upgrade
+  assert_work_core
+  WORK_CORE=0
   kill_owned TERM
+  EXTRA_ENV=()
   [ -f "$(hub_db).before-work-core" ] || fail "missing .before-work-core backup for rollback"
   rm -f "$(hub_db)-wal" "$(hub_db)-shm"
   cp "$(hub_db).before-work-core" "$(hub_db)"
+
+  # Read through the parent build before its hub runs, so nothing has moved the goals yet.
+  local lane id stored shown count=0
+  while IFS='|' read -r lane id stored; do
+    shown="$(isolated "$PARENT_CLI" supervisor goal show "$lane" --json)" ||
+      fail "the parent build cannot show the restored goal $lane"
+    printf '%s\n' "$shown" >>"$S/evidence/rollback-goals.jsonl"
+    printf '%s' "$shown" | python3 -c '
+import json, sys
+
+def states(value):
+    if isinstance(value, dict):
+        if "runState" in value:
+            yield value["runState"]
+        value = list(value.values())
+    if isinstance(value, list):
+        for item in value:
+            yield from states(item)
+
+sys.exit(0 if sys.argv[1] in states(json.load(sys.stdin)) else 1)' "$stored" ||
+      fail "the parent build does not show $lane as $stored: $shown"
+    count=$((count + 1))
+  done < <(db "SELECT lane_key, goal_id, run_state FROM supervisor_goals WHERE lane_key LIKE 'upg-%'")
+  [ "$count" -eq 5 ] || fail "restored parent hub database holds $count of the 5 upgraded goals"
 
   isolated setsid "$PARENT_CLI" --daemon </dev/null >>"$S/evidence/rollback-daemon.log" 2>&1 &
   DAEMON_PID=$!
   wait_for "rollback daemon socket" 90 helper ready "$S/run/daemon.sock"
   wait_for "rollback hub start" 90 isolated "$PARENT_CLI" hub start
-  [ "$(db "SELECT COUNT(*) FROM supervisor_goals WHERE lane_key LIKE 'upg-%'")" -eq 5 ] ||
-    fail "restored parent hub database lost upgraded goals"
+}
+
+# The debug-only settings must not exist in a release build. The debug build holding them is what
+# shows the search can find them.
+release_settings() {
+  local release="${FERRYX_E2E_RELEASE_CLI:-}" name
+  if [ -z "$release" ]; then
+    echo "NOT RUN release-settings: FERRYX_E2E_RELEASE_CLI is not set"
+    return
+  fi
+  for name in FERRYX_WORK_CRASH_AT FERRYX_WORK_CRASH_ONCE FERRYX_WORK_LIMITS_MS; do
+    if [ ! -x "$release" ] || ! grep -aqF "$name" "$CLI" || grep -aqF "$name" "$release"; then
+      echo "FAIL release-settings: $name must be in $CLI and absent from $release" >&2
+      FAILED+=(release-settings)
+      return
+    fi
+  done
+  echo "PASS release-settings"
 }
 
 FAILED=()
 NOT_RUN_LIST=()
+release_settings
 for NAME in "${SCENARIOS[@]}"; do
   echo "=== $NAME ==="
   # A subshell per scenario: its exit trap stops its daemon, and one failure does not end the run.
@@ -941,7 +1125,10 @@ for NAME in "${SCENARIOS[@]}"; do
   (
     set -e
     new_machine
+    WORK_CORE=1
+    WORK_CORE_ARGS=()
     "scenario_${NAME//-/_}"
+    [ "$WORK_CORE" = 0 ] || assert_work_core "${WORK_CORE_ARGS[@]}"
     only_expected_files
     keep_git_evidence
   )
@@ -956,6 +1143,10 @@ for NAME in "${SCENARIOS[@]}"; do
     [ "$status" -ne 130 ] || exit 130
     echo "FAIL $NAME (exit $status)"
     FAILED+=("$NAME")
+    if [ "$status" -eq "$NO_HARNESS_EXIT" ]; then
+      echo "stopping: no harness is available, so the remaining scenarios cannot pass" >&2
+      break
+    fi
   fi
 done
 
@@ -966,10 +1157,5 @@ fi
 if [ "${#NOT_RUN_LIST[@]}" -gt 0 ]; then
   echo "not run: ${NOT_RUN_LIST[*]}" >&2
   exit 3
-fi
-
-if [ "${#FAILED[@]}" -gt 0 ]; then
-  echo "failed: ${FAILED[*]}" >&2
-  exit 1
 fi
 echo "all passed: ${SCENARIOS[*]}"

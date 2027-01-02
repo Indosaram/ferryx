@@ -376,9 +376,7 @@ pub async fn admit_in_tx(
             Some(_) => {}
         }
     }
-    // Checked under the write lock. A legacy launch attaches its pane only through
-    // [`attach_legacy_pane`], which refuses a lane this admission adopted, so SQLite's write
-    // serialization lets exactly one of the two commit.
+    // Checked under the write lock, so no legacy write lands between the check and the adoption.
     if let Some(legacy) = &terms.adopts_lane {
         legacy_lane_live(tx, legacy, request.mode).await?;
         if let Some(read) = terms.legacy_goal_read {

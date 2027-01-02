@@ -45,8 +45,7 @@ import { PrSection } from "./PrSection";
 import { DeliveryPill, HeldDraftIndicator, SnoozedPill, triageControlsFor, triageMenuItems, type HeldDraftControls } from "./Rows";
 import { SetupCard } from "./SetupCard";
 import { StatusGlyph } from "./StatusGlyph";
-import { StopReasonLine, useStopReasonActions } from "./StopReasonLine";
-import { ErrorNote } from "../ui/ErrorNote";
+import { StopFeedback, StopReasonLine, useStopReasonActions } from "./StopReasonLine";
 import { SupervisorEvent } from "./SupervisorEvent";
 import { SupervisorIdentity } from "./SupervisorFrame";
 import { SupervisorReconnecting } from "./SupervisorReconnecting";
@@ -392,7 +391,12 @@ export function DesktopSupervisorWorkspace({
   const rulesOnCount = snapshot ? activeRuleCount(snapshot.rules) : 0;
   // An older hub sends no work list: the section stays out.
   const work = snapshot?.work ?? [];
-  const stopActions = useStopReasonActions(call?.client, "desktop", call?.view?.goals);
+  const stopActions = useStopReasonActions(
+    call?.client,
+    "desktop",
+    call?.view?.goals,
+    actions.converse,
+  );
   const detailRef = useRef<HTMLElement>(null);
   const selected = selectedRef ? allSessions.find((s) => s.sessionRef === selectedRef) ?? null : null;
   const selectedSessionRef = selected?.sessionRef ?? null;
@@ -463,7 +467,7 @@ export function DesktopSupervisorWorkspace({
   const selectedHandling = selected && view ? view.handling.find((h) => h.sessionRef === selected.sessionRef) ?? null : null;
 
   const orchestration = call?.client ? (
-    <OrchestrationPanel client={call.client} changed={call.view} goals={call.view?.goals} surface="desktop" messengers={messengers} />
+    <OrchestrationPanel converse={actions.converse} client={call.client} changed={call.view} goals={call.view?.goals} surface="desktop" messengers={messengers} />
   ) : null;
 
   // An older hub sends no work list: the section stays out.
@@ -474,7 +478,7 @@ export function DesktopSupervisorWorkspace({
                         <span>{SUPERVISOR_COPY.work}</span>
                         <span className="tabular-nums">{work.length}</span>
                       </div>
-                      {stopActions.error ? <ErrorNote error={stopActions.error} className={cn("text-status-warning", SECONDARY)} /> : null}
+                      <StopFeedback actions={stopActions} className={SECONDARY} />
                       {work.map((item) => (
                         <div
                           key={item.goalId}

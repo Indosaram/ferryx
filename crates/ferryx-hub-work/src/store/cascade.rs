@@ -8,8 +8,8 @@ use sqlx::SqliteConnection;
 
 use super::{load, require_holder, write, Applied, Context, StoreError};
 use crate::{
-    decide, BlockRef, Change, Command, Dependency, DependencyState, Effect, ImpossibleWait,
-    RunOutcome, SendResolution, WaitRequest, Work,
+    decide, BlockRef, CancelCause, Change, Command, Dependency, DependencyState, Effect,
+    ImpossibleWait, Refusal, RunOutcome, SendResolution, WaitRequest, Work,
 };
 use ferryx_hub_core::supervisor::{
     require_id, require_text, SupervisorError, MAX_BODY_CHARS, MAX_ID_CHARS,
@@ -86,7 +86,12 @@ impl Run<'_, '_> {
                 .await?;
         for effect in &change.effects {
             match effect {
-                Effect::CancelPart { goal_id: part } => self.cancel_part(part).await?,
+                Effect::CancelPart { goal_id: part } => {
+                    let Command::Cancel { cause, .. } = command else {
+                        return Err(Refusal::InvalidCommand("only a cancel cancels parts").into());
+                    };
+                    self.cancel_part(part, *cause).await?;
+                }
                 Effect::ReleasePartHold {
                     goal_id: part,
                     reference,
@@ -285,7 +290,7 @@ impl Run<'_, '_> {
         Ok(ids.into_iter().collect())
     }
 
-    async fn cancel_part(&mut self, goal_id: &str) -> Result<(), StoreError> {
+    async fn cancel_part(&mut self, goal_id: &str, cause: CancelCause) -> Result<(), StoreError> {
         // Taken out of the set once reached, so parts that name each other cannot loop.
         if !self.cancelling.remove(goal_id) || self.ended(goal_id).await?.is_some() {
             return Ok(());
@@ -296,6 +301,7 @@ impl Run<'_, '_> {
         cancelled_with.remove(goal_id);
         let cancel = Command::Cancel {
             revision: work.revision,
+            cause,
             cancelled_with: cancelled_with.into_iter().collect(),
         };
         require_holder(goal_id, &cancel)?;

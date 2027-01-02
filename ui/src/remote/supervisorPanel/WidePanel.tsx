@@ -9,6 +9,7 @@ import type { ChatFeedEntry } from "../../components/supervisorChat/SupervisorCh
 import { ActionLog, LogLine } from "../../components/supervisorPanel/ActionLog";
 import { BlockerSummary } from "../../components/supervisorPanel/BlockerSummary";
 import { HandlingFeedCard, PausedNotice, SessionFeedCard, UnsupervisedNotice } from "../../components/supervisorPanel/ChatFeedCards";
+import { StopFeedback, useStopReasonActions } from "../../components/supervisorPanel/StopReasonLine";
 import { SupervisorReconnecting } from "../../components/supervisorPanel/SupervisorReconnecting";
 import { FeedbackLine, useSupervisorControls } from "../../components/supervisorPanel/controls";
 import { SUPERVISOR_COPY, undoneNotice } from "../../components/supervisorPanel/copy";
@@ -22,12 +23,14 @@ import { cn } from "../../lib/cn";
 import { DEFAULT_BOT_ID } from "../../lib/supervisorBots";
 import { setSupervisorDecisions } from "../../lib/supervisorMoodStore";
 import type { PanelActions } from "../../lib/supervisorPanel/actions";
+import { describeGoalBlock } from "../../lib/supervisorPanel/goalBlocks";
 import { buildPanelView } from "../../lib/supervisorPanel/model";
 import type { TranscriptSource } from "../../lib/supervisorPanel/useTranscript";
 import type { HubMessenger } from "../../lib/supervisorModel";
 import type { UnifiedGoal, UnifiedSupervisorClient } from "../../lib/unifiedSupervisor";
 import type { DecisionShelfItem } from "../chat/DockedDecisionShelf";
 import { PhoneChatPanel, type PhoneChatInputs } from "../supervisorChat/PhoneChatPanel";
+import { StoppedWorkRow } from "./StoppedWorkRow";
 import type { PanelState } from "./usePhonePanel";
 
 import { tr } from "../../mail/app/i18n/language";
@@ -80,7 +83,31 @@ export function WidePanel({
   }, [moodBotId, view?.decisions.length, view?.handling.length]);
   const { feedback, pausing, togglePause } = useSupervisorControls(actions, view?.paused ?? false);
   const useChat = Boolean(state.kind === "ready" && chat && view && !state.snapshot.setupRequired);
-  const parts = orchestration ? <OrchestrationPanel surface="phone" client={orchestration.client} changed={orchestration.changed} goals={orchestration.goals} messengers={orchestration.messengers} /> : null;
+  const parts = orchestration ? <OrchestrationPanel surface="phone" converse={actions.converse} client={orchestration.client} changed={orchestration.changed} goals={orchestration.goals} messengers={orchestration.messengers} /> : null;
+  const stopActions = useStopReasonActions(
+    orchestration?.client,
+    "phone",
+    orchestration?.goals,
+    actions.converse,
+  );
+  const stoppedWork = (state.kind === "ready" ? (state.snapshot.work ?? []) : []).filter(
+    (item) => describeGoalBlock(item.blocks) !== null,
+  );
+  const stopped =
+    stoppedWork.length > 0 ? (
+      <section aria-label={SUPERVISOR_COPY.work} className="flex flex-col gap-2">
+        <div className="flex items-center justify-between px-0.5 text-xs font-medium uppercase tracking-wide text-muted-foreground">
+          <span>{SUPERVISOR_COPY.work}</span>
+          <span className="tabular-nums">{stoppedWork.length}</span>
+        </div>
+        <StopFeedback actions={stopActions} />
+        <div className="divide-y divide-chat-border/50 overflow-hidden rounded-xl bg-chat-surface-raised">
+          {stoppedWork.map((item) => (
+            <StoppedWorkRow key={item.goalId} item={item} actions={stopActions} />
+          ))}
+        </div>
+      </section>
+    ) : null;
 
   let body: ReactNode;
   if (state.kind === "reconnecting") {
@@ -151,6 +178,7 @@ export function WidePanel({
     const rulesOnCount = activeRuleCount(state.snapshot.rules);
     const wideActivityContent = (
       <>
+        {stopped}
         {parts}
         <ActionLog
           entries={view.log.all.map((entry) => logLine(entry, now))}
@@ -206,6 +234,7 @@ export function WidePanel({
           computerLabel={computerLabel}
           transcript={transcript}
         />
+        {state.snapshot.setupRequired ? null : stopped}
         {state.snapshot.setupRequired ? null : parts}
         {state.snapshot.setupRequired ? null : settings}
       </>

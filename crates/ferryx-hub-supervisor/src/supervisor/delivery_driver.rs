@@ -22,7 +22,7 @@ use super::delivery_pr::{self, GreenObservation, PrStatus};
 use super::delivery_report;
 use super::goal_delivery::{self, Approval, DeliveryRecord, Mode, State};
 use super::parts_finish::{self, Finisher, Review};
-use super::request::{self, FAILED_GOAL_CANCELLED};
+use super::request;
 use super::run_queue::failed_for_good;
 use super::system_work::SYSTEM_TURNS;
 use super::{settlement, RunState, SupervisorError, SupervisorGoal, SupervisorRuntime};
@@ -1515,9 +1515,7 @@ impl Driver {
             }
             // Our own cancel of a failed repair: a crash stopped the pass before it ended the
             // delivery, whose row already holds the cause.
-            RunState::Cancelled
-                if repair.state_detail.as_deref() == Some(FAILED_GOAL_CANCELLED) =>
-            {
+            RunState::Cancelled if request::replaced_by_hub(&self.pool, repair_id).await? => {
                 let reason = row.reason.as_deref().unwrap_or("the repair goal failed");
                 self.needs_owner(row, "repair_failed", reason).await
             }

@@ -1,14 +1,12 @@
 // The panel's Backlog section: queued work in the hub's start order, with priority, cancel,
 // answering a question, pause and the limit.
-import { useState } from "react";
-
-import { cn } from "../../lib/cn";
 import type {
   BacklogItemState,
   OrchestrationBacklog,
   OrchestrationBacklogItem,
 } from "../../lib/unifiedSupervisor";
 import { HEADING, NumberSetting, type Refusal, type Save } from "./orchestrationParts";
+import { TextReplyForm } from "./TextReplyForm";
 import { TwoStepConfirm } from "./TwoStepConfirm";
 import { localized } from "../../mail/app/i18n/language";
 
@@ -193,26 +191,16 @@ function BacklogAnswer({
   control: string;
   button: string;
 }) {
-  const [draft, setDraft] = useState("");
-  const answer = draft.trim();
   return (
-    <form
-      className="flex flex-wrap items-center gap-2"
-      onSubmit={(event) => {
-        event.preventDefault();
-        if (answer && !pending) save({ op: "answerBacklogItem", itemId: item.itemId, text: answer });
-      }}
-    >
-      <input
-        aria-label={`${BACKLOG_COPY.answer} for ${item.title}`}
-        placeholder={BACKLOG_COPY.answer}
-        className={cn(control, "min-w-0 flex-1")}
-        value={draft}
-        onChange={(event) => setDraft(event.target.value)}
-      />
-      <button type="submit" aria-label={`${BACKLOG_COPY.send} answer for ${item.title}`} disabled={pending || !answer} className={button}>
-        {BACKLOG_COPY.send}
-      </button>
-    </form>
+    <TextReplyForm
+      label={`${BACKLOG_COPY.answer} for ${item.title}`}
+      placeholder={BACKLOG_COPY.answer}
+      sendLabel={`${BACKLOG_COPY.send} answer for ${item.title}`}
+      sendText={BACKLOG_COPY.send}
+      pending={pending}
+      control={control}
+      button={button}
+      onSend={(text) => save({ op: "answerBacklogItem", itemId: item.itemId, text })}
+    />
   );
 }

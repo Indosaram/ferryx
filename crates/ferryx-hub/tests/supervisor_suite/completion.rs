@@ -723,18 +723,9 @@ async fn a_verifier_missing_from_the_admitted_revision_waits_for_the_owner() {
     .unwrap();
     std::fs::write(repo.0.join("check.sh"), "exit 0\n").unwrap();
     settle(&pool, PANE, 1_000).await;
-    let running = goal_of(&pool, &goal).await.unwrap().unwrap();
-    transition_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal,
-        running.revision,
-        RunState::Running,
-        RunState::Verifying,
-        None,
-    )
-    .await
-    .unwrap();
+    transition_goal(&pool, &goal, RunState::Verifying, None)
+        .await
+        .unwrap();
     let model = ScriptedSupervisor::new(&[COMPLETE]);
     let driver = completion_driver(&pool, &model, control);
     let held = driver.verify(&goal).await.unwrap();
@@ -1260,28 +1251,12 @@ async fn a_run_that_outlived_a_pause_is_still_graded() {
     dispatcher(&pool, control.clone(), PANE).drain().await;
     let _repo = use_clean_repo(&pool, &lane, "READY").await;
     let running = goal_of(&pool, &goal).await.unwrap().unwrap();
-    let paused = transition_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal,
-        running.revision,
-        RunState::Running,
-        RunState::Paused,
-        Some("owner paused"),
-    )
-    .await
-    .unwrap();
-    transition_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal,
-        paused.revision,
-        RunState::Paused,
-        RunState::Running,
-        Some("owner resumed"),
-    )
-    .await
-    .unwrap();
+    transition_goal(&pool, &goal, RunState::Paused, Some("owner paused"))
+        .await
+        .unwrap();
+    transition_goal(&pool, &goal, RunState::Running, Some("owner resumed"))
+        .await
+        .unwrap();
     settle(&pool, PANE, 1_000).await;
 
     let model = ScriptedSupervisor::new(&[COMPLETE]);
@@ -1290,17 +1265,9 @@ async fn a_run_that_outlived_a_pause_is_still_graded() {
         resumed.revision > running.revision,
         "the hold bumped the revision"
     );
-    transition_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal,
-        resumed.revision,
-        RunState::Running,
-        RunState::Verifying,
-        None,
-    )
-    .await
-    .unwrap();
+    transition_goal(&pool, &goal, RunState::Verifying, None)
+        .await
+        .unwrap();
     let driver = completion_driver(&pool, &model, control);
     let graded = driver.verify(&goal).await.unwrap();
     assert!(matches!(graded, Verification::Claimed { .. }), "{graded:?}");
@@ -1323,23 +1290,12 @@ async fn an_approved_verify_time_hold_grades_the_settled_run() {
     dispatcher(&pool, control.clone(), PANE).drain().await;
     let _repo = use_clean_repo(&pool, &lane, "READY").await;
     settle(&pool, PANE, 1_000).await;
-    let running = goal_of(&pool, &goal).await.unwrap().unwrap();
-    let verifying = transition_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal,
-        running.revision,
-        RunState::Running,
-        RunState::Verifying,
-        None,
-    )
-    .await
-    .unwrap();
+    let verifying = transition_goal(&pool, &goal, RunState::Verifying, None)
+        .await
+        .unwrap();
     let held = transition_goal(
-        &pool, &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
+        &pool,
         &goal,
-        verifying.revision,
-        RunState::Verifying,
         RunState::AwaitingOwner,
         Some("OWNER_APPROVAL_REQUIRED: unproven r1; a supervised goal does not continue without the owner"),
     )
@@ -1392,18 +1348,9 @@ async fn a_lane_pause_during_grading_writes_nothing() {
     dispatcher(&pool, control.clone(), PANE).drain().await;
     let _repo = use_clean_repo(&pool, &lane, "READY").await;
     settle(&pool, PANE, 1_000).await;
-    let running = goal_of(&pool, &goal).await.unwrap().unwrap();
-    transition_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal,
-        running.revision,
-        RunState::Running,
-        RunState::Verifying,
-        None,
-    )
-    .await
-    .unwrap();
+    transition_goal(&pool, &goal, RunState::Verifying, None)
+        .await
+        .unwrap();
 
     let (entered_tx, mut entered) = mpsc::unbounded_channel();
     let gate = Arc::new(Notify::new());
@@ -1455,18 +1402,9 @@ async fn a_lane_pause_during_a_correction_decision_writes_nothing() {
     dispatcher(&pool, control.clone(), PANE).drain().await;
     let _repo = use_clean_repo(&pool, &lane, "NOT READY").await;
     settle(&pool, PANE, 1_000).await;
-    let running = goal_of(&pool, &goal).await.unwrap().unwrap();
-    transition_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal,
-        running.revision,
-        RunState::Running,
-        RunState::Verifying,
-        None,
-    )
-    .await
-    .unwrap();
+    transition_goal(&pool, &goal, RunState::Verifying, None)
+        .await
+        .unwrap();
 
     let (entered_tx, mut entered) = mpsc::unbounded_channel();
     let gate = Arc::new(Notify::new());
@@ -1520,18 +1458,9 @@ async fn a_run_of_an_old_generation_never_completes_the_goal() {
     dispatcher(&pool, control.clone(), PANE).drain().await;
     let _repo = use_clean_repo(&pool, &lane, "READY").await;
     settle(&pool, PANE, 1_000).await;
-    let running = goal_of(&pool, &goal).await.unwrap().unwrap();
-    transition_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal,
-        running.revision,
-        RunState::Running,
-        RunState::Verifying,
-        None,
-    )
-    .await
-    .unwrap();
+    transition_goal(&pool, &goal, RunState::Verifying, None)
+        .await
+        .unwrap();
 
     let (entered_tx, mut entered) = mpsc::unbounded_channel();
     let gate = Arc::new(Notify::new());
@@ -1582,18 +1511,9 @@ async fn a_requirement_without_a_runnable_check_waits_for_the_owner() {
     .await
     .unwrap();
     settle(&pool, PANE, 1_000).await;
-    let running = goal_of(&pool, &goal).await.unwrap().unwrap();
-    transition_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal,
-        running.revision,
-        RunState::Running,
-        RunState::Verifying,
-        None,
-    )
-    .await
-    .unwrap();
+    transition_goal(&pool, &goal, RunState::Verifying, None)
+        .await
+        .unwrap();
     let model = ScriptedSupervisor::new(&[COMPLETE]);
     let driver = completion_driver(&pool, &model, control);
     let held = driver.verify(&goal).await.unwrap();
@@ -1618,18 +1538,9 @@ async fn a_remote_run_is_never_checked_against_the_local_checkout() {
     dispatcher(&pool, control.clone(), PANE).drain().await;
     let _repo = use_clean_repo(&pool, &lane, "READY").await;
     settle(&pool, PANE, 1_000).await;
-    let running = goal_of(&pool, &goal).await.unwrap().unwrap();
-    transition_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal,
-        running.revision,
-        RunState::Running,
-        RunState::Verifying,
-        None,
-    )
-    .await
-    .unwrap();
+    transition_goal(&pool, &goal, RunState::Verifying, None)
+        .await
+        .unwrap();
     // This driver is on another machine than the binding's host.
     let model = ScriptedSupervisor::new(&[COMPLETE]);
     model.on(&pool);
@@ -1723,18 +1634,9 @@ async fn a_paired_host_run_is_checked_on_its_host_and_graded() {
     .await
     .unwrap();
     settle(&pool, PANE, 1_000).await;
-    let running = goal_of(&pool, &goal).await.unwrap().unwrap();
-    transition_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal,
-        running.revision,
-        RunState::Running,
-        RunState::Verifying,
-        None,
-    )
-    .await
-    .unwrap();
+    transition_goal(&pool, &goal, RunState::Verifying, None)
+        .await
+        .unwrap();
     let host = Arc::new(FakeHost::default());
     host.answer("git status --porcelain --untracked-files=no", 0, "");
     host.answer("git rev-parse --verify -q HEAD", 0, "def456\n");
@@ -1809,18 +1711,9 @@ async fn an_early_settle_on_a_busy_pane_is_not_graded() {
     dispatcher(&pool, control.clone(), PANE).drain().await;
     let _repo = use_clean_repo(&pool, &lane, "READY").await;
     settle(&pool, PANE, 1_000).await;
-    let running = goal_of(&pool, &goal).await.unwrap().unwrap();
-    transition_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal,
-        running.revision,
-        RunState::Running,
-        RunState::Verifying,
-        None,
-    )
-    .await
-    .unwrap();
+    transition_goal(&pool, &goal, RunState::Verifying, None)
+        .await
+        .unwrap();
     *control.result.lock().unwrap() = json!({"session": {"state": "working"}});
     let model = ScriptedSupervisor::new(&[]);
     let driver = completion_driver(&pool, &model, control);
@@ -2144,18 +2037,9 @@ async fn verifying_goal() -> (SqlitePool, String, Arc<RecordingControl>, TempRep
     dispatcher(&pool, control.clone(), PANE).drain().await;
     let repo = use_clean_repo(&pool, &lane, "READY").await;
     settle(&pool, PANE, 1_000).await;
-    let running = goal_of(&pool, &goal).await.unwrap().unwrap();
-    transition_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal,
-        running.revision,
-        RunState::Running,
-        RunState::Verifying,
-        None,
-    )
-    .await
-    .unwrap();
+    transition_goal(&pool, &goal, RunState::Verifying, None)
+        .await
+        .unwrap();
     (pool, goal, control, repo)
 }
 
@@ -2237,18 +2121,9 @@ async fn a_verdict_is_asked_once_with_worker_output_fenced_as_data() {
     let report = format!("{}\n{injected}", REPORT_ROWS.join("\n"));
     worker_reports(&pool, HOST, PANE, &report).await;
     settle_quietly(&pool, PANE, 1_000).await;
-    let running = goal_of(&pool, &goal).await.unwrap().unwrap();
-    transition_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal,
-        running.revision,
-        RunState::Running,
-        RunState::Verifying,
-        None,
-    )
-    .await
-    .unwrap();
+    transition_goal(&pool, &goal, RunState::Verifying, None)
+        .await
+        .unwrap();
     let supervisor = ScriptedSupervisor::new(&[Turn::Runs]);
 
     assert_eq!(
@@ -2428,18 +2303,9 @@ async fn a_stale_decision_cannot_overwrite_an_owner_correction() {
     dispatcher(&pool, control.clone(), PANE).drain().await;
     let _repo = use_clean_repo(&pool, &lane, "READY").await;
     settle(&pool, PANE, 1_000).await;
-    let running = goal_of(&pool, &goal).await.unwrap().unwrap();
-    transition_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal,
-        running.revision,
-        RunState::Running,
-        RunState::Verifying,
-        None,
-    )
-    .await
-    .unwrap();
+    transition_goal(&pool, &goal, RunState::Verifying, None)
+        .await
+        .unwrap();
 
     let (entered_tx, mut entered) = mpsc::unbounded_channel();
     let gate = Arc::new(Notify::new());
@@ -2631,17 +2497,9 @@ async fn an_owner_pause_stops_a_claimed_send_that_waits_for_its_pane() {
     let (control, ready, request_id, drain) = claimed_send_waiting_for_its_pane(&pool).await;
     let claimed = goal_of(&pool, &goal).await.unwrap().unwrap();
     assert_eq!(claimed.run_state, RunState::Dispatching);
-    transition_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal,
-        claimed.revision,
-        RunState::Dispatching,
-        RunState::Paused,
-        Some("owner paused"),
-    )
-    .await
-    .unwrap();
+    transition_goal(&pool, &goal, RunState::Paused, Some("owner paused"))
+        .await
+        .unwrap();
     ready.notify_one();
     let results = timeout(DEADLINE, drain).await.unwrap().unwrap();
     assert!(
@@ -2701,17 +2559,9 @@ async fn cancel_is_not_pause() {
 
     // Pause gates new sends and decisions; the running worker is left alone and resumes.
     let running = goal_of(&pool, &paused).await.unwrap().unwrap();
-    let held = transition_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &paused,
-        running.revision,
-        RunState::Running,
-        RunState::Paused,
-        Some("owner paused"),
-    )
-    .await
-    .unwrap();
+    let held = transition_goal(&pool, &paused, RunState::Paused, Some("owner paused"))
+        .await
+        .unwrap();
     assert!(execution_binding_of(&pool, &paused)
         .await
         .unwrap()
@@ -2725,33 +2575,16 @@ async fn cancel_is_not_pause() {
             .any(|(_, op)| matches!(op, AgentOp::Stop { .. })),
         "a pause never stops a worker"
     );
-    transition_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &paused,
-        held.revision,
-        RunState::Paused,
-        RunState::Running,
-        Some("owner resumed"),
-    )
-    .await
-    .unwrap();
+    transition_goal(&pool, &paused, RunState::Running, Some("owner resumed"))
+        .await
+        .unwrap();
     assert!(held.revision > running.revision);
 
     // A paused lane gates an ongoing decision: no judge call, nothing written.
-    let resumed = goal_of(&pool, &paused).await.unwrap().unwrap();
     settle(&pool, PANE, 1_000).await;
-    transition_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &paused,
-        resumed.revision,
-        RunState::Running,
-        RunState::Verifying,
-        None,
-    )
-    .await
-    .unwrap();
+    transition_goal(&pool, &paused, RunState::Verifying, None)
+        .await
+        .unwrap();
     ferryx_hub::lanes::pause::pause(
         &pool,
         &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
@@ -2771,13 +2604,9 @@ async fn cancel_is_not_pause() {
     assert!(model.asks().is_empty());
 
     // Cancel is terminal: it never resumes and is never graded.
-    let live = goal_of(&pool, &cancelled).await.unwrap().unwrap();
     let ended = transition_goal(
         &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         &cancelled,
-        live.revision,
-        RunState::Running,
         RunState::Cancelled,
         Some("owner cancelled"),
     )
@@ -2926,17 +2755,9 @@ async fn assert_settling_turn_outcome(completed: bool) {
     let control = idle_control();
     let dispatch = dispatcher(&pool, control.clone(), PANE);
     // An unrelated held goal's turn must remain open.
-    transition_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &other,
-        1,
-        RunState::Ready,
-        RunState::Paused,
-        Some("owner hold"),
-    )
-    .await
-    .unwrap();
+    transition_goal(&pool, &other, RunState::Paused, Some("owner hold"))
+        .await
+        .unwrap();
     dispatch.drain().await;
     let repo = use_clean_repo(&pool, &lane, "NOT READY").await;
     let turns = if completed {

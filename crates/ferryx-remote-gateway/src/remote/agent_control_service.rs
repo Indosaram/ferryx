@@ -2834,13 +2834,16 @@ impl crate::agent_control::send_queue::SendDispatcher for DaemonSendDispatcher {
             ) {
                 // "Send now" may type while the agent works, as sending from the composer does;
                 // the typing gate still refuses a shell, a booting or stopped agent and a prompt.
-                Ok(()) if row.immediate => send_text(
+                Ok(()) if row.immediate => send_text_async(
                     &state,
                     row.session_id.clone(),
                     row.text.clone(),
                     Some(row.request_id.clone()),
-                    authorize,
-                    crate::agent_control::delivery::TypingMode::Explicit,
+                    wrap_sync_authorize(authorize),
+                    (
+                        crate::agent_control::delivery::TypingMode::Explicit,
+                        row.receipt,
+                    ),
                 )
                 .await
                 .map(|_| {
@@ -2996,6 +2999,7 @@ fn queued_send_authorize(
                     text: row.text.clone(),
                     mode: row.mode,
                     expected_conversation_id: row.expected_conversation_id.clone(),
+                    receipt: row.receipt,
                 });
             Arc::new(move || {
                 let device = auth.live_device(&device_id).ok_or_else(|| {
@@ -6468,6 +6472,7 @@ mod conversation_guard_tests {
                 text: "must-not-be-typed".into(),
                 mode: ferryx_agent_control_proto::SendMode::AfterTurn,
                 expected_conversation_id: Some("conv-A".into()),
+                receipt: false,
             }),
         ] {
             let err = dispatch(&state, op, "owner", None).await.unwrap_err();

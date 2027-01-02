@@ -2,7 +2,8 @@
 
 The hub (`crates/ferryx-hub`, started by the Ferryx daemon) has no built-in owner, language, time
 zone, model or personal URL. This page lists what a new owner sets, the default for each setting,
-and what happens when it is unset.
+and what happens when it is unset. How the hub moves work, and how to upgrade and roll back its
+database, is in [WORK_CORE.md](WORK_CORE.md).
 
 ## Where settings come from
 

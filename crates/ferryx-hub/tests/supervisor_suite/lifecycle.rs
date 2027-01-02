@@ -91,10 +91,7 @@ async fn run_state(pool: &SqlitePool, goal_id: &str) -> RunState {
 async fn to_verifying(pool: &SqlitePool, goal_id: &str) {
     crate::work::transition_goal(
         pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         goal_id,
-        1,
-        ferryx_hub::supervisor::RunState::Ready,
         ferryx_hub::supervisor::RunState::Verifying,
         None,
     )
@@ -148,17 +145,9 @@ async fn a_terminal_goal_transition_settles_lane_and_goal_together() {
     // completed: the lane is verified done in the same transaction as the goal.
     let (goal_id, lane_key) = admit(&pool, "m-1").await;
     to_verifying(&pool, &goal_id).await;
-    let completed = transition_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal_id,
-        1,
-        RunState::Verifying,
-        RunState::Completed,
-        Some("verified"),
-    )
-    .await
-    .unwrap();
+    let completed = transition_goal(&pool, &goal_id, RunState::Completed, Some("verified"))
+        .await
+        .unwrap();
     assert_eq!(completed.run_state, RunState::Completed);
     assert_eq!(
         lane_status(&pool, &lane_key).await,
@@ -189,10 +178,7 @@ async fn a_terminal_goal_transition_settles_lane_and_goal_together() {
     let (stopped_goal, stopped_lane) = admit(&pool, "m-2").await;
     let cancelled = transition_goal(
         &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         &stopped_goal,
-        1,
-        RunState::Ready,
         RunState::Cancelled,
         Some("owner cancelled"),
     )

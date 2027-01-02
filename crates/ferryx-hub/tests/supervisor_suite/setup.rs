@@ -682,6 +682,7 @@ mod status {
         };
         match state {
             "degraded" => work::command(pool, goal_id, hold(BlockKind::SetupMissing)).await,
+            "unreachable" => work::command(pool, goal_id, hold(BlockKind::HostUnreachable)).await,
             "awaiting_owner" => {
                 work::command(pool, goal_id, hold(BlockKind::OwnerDecision)).await;
             }
@@ -704,17 +705,17 @@ mod status {
         provision_owner(&pool, OWNER, "qa-supervisor", REPO, HOST, DIR)
             .await
             .unwrap();
-        // A goal whose verifier failed is degraded work, not a supervisor that cannot launch.
+        // A goal whose host is away is degraded work, not a supervisor that cannot launch.
         goal_in(
             &pool,
-            "m-verify",
-            "degraded",
-            "VERIFIER_FAILED: verify.sh exited 1",
+            "m-away",
+            "unreachable",
+            "PAIRED_HOST_UNREACHABLE: no answer",
         )
         .await;
-        let verifier = setup_status(&pool, ready()).await.unwrap();
-        assert!(verifier.supervisor_healthy);
-        assert!(verifier.fault.is_none());
+        let away = setup_status(&pool, ready()).await.unwrap();
+        assert!(away.supervisor_healthy);
+        assert!(away.fault.is_none());
 
         let detail =
             "LAUNCH_FAILED: FERRYX_HUB_WORKSPACE is required before the hub can launch a pane";

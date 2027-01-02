@@ -37,7 +37,7 @@ use super::orchestration::PlanPart;
 use super::panel_contract::SessionRef;
 use super::plan_parts::{self, PlanError, PlanRefusal};
 use super::{
-    goal_of, handover, identity_of, ownership, questions, request, AdmitRequest, BoundSession,
+    goal_of, handover, identity_of, questions, request, AdmitRequest, BoundSession,
     ChannelProvider, ExecutionKind, ExecutionTarget, SupervisorRuntime,
 };
 use crate::goals::contract::RequirementSpec;
@@ -796,7 +796,7 @@ impl AppWorkTools {
                 // supervisor already owns; nothing is admitted and no text reaches the pane.
                 let command = OwnershipCommand::of(&actor.source_body);
                 let outcome = if let Some(command) = command.filter(|_| owner_words) {
-                    ownership_turn(&self.pool, &self.runtime, &owner, command, turn)
+                    ownership_turn(&self.pool, &self.runtime, &actor, command, turn)
                         .await
                         .map_err(|error| refused(&error))?
                 } else if owner_words && asks_for_handover(&actor.source_body) {

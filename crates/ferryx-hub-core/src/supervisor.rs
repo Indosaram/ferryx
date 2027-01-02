@@ -319,14 +319,6 @@ impl RunState {
     pub fn is_terminal(self) -> bool {
         matches!(self, RunState::Completed | RunState::Cancelled)
     }
-
-    /// Owner holds. Entering one bumps the goal revision and supersedes older unsent intents.
-    pub fn is_owner_hold(self) -> bool {
-        matches!(
-            self,
-            RunState::Paused | RunState::AwaitingOwner | RunState::Cancelled
-        )
-    }
 }
 
 /// Channel provider of a binding, and the source adapter of an admitted request: the stored id
@@ -884,9 +876,6 @@ pub const REMOTE_CHECK_UNAVAILABLE: &str = "REMOTE_CHECK_UNAVAILABLE";
 /// How often the dispatcher rereads durable ready intents when nothing wakes it: the path by
 /// which an admission committed in another process is picked up.
 pub const DISPATCH_RESCAN: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// The `hub_meta` key whose presence pauses an owned goal ("잠깐 멈춰").
-pub const PAUSE_KEY_PREFIX: &str = "supervisor_owned_pause:";
 
 /// Leads the lane's queued reason while a limit, a fence, a pin or a missing agent holds the goal's
 /// run or review: the owner is told of it as long as it stands

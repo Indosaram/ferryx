@@ -7,12 +7,15 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use ferryx_hub_work::{store, Attempt, BlockKind, BlockRef, Command, Phase};
+use ferryx_hub_work::store::{self, Applied};
+use ferryx_hub_work::{Attempt, BlockKind, BlockRef, Command, Phase};
 use serde_json::{json, Value};
+use sqlx::SqliteConnection;
 use tokio::sync::oneshot;
 
 use super::{RunQueue, RUN_NEEDS_ANSWER};
 use crate::supervisor::notice_text::{question_words, without_secrets, OpenQuestion, QUESTION_KEY};
+use crate::storage::WriteTx;
 use crate::supervisor::{work_apply, SupervisorError, SupervisorGoal};
 
 /// Request id prefix of a command's question; its key is `<goal key>#<request id>`.
@@ -186,27 +189,61 @@ impl RunQueue {
         goal_id: &str,
         request_id: &str,
     ) -> Result<(), SupervisorError> {
+        let mut tx = self.pool.begin_write().await?;
+        let applied = self.stop_waiting_in(&mut tx, goal_id, request_id).await?;
+        tx.commit().await?;
+        self.closed(applied);
+        Ok(())
+    }
+
+    async fn stop_waiting_in(
+        &self,
+        conn: &mut SqliteConnection,
+        goal_id: &str,
+        request_id: &str,
+    ) -> Result<Option<Applied>, SupervisorError> {
         sqlx::query(
             "UPDATE hub_meta SET value = json_set(value, '$.closed', json('true'))
               WHERE key = ?",
         )
         .bind(format!("{QUESTION_KEY}{goal_id}#{request_id}"))
-        .execute(&self.pool)
+        .execute(&mut *conn)
         .await?;
-        self.close_block(goal_id).await
+        self.close_block_in(conn, goal_id).await
     }
 
     /// Closes the goal's live question once no command of it waits.
     async fn close_block(&self, goal_id: &str) -> Result<(), SupervisorError> {
-        if self
-            .asking_goals()
-            .await?
-            .iter()
-            .any(|goal| goal == goal_id)
-        {
-            return Ok(());
+        let mut tx = self.pool.begin_write().await?;
+        let applied = self.close_block_in(&mut tx, goal_id).await?;
+        tx.commit().await?;
+        self.closed(applied);
+        Ok(())
+    }
+
+    /// Announces a committed [`Self::close_block_in`].
+    fn closed(&self, applied: Option<Applied>) {
+        if let Some(applied) = applied {
+            work_apply::crash_points(&["answer"]);
+            work_apply::announce(&self.runtime, &applied);
         }
-        let work = work_apply::load(&self.pool, goal_id).await?;
+    }
+
+    async fn close_block_in(
+        &self,
+        conn: &mut SqliteConnection,
+        goal_id: &str,
+    ) -> Result<Option<Applied>, SupervisorError> {
+        let waiting = questions_in(conn).await?;
+        if waiting
+            .iter()
+            .any(|(goal, open)| goal == goal_id && !open.closed)
+        {
+            return Ok(None);
+        }
+        let work = store::load(conn, goal_id)
+            .await
+            .map_err(work_apply::store_error)?;
         let live = work
             .blocks
             .iter()
@@ -215,23 +252,24 @@ impl RunQueue {
                 _ => None,
             });
         let Some(request) = live else {
-            return Ok(());
+            return Ok(None);
         };
         let answer = Command::Answer {
             revision: work.revision,
             request,
             text: String::new(),
         };
-        match work_apply::apply(&self.pool, &self.runtime, goal_id, vec![answer]).await {
+        match work_apply::apply_in(conn, &self.runtime, goal_id, answer).await {
+            Ok(applied) => Ok(Some(applied)),
             // The run's end closed it first.
-            Ok(_) | Err(store::StoreError::Refused(_)) => Ok(()),
+            Err(store::StoreError::Refused(_)) => Ok(None),
             Err(error) => Err(work_apply::store_error(error)),
         }
     }
 
     /// Stores `open` under `key` and holds the goal with the live question, which its notice asks.
-    /// A question no notice will carry is told by itself: one of a review run, which holds
-    /// nothing, and one added to a block whose notice already went out.
+    /// A question no block notice will carry gets its own in the same transaction: one of a
+    /// review run, which holds nothing, and one added to a block whose notice already went out.
     async fn open_question(
         &self,
         key: &str,
@@ -242,21 +280,24 @@ impl RunQueue {
         let request_id = &open.request_id;
         let stored = serde_json::to_string(&open)
             .map_err(|error| SupervisorError::Storage(error.to_string()))?;
-        sqlx::query(
+        let insert = sqlx::query(
             "INSERT INTO hub_meta(key, value) VALUES(?, ?)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         )
         .bind(key)
-        .bind(stored)
-        .execute(&self.pool)
-        .await?;
-        let work = work_apply::load(&self.pool, goal_id).await?;
+        .bind(stored);
+        let mut tx = self.pool.begin_write().await?;
+        insert.execute(&mut *tx).await?;
+        let work = store::load(&mut tx, goal_id)
+            .await
+            .map_err(work_apply::store_error)?;
         let running = work
             .run
             .as_ref()
             .filter(|run| work.phase == Phase::Running && run.run_id == run_id)
             .and_then(|run| run.requests.last());
         let mut in_notice = false;
+        let mut applied = None;
         if let Some(request) = running {
             let reference = Some(BlockRef::Request(*request));
             let held = work.blocks.iter().find(|block| {
@@ -273,7 +314,7 @@ impl RunQueue {
                     )
                     .bind(goal_id)
                     .bind(i64::try_from(block.id).unwrap_or(i64::MAX))
-                    .fetch_one(&self.pool)
+                    .fetch_one(&mut *tx)
                     .await?
                 }
             };
@@ -288,14 +329,23 @@ impl RunQueue {
                     open.question
                 )),
             };
-            work_apply::apply(&self.pool, &self.runtime, goal_id, vec![asked])
+            let asked = work_apply::apply_in(&mut tx, &self.runtime, goal_id, asked)
                 .await
                 .map_err(work_apply::store_error)?;
+            applied = Some(asked);
         }
         if !in_notice {
             let key = format!("run-question:{run_id}:{request_id}");
             let body = without_secrets(&question_words(&open));
-            super::super::goal_report::report_line(&self.pool, goal_id, &key, &body).await?;
+            let now = chrono::Utc::now().timestamp_millis();
+            store::tell_in(&mut tx, goal_id, &key, &body, now)
+                .await
+                .map_err(work_apply::store_error)?;
+        }
+        tx.commit().await?;
+        if let Some(applied) = applied {
+            work_apply::crash_points(&["asked"]);
+            work_apply::announce(&self.runtime, &applied);
         }
         self.runtime.changes().announce(goal_id);
         Ok(())
@@ -354,20 +404,7 @@ impl RunQueue {
     }
 
     async fn questions(&self) -> Result<Vec<(String, OpenQuestion)>, SupervisorError> {
-        let rows: Vec<(String, String)> =
-            sqlx::query_as("SELECT key, value FROM hub_meta WHERE instr(key, ?) = 1")
-                .bind(QUESTION_KEY)
-                .fetch_all(&self.pool)
-                .await?;
-        rows.into_iter()
-            .map(|(key, value)| {
-                let open = serde_json::from_str(&value).map_err(|error| {
-                    SupervisorError::Storage(format!("{key} is unreadable: {error}"))
-                })?;
-                let goal = key[QUESTION_KEY.len()..].split('#').next();
-                Ok((goal.unwrap_or_default().to_owned(), open))
-            })
-            .collect()
+        questions_in(&mut *self.pool.acquire().await?).await
     }
 
     /// Forgets the question `request_id` of `goal_id`, which is answered.
@@ -376,15 +413,7 @@ impl RunQueue {
         goal_id: &str,
         request_id: &str,
     ) -> Result<(), SupervisorError> {
-        sqlx::query(
-            "DELETE FROM hub_meta WHERE key IN (?, ?) AND json_extract(value, '$.request_id') = ?",
-        )
-        .bind(format!("{QUESTION_KEY}{goal_id}"))
-        .bind(format!("{QUESTION_KEY}{goal_id}#{request_id}"))
-        .bind(request_id)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
+        forget_question_in(&mut *self.pool.acquire().await?, goal_id, request_id).await
     }
 
     /// Closes the open questions of `goal`, whose run no longer waits, and tells the owner. One
@@ -412,13 +441,11 @@ impl RunQueue {
             drop(self.take_command(&open.request_id));
             let (code, question) = (&open.code, &open.question);
             let body = if over {
-                self.forget_question(goal_id, &open.request_id).await?;
                 crate::locale::text(
                     &format!("질문({code})은 더 답할 수 없습니다: {why}\n{question}"),
                     &format!("Question {code} can no longer be answered: {why}\n{question}"),
                 )
             } else {
-                self.stopped_waiting(goal_id, &open.request_id).await?;
                 crate::locale::text(
                     &format!(
                         "질문({code})을 물은 실행이 끝났습니다: {why}\n{question}\n'answer {code} <번호 또는 답>'으로 답하면 다음 실행에 전달합니다."
@@ -429,7 +456,22 @@ impl RunQueue {
                 )
             };
             let key = format!("run-question-lost:{goal_id}:{}", open.request_id);
-            super::super::goal_report::report_line(&self.pool, goal_id, &key, &body).await?;
+            // One commit: the question is not closed without the owner's notice of it.
+            let mut tx = self.pool.begin_write().await?;
+            let applied = if over {
+                forget_question_in(&mut tx, goal_id, &open.request_id).await?;
+                None
+            } else {
+                self.stop_waiting_in(&mut tx, goal_id, &open.request_id)
+                    .await?
+            };
+            let now = chrono::Utc::now().timestamp_millis();
+            store::tell_in(&mut tx, goal_id, &key, &body, now)
+                .await
+                .map_err(work_apply::store_error)?;
+            tx.commit().await?;
+            self.closed(applied);
+            self.runtime.changes().announce(goal_id);
         }
         Ok(())
     }
@@ -444,4 +486,40 @@ impl RunQueue {
             .map(|(goal, _)| goal)
             .collect())
     }
+}
+
+/// Every stored question, with its goal.
+async fn questions_in(
+    conn: &mut SqliteConnection,
+) -> Result<Vec<(String, OpenQuestion)>, SupervisorError> {
+    let rows: Vec<(String, String)> =
+        sqlx::query_as("SELECT key, value FROM hub_meta WHERE instr(key, ?) = 1")
+            .bind(QUESTION_KEY)
+            .fetch_all(conn)
+            .await?;
+    rows.into_iter()
+        .map(|(key, value)| {
+            let open = serde_json::from_str(&value).map_err(|error| {
+                SupervisorError::Storage(format!("{key} is unreadable: {error}"))
+            })?;
+            let goal = key[QUESTION_KEY.len()..].split('#').next();
+            Ok((goal.unwrap_or_default().to_owned(), open))
+        })
+        .collect()
+}
+
+async fn forget_question_in(
+    conn: &mut SqliteConnection,
+    goal_id: &str,
+    request_id: &str,
+) -> Result<(), SupervisorError> {
+    sqlx::query(
+        "DELETE FROM hub_meta WHERE key IN (?, ?) AND json_extract(value, '$.request_id') = ?",
+    )
+    .bind(format!("{QUESTION_KEY}{goal_id}"))
+    .bind(format!("{QUESTION_KEY}{goal_id}#{request_id}"))
+    .bind(request_id)
+    .execute(conn)
+    .await?;
+    Ok(())
 }

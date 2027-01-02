@@ -517,6 +517,7 @@ async fn cancelled_work_keeps_no_chosen_harness_row() {
         &goal,
         Command::Cancel {
             revision,
+            cause: ferryx_hub_work::CancelCause::Owner,
             cancelled_with: Vec::new(),
         },
     )

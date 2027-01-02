@@ -44,7 +44,7 @@ pub(super) async fn load(pool: &SqlitePool, goal_id: &str) -> Result<Work, Super
     store::load(&mut conn, goal_id).await.map_err(store_error)
 }
 
-async fn apply_in(
+pub(super) async fn apply_in(
     conn: &mut SqliteConnection,
     rt: &SupervisorRuntime,
     goal_id: &str,
@@ -59,7 +59,7 @@ async fn apply_in(
 }
 
 /// The restart script's crash points for the commands one commit carried.
-fn crash_points(names: &[&'static str]) {
+pub(super) fn crash_points(names: &[&'static str]) {
     for &name in names {
         ferryx_hub_work::crash_point::reached(name, ferryx_hub_work::crash_point::At::Committed);
     }
@@ -69,7 +69,7 @@ fn crash_points(names: &[&'static str]) {
 }
 
 /// Announces the committed goals.
-fn announce(rt: &SupervisorRuntime, applied: &Applied) {
+pub(super) fn announce(rt: &SupervisorRuntime, applied: &Applied) {
     for work in &applied.goals {
         rt.changes().announce(&work.goal_id);
     }

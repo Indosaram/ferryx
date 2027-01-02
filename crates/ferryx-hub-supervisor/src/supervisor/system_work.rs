@@ -398,7 +398,8 @@ const NO_ENGINE: (&str, &str) = (
 /// One lane-event tick of a hub without an engine: every due batch goes to the session it was
 /// addressed to through the report gate as received (an Action report for the owner DM lead,
 /// an FYI otherwise), and is receipted only once the gate took it. A batch the gate did not
-/// take stays queued for the next tick. No engine can close the action items handed over here,
+/// take stays queued for the next tick. Quiet events alone are no news to the owner: they wait
+/// for a batch something else starts. No engine can close the action items handed over here,
 /// so they are closed as told to the owner. Returns the batches delivered.
 pub async fn relay_without_engine(
     pool: &SqlitePool,
@@ -413,6 +414,10 @@ pub async fn relay_without_engine(
     .fetch_all(pool)
     .await?;
     let delivered = crate::lanes::dispatch::dispatch_tick(pool, rt, now, |key, text| async move {
+        // A tick's text opens with this when no event of the batch would start a turn by itself.
+        if text.starts_with("[LANE_EVENT]\n[QUIET_EVENTS]\n") {
+            return false;
+        }
         let urgent = key.storage_key() == lead;
         match unhandled(pool, &key, &text, urgent, NO_ENGINE).await {
             Ok(_) => true,
@@ -743,6 +748,38 @@ pub mod tests {
                     .await
                     .unwrap();
             assert_eq!(item, ("executed".to_owned(), Some("told_owner".to_owned())));
+        }
+
+        #[tokio::test]
+        async fn without_an_engine_quiet_events_alone_tell_the_owner_nothing() {
+            let pool = owner_pool().await;
+            let noon = (0..24)
+                .map(|hour| chrono::Utc::now() + chrono::Duration::hours(hour))
+                .find(|at| crate::locale::current().local_hour(*at) == 12)
+                .unwrap();
+            queue_event(&pool, &dm(), "action_loop", "[inbox:a] reply to Kim").await;
+            sqlx::query("UPDATE lane_events SET wake_policy = 'quiet', batch_due_at_ms = 0")
+                .execute(&pool)
+                .await
+                .unwrap();
+            let delivered = relay_without_engine(
+                &pool,
+                &crate::supervisor::SupervisorRuntime::of_test_thread(),
+                &dm(),
+                noon,
+            )
+            .await
+            .unwrap();
+            assert_eq!(delivered, 0);
+            assert_eq!(count(&pool, "SELECT COUNT(*) FROM chat_outbox").await, 0);
+            assert_eq!(
+                count(
+                    &pool,
+                    "SELECT COUNT(*) FROM lane_events WHERE delivered_at IS NULL"
+                )
+                .await,
+                1
+            );
         }
 
         #[tokio::test]

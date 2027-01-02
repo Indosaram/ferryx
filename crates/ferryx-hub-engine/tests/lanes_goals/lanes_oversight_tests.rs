@@ -608,8 +608,6 @@ enum Held {
     Stop,
     /// The owner paused every supervisor action.
     PauseAll,
-    /// The owner paused the goal ("pause this session").
-    GoalPause,
     /// The lane is held.
     LanePause,
     /// The quota of the lane is used up.
@@ -655,15 +653,6 @@ impl Held {
             Self::PauseAll => ferryx_hub_engine::control::set_paused(&rig.pool, true)
                 .await
                 .unwrap(),
-            Self::GoalPause => {
-                ferryx_hub_engine::supervisor::ownership::set_paused(
-                    &rig.pool,
-                    &goal_id(rig).await,
-                    true,
-                )
-                .await
-                .unwrap();
-            }
             Self::LanePause => {
                 let runtime = ferryx_hub_engine::supervisor::SupervisorRuntime::of_test_thread();
                 ferryx_hub_engine::lanes::pause::pause(
@@ -734,15 +723,6 @@ impl Held {
             Self::PauseAll => ferryx_hub_engine::control::set_paused(&rig.pool, false)
                 .await
                 .unwrap(),
-            Self::GoalPause => {
-                ferryx_hub_engine::supervisor::ownership::set_paused(
-                    &rig.pool,
-                    &goal_id(rig).await,
-                    false,
-                )
-                .await
-                .unwrap();
-            }
             Self::LanePause => {
                 assert!(ferryx_hub_engine::lanes::pause::resume(
                     &rig.pool,
@@ -768,20 +748,12 @@ impl Held {
     }
 }
 
-async fn goal_id(rig: &Rig) -> String {
-    sqlx::query_scalar("SELECT goal_id FROM supervisor_goals WHERE lane_key = 'ledger'")
-        .fetch_one(&rig.pool)
-        .await
-        .unwrap()
-}
-
 /// Five hours under any hold count toward nothing, and the time after it still does.
 #[tokio::test]
 async fn the_clocks_stand_still_under_every_hold() {
     for held in [
         Held::Stop,
         Held::PauseAll,
-        Held::GoalPause,
         Held::LanePause,
         Held::Quota,
         Held::Review,

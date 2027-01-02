@@ -6,13 +6,12 @@ use super::{AgentState, Backend, LaneRef};
 use crate::agent_control::LOCAL_HOST_ID;
 use crate::error::Result;
 use crate::supervisor::panel_contract::SessionRef;
-use crate::supervisor::PAUSE_KEY_PREFIX;
 use ferryx_hub_proto::supervisor::recovery::CARD_PREFIX;
 
 /// Whether `lane`'s run is held by something other than its agent: a run's clocks go on only
 /// while its agent could work or its verdict could be given.
 ///
-/// - the owner's "stop" or pause of everything, his pause of the goal and a held lane;
+/// - the owner's "stop" or pause of everything, and a held lane (his pause of a goal holds it);
 /// - a goal that waits: it has an open block, or it is neither running nor checked;
 /// - the quota block of the lane, unless the goal is running.
 ///
@@ -31,19 +30,11 @@ pub(super) async fn held_by_us(
     {
         return Ok(true);
     }
-    let paused: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM supervisor_goals g JOIN hub_meta m ON m.key = ? || g.goal_id
-          WHERE g.lane_key = ?)",
-    )
-    .bind(PAUSE_KEY_PREFIX)
-    .bind(lane)
-    .fetch_one(pool)
-    .await?;
     let Some((row, state)) = seen else {
-        return Ok(paused);
+        return Ok(false);
     };
     // A pane that cannot be read: its host or daemon is off, or no agent runs in it.
-    if paused || row.backend == Backend::Unknown {
+    if row.backend == Backend::Unknown {
         return Ok(true);
     }
     match state {

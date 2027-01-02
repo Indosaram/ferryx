@@ -269,16 +269,12 @@ fn handover_turn_seeded(owner_text: &str, mentions: Vec<SessionRef>) -> AppTurnG
     )
 }
 
-/// The ownership loop's pause key of one goal, as the pass reads it.
-async fn pause_key(pool: &SqlitePool, goal_id: &str) -> Option<String> {
-    sqlx::query_scalar("SELECT value FROM hub_meta WHERE key = ?")
-        .bind(format!(
-            "{}{goal_id}",
-            crate::supervisor::ownership::PAUSE_KEY_PREFIX
-        ))
-        .fetch_optional(pool)
+/// Whether the owner's pause holds the goal.
+async fn owner_paused(pool: &SqlitePool, goal_id: &str) -> bool {
+    crate::supervisor::work_apply::load(pool, goal_id)
         .await
         .unwrap()
+        .has_block(ferryx_hub_work::BlockKind::OwnerPause)
 }
 
 /// Three projects on two hosts, so a rule that guesses shows up as a wrong goal.

@@ -22,10 +22,12 @@ use thiserror::Error;
 
 pub use admit::{admit_in, admit_part_in, replayed, NewGoal};
 pub use load::load;
-pub use notice::{accept_in, due_notices, next_due, notice_failed, Acceptance, DueNotice, Subject};
+pub use notice::{
+    accept_in, due_notices, next_due, notice_failed, tell_in, Acceptance, DueNotice, Subject,
+};
 pub use read::{
-    broken_rules, in_flight, open_blocks, overdue, runnable, shown_blocks, InFlight, Overdue,
-    RuleBreak,
+    broken_rules, cancel_cause, in_flight, open_blocks, overdue, runnable, shown_blocks, InFlight,
+    Overdue, RuleBreak,
 };
 pub use side_run::{end_side_run, open_side_run};
 pub use write::stop_owed;

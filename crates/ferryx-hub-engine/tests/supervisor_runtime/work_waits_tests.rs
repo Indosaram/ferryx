@@ -15,6 +15,7 @@ fn kinds(work: &ferryx_hub_work::Work) -> Vec<BlockKind> {
 async fn cancel(pool: &sqlx::SqlitePool, rt: &SupervisorRuntime, goal: &str) {
     let command = Command::Cancel {
         revision: load(pool, goal).await.revision,
+        cause: ferryx_hub_work::CancelCause::Owner,
         cancelled_with: Vec::new(),
     };
     apply(pool, rt, goal, command).await;

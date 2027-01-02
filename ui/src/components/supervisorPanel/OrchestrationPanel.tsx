@@ -3,6 +3,7 @@
 // the desktop workspace and the phone. Every harness name comes from the hub.
 import { useCallback, useEffect, useRef, useState } from "react";
 
+import type { PanelActions } from "../../lib/supervisorPanel/actions";
 import { cn } from "../../lib/cn";
 import {
   orchestrationEnvelope,
@@ -22,7 +23,12 @@ import type { HubMessenger } from "../../lib/supervisorModel";
 import { ErrorNote } from "../ui/ErrorNote";
 import { Backlog } from "./BacklogSection";
 import { Deliveries, DeliveryModes } from "./DeliveriesSection";
-import { StopReasonLine, useStopReasonActions, type StopReasonActionHandlers } from "./StopReasonLine";
+import {
+  StopFeedback,
+  StopReasonLine,
+  useStopReasonActions,
+  type StopReasonActionHandlers,
+} from "./StopReasonLine";
 import { SupervisorReconnecting } from "./SupervisorReconnecting";
 import { Disclosure, FOCUS, HEADING, NumberSetting, type Refusal, type Save } from "./orchestrationParts";
 import { localized, tr } from "../../mail/app/i18n/language";
@@ -121,6 +127,7 @@ export function OrchestrationPanel({
   touch = false,
   messengers,
   goals,
+  converse,
 }: {
   readonly client: UnifiedSupervisorClient;
   /** A new value (the supervisor snapshot's view) refetches. */
@@ -131,6 +138,8 @@ export function OrchestrationPanel({
   readonly messengers?: readonly HubMessenger[];
   /** The snapshot's goals; a stop line offers actions only for a goal listed here. */
   readonly goals?: readonly UnifiedGoal[];
+  /** The supervisor chat, which takes the answer to a worker's question. */
+  readonly converse?: PanelActions["converse"];
 }) {
   const [view, setView] = useState<OrchestrationView | null>(null);
   const [error, setError] = useState<PlainError | string | null>(null);
@@ -200,7 +209,7 @@ export function OrchestrationPanel({
 
   useReconnectRetry(lost, () => call({ op: "view" }));
 
-  const stopActions = useStopReasonActions(client, surface, goals);
+  const stopActions = useStopReasonActions(client, surface, goals, converse);
 
   const save: Save = (operation) => void call(operation);
   const control = cn(
@@ -246,7 +255,7 @@ export function OrchestrationPanel({
           </button>
         </div>
       ) : null}
-      {stopActions.error ? <ErrorNote error={stopActions.error} className="text-status-warning" /> : null}
+      <StopFeedback actions={stopActions} />
       {!view ? (
         error || lost ? null : <p role="status" className="text-muted-foreground">{ORCHESTRATION_COPY.loading}</p>
       ) : (

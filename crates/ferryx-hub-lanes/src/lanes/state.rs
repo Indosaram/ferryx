@@ -233,35 +233,6 @@ pub async fn transition_in(
     move_in(conn, key, to, reason, false).await
 }
 
-/// Moves a lane without a goal to `working` inside the caller's write transaction when it is `queued`,
-/// `blocked` or `not_done` (a run started on it); a lane already working, or one whose status a
-/// start does not move (a claim under review, an ended lane), and a goal's lane are left as they
-/// are. Errors only on
-/// storage failure or a missing lane.
-pub async fn project_working_in(
-    conn: &mut SqliteConnection,
-    key: &str,
-    reason: &str,
-) -> Result<(), LaneTransitionError> {
-    let Some(current) = status_of_in(conn, key).await? else {
-        return Err(LaneTransitionError::LaneNotFound(key.to_owned()));
-    };
-    if matches!(
-        current,
-        LaneStatus::Queued | LaneStatus::Blocked | LaneStatus::NotDone
-    ) && LaneStatus::Working
-        .allowed_from(Some(reason))
-        .contains(&current)
-        && crate::lanes::pause::goal_of(conn, key)
-            .await
-            .map_err(|error| LaneTransitionError::Storage(error.to_string()))?
-            .is_none()
-    {
-        transition_in(conn, key, LaneStatus::Working, Some(reason)).await?;
-    }
-    Ok(())
-}
-
 pub async fn insert_lane(
     pool: &SqlitePool,
     key: &str,
@@ -353,17 +324,6 @@ pub async fn set_host(pool: &SqlitePool, key: &str, host: &str) -> Result<(), La
         .await
         .map_err(|error| LaneTransitionError::Storage(error.to_string()))?;
     Ok(())
-}
-
-/// Lanes holding a pane on this machine, for the launch guard's lane budget.
-pub async fn local_active_lanes(pool: &SqlitePool) -> Result<u64, LaneTransitionError> {
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM lanes WHERE status IN ('working','blocked','done_claimed','not_done') AND (host_id IS NULL OR host_id = '')",
-    )
-    .fetch_one(pool)
-    .await
-    .map_err(|error| LaneTransitionError::Storage(error.to_string()))?;
-    Ok(count.max(0) as u64)
 }
 
 pub async fn set_claim(

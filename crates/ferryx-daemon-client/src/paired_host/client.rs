@@ -1895,6 +1895,7 @@ mod tests {
                 text: "hello".into(),
                 mode: SendMode::AfterTurn,
                 expected_conversation_id: Some("conv-A".into()),
+                receipt: false,
             }),
         ] {
             let body = agent_control_body(&op, None);

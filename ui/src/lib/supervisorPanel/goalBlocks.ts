@@ -118,6 +118,11 @@ function releaserWords(releaser: string): string {
   return RELEASER_LABELS[releaser] ?? releaser.replace(/_/g, " ");
 }
 
+/** The owner's `answer <code>` for the command question a block's detail names, if it names one. */
+export function questionCode(detail: string | undefined): string | null {
+  return /\bcommand:([0-9a-f]{6})/.exec(detail ?? "")?.[1] ?? null;
+}
+
 /**
  * Picks the first block and formats it for display. Returns null when `blocks` is missing, empty,
  * or starts with an unknown block kind so callers fall back to today's text.

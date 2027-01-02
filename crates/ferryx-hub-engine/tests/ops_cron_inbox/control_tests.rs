@@ -600,9 +600,17 @@ async fn a_goal_that_cannot_launch_fails_the_check() {
     let set = |state: &'static str, detail: &'static str| {
         let (pool, goal_id) = (pool.clone(), work.receipt.goal_id.clone());
         async move {
-            ferryx_hub_work::testkit::show(&pool, &goal_id, state)
-                .await
-                .unwrap();
+            if state == "setup_missing" {
+                let blocks = [(ferryx_hub_work::BlockKind::SetupMissing, None)];
+                let phase = ferryx_hub_work::Phase::Queued;
+                ferryx_hub_work::testkit::put(&pool, &goal_id, phase, &blocks)
+                    .await
+                    .unwrap();
+            } else {
+                ferryx_hub_work::testkit::show(&pool, &goal_id, state)
+                    .await
+                    .unwrap();
+            }
             sqlx::query("UPDATE supervisor_goals SET state_detail = ? WHERE goal_id = ?")
                 .bind(detail)
                 .bind(goal_id)
@@ -611,15 +619,16 @@ async fn a_goal_that_cannot_launch_fails_the_check() {
         }
     };
 
-    set("degraded", "VERIFIER_FAILED: verify.sh exited 1")
+    // `degraded` here is an unreachable host: not a launch that failed.
+    set("degraded", "PAIRED_HOST_UNREACHABLE: no answer")
         .await
         .unwrap();
-    let verifier = status_report_with(&pool, &live, &core).await;
-    assert_eq!(verifier["healthy"], true, "{verifier}");
-    assert_eq!(verifier["supervisorHealthy"], true, "{verifier}");
+    let away = status_report_with(&pool, &live, &core).await;
+    assert_eq!(away["healthy"], true, "{away}");
+    assert_eq!(away["supervisorHealthy"], true, "{away}");
 
     let detail = "LAUNCH_FAILED: FERRYX_HUB_WORKSPACE is required before the hub can launch a pane";
-    set("degraded", detail).await.unwrap();
+    set("setup_missing", detail).await.unwrap();
     let failed = status_report_with(&pool, &live, &core).await;
     assert_eq!(failed["supervisorHealthy"], false, "{failed}");
     assert_eq!(failed["healthy"], false, "{failed}");

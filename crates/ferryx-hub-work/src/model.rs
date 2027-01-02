@@ -543,6 +543,17 @@ pub enum NotSentReason {
     Held,
 }
 
+/// Who cancelled a goal. The owner is told of the hub's own cancels by nothing: the job works
+/// again, or another goal replaces this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CancelCause {
+    Owner,
+    /// The cron job the goal repairs succeeded by itself.
+    CronRecovered,
+    /// A failed backlog or repair goal the hub gave up on.
+    GoalReplaced,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Admit {
@@ -662,6 +673,8 @@ pub enum Command {
     },
     Cancel {
         revision: u64,
+        /// Stored with the goal; only the owner's own cancel writes a notice.
+        cause: CancelCause,
         /// The other goals cancelled in this transaction: the plan and its parts.
         cancelled_with: Vec<String>,
     },

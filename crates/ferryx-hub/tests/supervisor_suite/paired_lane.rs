@@ -469,18 +469,9 @@ impl PairedLaneHost for ActingHost {
     ) -> Result<ferryx_hub::agent_control::LaunchedAgent, HostRefusal> {
         match &self.act {
             DuringLaunch::Pause(goal_id) => {
-                let goal = goal_of(&self.pool, goal_id).await.unwrap().unwrap();
-                transition_goal(
-                    &self.pool,
-                    &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-                    goal_id,
-                    goal.revision,
-                    RunState::Dispatching,
-                    RunState::Paused,
-                    Some("owner pause"),
-                )
-                .await
-                .unwrap();
+                transition_goal(&self.pool, goal_id, RunState::Paused, Some("owner pause"))
+                    .await
+                    .unwrap();
             }
             DuringLaunch::BreakStore => {
                 sqlx::query(

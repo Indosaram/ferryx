@@ -1072,6 +1072,7 @@ async fn guard_waits_in_a_row_back_off_and_the_owner_is_told_once() {
         &f.runtime,
         &current,
         current.revision,
+        ferryx_hub_work::CancelCause::Owner,
         "cancelled by the owner",
         None,
     )
@@ -2486,4 +2487,30 @@ async fn an_unconfirmed_correction_is_not_told_as_a_worker_that_may_not_have_sta
         .await
         .unwrap();
     assert!(told);
+}
+
+#[tokio::test]
+async fn a_second_question_and_a_lost_one_are_owed_to_the_owner_in_the_outbox() {
+    let mut f = fixture().await;
+    let goal = admit(&f.pool, "m-1").await;
+    let (request, events) = start(&mut f, "thread-1").await;
+    let first = asked(&f, &goal, &request.run_id).await;
+    // The owner already got the block's notice.
+    sqlx::query("UPDATE work_outbox SET accepted_at_ms = 1")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    let mut changes = f.runtime.changes().subscribe();
+    let second = ask(&f, &goal, &request.run_id);
+    let told = "SELECT count(*) = 1 FROM work_outbox
+                 WHERE goal_id = ? AND kind = 'line' AND instr(notice_key, 'run-question:') = 1";
+    until(&f.pool, &mut changes, told, &goal).await;
+
+    succeed(&mut f, &events).await;
+    let lost = "SELECT count(*) = 2 FROM work_outbox
+                 WHERE goal_id = ? AND instr(notice_key, 'run-question-lost:') = 1";
+    until(&f.pool, &mut changes, lost, &goal).await;
+    assert!(!timeout(DEADLINE, first).await.unwrap().unwrap());
+    assert!(!timeout(DEADLINE, second).await.unwrap().unwrap());
 }

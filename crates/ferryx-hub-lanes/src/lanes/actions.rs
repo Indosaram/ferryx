@@ -2,7 +2,7 @@
 //! reopen, and the lane's brief text.
 use sqlx::SqlitePool;
 
-use crate::error::Result;
+use crate::error::{HubError, Result};
 use crate::storage::now_rfc3339;
 
 /// The brief file text an external tracker shows for a lane: the first 20 KiB, lossy UTF-8;
@@ -76,7 +76,9 @@ pub fn is_lane_action(action: &str) -> bool {
 }
 
 /// The lane side of a lane action ([`is_lane_action`]): the transition, refused for a lane the
-/// supervisor owns, then a `lane_events` row. The error is the conflict message.
+/// supervisor owns, then a `lane_events` row. `send` and `reopen` are always refused: a lane
+/// without a goal is history that nothing drives ([`HubError::LegacyLaneHistorical`]), and a
+/// goal's lane is the supervisor's. The error is the conflict message.
 pub async fn apply_lane_action(
     pool: &SqlitePool,
     lane_key: &str,
@@ -84,22 +86,37 @@ pub async fn apply_lane_action(
     note: &str,
     force: bool,
 ) -> std::result::Result<(), String> {
-    let reason = match action {
-        "close" if force => Some(if note.starts_with("forced:") {
-            note.to_owned()
-        } else if note.is_empty() {
-            "forced: closed from tracker".into()
-        } else {
-            format!("forced: {note}")
-        }),
-        "reopen" => Some("note: reopened".into()),
-        _ => Some(note.to_owned()),
+    let supervisor_owned = || {
+        format!(
+            "{}: lane {lane_key} belongs to a supervisor goal; act on it through the supervisor",
+            crate::supervisor::SUPERVISOR_OWNED
+        )
     };
-    let target = match action {
-        "send" | "reopen" => crate::lanes::state::LaneStatus::Working,
-        "object" => crate::lanes::state::LaneStatus::Blocked,
-        "close" => crate::lanes::state::LaneStatus::Closed,
-        _ => crate::lanes::state::LaneStatus::Working,
+    let (target, reason) = match action {
+        "object" => (crate::lanes::state::LaneStatus::Blocked, note.to_owned()),
+        "close" => {
+            let reason = if !force || note.starts_with("forced:") {
+                note.to_owned()
+            } else if note.is_empty() {
+                "forced: closed from tracker".into()
+            } else {
+                format!("forced: {note}")
+            };
+            (crate::lanes::state::LaneStatus::Closed, reason)
+        }
+        "send" | "reopen" => {
+            return Err(
+                match crate::supervisor::supervisor_owns_lane(pool, lane_key).await {
+                    Ok(true) => supervisor_owned(),
+                    Ok(false) => HubError::LegacyLaneHistorical(format!(
+                        "lane {lane_key} has no goal and is history; adopt it to continue"
+                    ))
+                    .to_string(),
+                    Err(error) => error.to_string(),
+                },
+            );
+        }
+        other => return Err(format!("unknown lane action {other}")),
     };
     // A lane the supervisor owns changes only through the supervisor; the UPDATE itself
     // refuses it, also when it was adopted a moment ago.
@@ -107,27 +124,13 @@ pub async fn apply_lane_action(
         pool,
         lane_key,
         target,
-        reason.as_deref(),
+        Some(&reason),
     )
     .await
     {
         Ok(true) => {}
-        Ok(false) => {
-            return Err(format!(
-            "{}: lane {lane_key} belongs to a supervisor goal; act on it through the supervisor",
-            crate::supervisor::SUPERVISOR_OWNED
-        ))
-        }
+        Ok(false) => return Err(supervisor_owned()),
         Err(error) => return Err(error.to_string()),
-    }
-    // A reopened lane starts a new run: a fresh quiet clock, evidence set and ceilings.
-    if action == "reopen" {
-        let now = chrono::Utc::now().timestamp_millis();
-        let ceilings = crate::lanes::oversight::Ceilings::default();
-        if let Err(error) = crate::lanes::oversight::start_run(pool, lane_key, ceilings, now).await
-        {
-            return Err(error.to_string());
-        }
     }
     let kind = if action == "object" {
         "blocked"

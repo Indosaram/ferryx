@@ -259,6 +259,9 @@ pub struct QueuedSend {
     /// through the gates of a person's own send.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub immediate: bool,
+    /// The sender asks whether this id arrived ([`ScheduledSendPayload::receipt`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub receipt: bool,
     /// The conversation was not known when this was queued and was bound to the first one the
     /// pane reported: while the pane reports another, the row is held instead of failed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -566,6 +569,7 @@ impl SendQueueStore {
             text,
             mode,
             expected_conversation_id,
+            receipt,
         } = payload;
         if !valid_request_id(request_id) || session_id.trim().is_empty() || !valid_text(text) {
             return Err(SendQueueError::InvalidRequest);
@@ -604,6 +608,7 @@ impl SendQueueStore {
             staged_dirs: Vec::new(),
             chat: false,
             immediate: *mode == SendMode::Now,
+            receipt: *receipt,
             late_bound: false,
             agent_mark: None,
             registry_id: None,
@@ -727,6 +732,7 @@ impl SendQueueStore {
             staged_dirs: Vec::new(),
             chat: false,
             immediate: false,
+            receipt: false,
             late_bound: false,
             agent_mark: None,
             registry_id: None,
@@ -960,6 +966,7 @@ impl SendQueueStore {
             staged_dirs: send.staged_dirs,
             chat: true,
             immediate: false,
+            receipt: false,
             late_bound: false,
             agent_mark: send.agent_mark,
             registry_id: send.registry_id,
@@ -2433,6 +2440,7 @@ mod tests {
             text: "run the tests".into(),
             mode,
             expected_conversation_id: None,
+            receipt: false,
         }
     }
 

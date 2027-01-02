@@ -3,14 +3,14 @@
 import argparse
 import json
 import os
-import re
 import sqlite3
 import sys
+import time
 from collections import Counter
 
 FINAL_PHASES = ("done", "cancelled")
-# The hub swaps this part of an instruction for the worker's folder when it sends it.
-SCOPE_RE = re.compile(r"(?:Scope: |Work folder: )[^\n]*?Allowed operations:")
+# The daemon's record of every message it accepted, keyed by request id.
+TURN_STORE = "turn-results.v1.json"
 
 
 def table_exists(conn, name):
@@ -49,16 +49,11 @@ def check_db(db_path):
             row["goal_id"]
             for row in conn.execute("SELECT goal_id FROM supervisor_dispatches WHERE state = 'ready'")
         }
-        live = {
-            row["goal_id"]
-            for row in conn.execute(
-                "SELECT goal_id FROM supervisor_dispatches WHERE state IN ('claimed','accepted','started')"
-            )
-        }
         goals = conn.execute(
-            """SELECT goal_id, phase, hold_class, phase_deadline_ms, observed
+            """SELECT goal_id, phase, hold_class, phase_deadline_ms
                FROM supervisor_goals ORDER BY goal_id"""
         ).fetchall()
+        now_ms = time.time() * 1000
         if not goals:
             errors.append("no goals found in supervisor_goals")
 
@@ -75,10 +70,10 @@ def check_db(db_path):
 
             if phase in FINAL_PHASES:
                 continue
+            # Queued work moves when its dispatch is claimed; every later phase has a deadline.
+            deadline = goal["phase_deadline_ms"]
             moving = (
-                (phase == "queued" and gid in ready)
-                or (phase in ("sending", "checking") and goal["phase_deadline_ms"] is not None)
-                or (phase == "running" and (goal["observed"] or gid in live))
+                gid in ready if phase == "queued" else deadline is not None and deadline > now_ms
             )
             if not open_blocks and not moving:
                 errors.append(f"goal {gid} is in phase '{phase}' with nothing that moves it on")
@@ -96,6 +91,67 @@ def check_db(db_path):
     finally:
         conn.close()
     return errors, goal_lines
+
+
+def pending_notices(db_path):
+    """Notices that are due, or failed before, and that nobody accepted."""
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
+    try:
+        if not table_exists(conn, "work_outbox"):
+            return []
+        return [
+            row[0]
+            for row in conn.execute(
+                """SELECT notice_key FROM work_outbox WHERE accepted_at_ms IS NULL
+                   AND (next_attempt_at_ms <= ? OR attempts > 0)""",
+                (int(time.time() * 1000),),
+            )
+        ]
+    finally:
+        conn.close()
+
+
+def check_notices(db_path, settle):
+    """Every due notice is accepted, and a told one became exactly one message."""
+    if not os.path.exists(db_path):
+        return []
+    # The relay runs after the commit, so give it until the deadline to empty the outbox.
+    deadline = time.monotonic() + settle
+    pending = pending_notices(db_path)
+    while pending and time.monotonic() < deadline:
+        time.sleep(0.2)
+        pending = pending_notices(db_path)
+    errors = [f"notice {key} was due and never accepted" for key in pending]
+
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
+    try:
+        if not table_exists(conn, "work_outbox"):
+            return errors
+        rows = conn.execute(
+            """SELECT notice_key, kind, json_extract(payload, '$.accepted'),
+                      (SELECT COUNT(*) FROM supervisor_app_transcript t
+                        WHERE t.request_id = o.notice_key)
+                    + (SELECT COUNT(*) FROM report_suppressions r
+                        WHERE r.topic_key = o.notice_key AND r.decision IN ('sent','digest'))
+               FROM work_outbox o WHERE accepted_at_ms IS NOT NULL"""
+        ).fetchall()
+    finally:
+        conn.close()
+    upgrade_told = []
+    for key, kind, how, messages in rows:
+        if messages > 1:
+            errors.append(f"notice {key} was told {messages} times")
+        # The goals the upgrade stopped share one message, stored under the first key.
+        if kind == "stopped_at_upgrade":
+            if how == "told":
+                upgrade_told.append(messages)
+        elif how == "told" and messages == 0:
+            errors.append(f"notice {key} was accepted as told but no message holds its key")
+        elif how not in (None, "told") and messages:
+            errors.append(f"notice {key} was accepted as {how} and still told")
+    if upgrade_told and not any(upgrade_told):
+        errors.append("the goals stopped at the upgrade were accepted without a message")
+    return errors
 
 
 def user_prompts(sessions_dir):
@@ -121,36 +177,53 @@ def user_prompts(sessions_dir):
     return list(prompts.values())
 
 
-def prompt_key(text):
-    return SCOPE_RE.sub("Allowed operations:", text).strip()
+def turn_records(turn_root):
+    records = []
+    for root, _, names in os.walk(turn_root):
+        if TURN_STORE in names:
+            with open(os.path.join(root, TURN_STORE), "r", encoding="utf-8") as fh:
+                records.extend(json.load(fh)["records"])
+    return records
 
 
-def check_prompts(db_path, sessions_dir):
-    """An instruction reaches the agent at most once for each dispatch that sent it."""
-    if not sessions_dir or not os.path.exists(db_path):
+def check_requests(db_path, sessions_dir, turn_root):
+    """Each dispatch request id reached the agent at most once."""
+    if not turn_root or not os.path.exists(db_path):
         return []
-    sent = {}
-    delivered = False
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
     try:
         if not table_exists(conn, "supervisor_dispatches"):
             return []
-        for request_id, instruction, state in conn.execute(
-            """SELECT request_id, instruction, state FROM supervisor_dispatches
-               WHERE claimed_at IS NOT NULL AND state <> 'released'"""
-        ):
-            sent.setdefault(prompt_key(instruction), []).append(request_id)
-            delivered = delivered or state in ("started", "settled")
+        dispatches = conn.execute(
+            """SELECT d.request_id, d.state, g.observed FROM supervisor_dispatches d
+               JOIN supervisor_goals g USING(goal_id)"""
+        ).fetchall()
     finally:
         conn.close()
-    received = Counter(prompt_key(text) for text in user_prompts(sessions_dir))
-    if delivered and not any(received[key] for key in sent):
-        return [f"no sent instruction was found in the agent sessions under {sessions_dir}"]
-    return [
-        f"agent received the instruction of {', '.join(ids)} {received[key]} times"
-        for key, ids in sent.items()
-        if received[key] > len(ids)
-    ]
+
+    errors = []
+    records = turn_records(turn_root)
+    # What the daemon typed, by text: the ids of the records that typed it.
+    typed = {}
+    for request_id, state, observed in dispatches:
+        held = [r for r in records if request_id in (r["requestId"], r.get("alias"))]
+        if len(held) > 1:
+            errors.append(f"request {request_id} has {len(held)} turn records")
+        if not held and state in ("started", "settled") and not observed:
+            errors.append(f"request {request_id} is {state} but the daemon holds no record of it")
+        for record in held:
+            if record.get("typed"):
+                typed.setdefault(" ".join(record["text"].split()), []).append(request_id)
+    received = Counter(" ".join(text.split()) for text in user_prompts(sessions_dir))
+    if typed and not any(received[text] for text in typed):
+        errors.append(f"no typed instruction was found in the agent sessions under {sessions_dir}")
+    for text, ids in typed.items():
+        if received[text] > len(ids):
+            errors.append(
+                f"the instruction of request {', '.join(ids)} reached the agent "
+                f"{received[text]} times"
+            )
+    return errors
 
 
 def check_slack_log(slack_log_path):
@@ -194,13 +267,20 @@ def main():
     parser = argparse.ArgumentParser(description="Assert work-core invariants on hub.sqlite")
     parser.add_argument("--db", required=True, help="Path to hub.sqlite")
     parser.add_argument("--agent-sessions", default="", help="The agent's session folder")
+    parser.add_argument("--turn-root", default="", help="Folder holding the daemon's turn records")
+    parser.add_argument(
+        "--settle", type=float, default=0, help="Seconds the notice relay may still take"
+    )
     parser.add_argument("--slack-log", default="", help="Path to mock-slack jsonl log")
     parser.add_argument("--killed-log", default="", help="Path to file listing killed crash points")
     parser.add_argument("--killed", action="append", default=[], help="Killed crash point")
     args = parser.parse_args()
 
+    # First: it waits for the relay, and the goals are read as they are after that.
+    notice_errors = check_notices(args.db, args.settle)
     errors, goal_lines = check_db(args.db)
-    errors.extend(check_prompts(args.db, args.agent_sessions))
+    errors.extend(notice_errors)
+    errors.extend(check_requests(args.db, args.agent_sessions, args.turn_root))
     errors.extend(check_slack_log(args.slack_log))
     killed = read_killed_points(args.killed_log, args.killed)
 

@@ -310,10 +310,14 @@ impl Model {
                     self.answers.push((goal.to_owned(), *request, text.clone()));
                 }
                 Effect::CancelPart { goal_id } => {
+                    let Command::Cancel { cause, .. } = command else {
+                        panic!("only a cancel cancels parts");
+                    };
                     if self.cancelling.remove(goal_id) && self.ended(goal_id).is_none() {
                         let part = self.view(goal_id);
                         let cancel = Command::Cancel {
                             revision: part.revision,
+                            cause: *cause,
                             cancelled_with: self
                                 .cancelled
                                 .union(&self.cancelling)
@@ -401,6 +405,7 @@ fn candidates(
         },
         Command::Cancel {
             revision,
+            cause: ferryx_hub_work::CancelCause::Owner,
             cancelled_with: Vec::new(),
         },
         Command::ResolveSend {

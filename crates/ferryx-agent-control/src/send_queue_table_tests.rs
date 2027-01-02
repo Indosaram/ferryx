@@ -423,6 +423,7 @@ impl Rig {
                     text: format!("message {request_id}"),
                     mode: SendMode::AfterTurn,
                     expected_conversation_id: conversation.map(str::to_string),
+                    receipt: false,
                 },
                 None,
             )

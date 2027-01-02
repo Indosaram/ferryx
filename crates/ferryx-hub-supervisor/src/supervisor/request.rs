@@ -23,6 +23,7 @@ use std::sync::Arc;
 use ferryx_hub_work::store::{
     apply_in, load, open_blocks, shown_blocks, Applied, Context, StoreError,
 };
+pub use ferryx_hub_work::CancelCause;
 use ferryx_hub_work::{BlockKind, BlockRef, Command, Phase, Refusal, RequestId, SendResolution};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -779,6 +780,7 @@ async fn goal_action(
                 &context.runtime,
                 &goal,
                 expected,
+                CancelCause::Owner,
                 &detail,
                 context.control.as_ref(),
             )
@@ -913,8 +915,8 @@ async fn correct_parts(
     Ok(corrected)
 }
 
-/// Cancels `goal` at revision `expected` with `detail`, its open parts with it in one
-/// transaction, then asks each live worker to stop through `control` (`None` reports
+/// Cancels `goal` at revision `expected` for `cause`, showing `detail`, its open parts with it in
+/// one transaction, then asks each live worker to stop through `control` (`None` reports
 /// `not_available`). The goal-control `cancel` action and the hub's own cancels (a cron goal
 /// whose job recovered by itself, [`CRON_RECOVERED`]) share this one path. A handed-over session
 /// is the owner's own and is never stopped. Returns the worker stop's receipt.
@@ -923,6 +925,7 @@ pub async fn cancel_goal(
     rt: &SupervisorRuntime,
     goal: &SupervisorGoal,
     expected: i64,
+    cause: CancelCause,
     detail: &str,
     control: Option<&Arc<dyn AgentControl>>,
 ) -> Result<Value, RequestFailure> {
@@ -930,6 +933,7 @@ pub async fn cancel_goal(
     let mut tx = pool.begin_write().await?;
     let cancel = Command::Cancel {
         revision: revision_of(expected),
+        cause,
         cancelled_with: Vec::new(),
     };
     let applied = command_in(&mut tx, rt, goal_id, cancel)
@@ -962,18 +966,12 @@ pub async fn cancel_goal(
 /// Cancel detail of a cron goal whose job succeeded on its own.
 pub const CRON_RECOVERED: &str = "CRON_RECOVERED";
 
-/// Whether the hub, not the owner, cancelled a goal whose stored detail is `detail`. Nobody is
-/// told: the job works again, or another goal replaces it.
-pub(super) fn cancelled_by_hub(detail: &str) -> bool {
-    detail.starts_with(CRON_RECOVERED) || detail == FAILED_GOAL_CANCELLED
-}
+/// The shown cancel detail of a failed goal the hub gives up on.
+const FAILED_GOAL_CANCELLED: &str = "BACKLOG_FAILED_GOAL_REPLACED";
 
-/// The cancel detail of a failed goal the hub gives up on, so it cannot resume beside the goal
-/// that replaces it. It tells the hub's own cancel from the owner's.
-pub(crate) const FAILED_GOAL_CANCELLED: &str = "BACKLOG_FAILED_GOAL_REPLACED";
-
-/// Cancels a failed goal under [`FAILED_GOAL_CANCELLED`]. The caller stores why it failed
-/// first: the cancel replaces the goal's own detail.
+/// Cancels a failed goal the hub gives up on ([`CancelCause::GoalReplaced`]), so it cannot resume
+/// beside the goal that replaces it. The caller stores why it failed first: the cancel replaces
+/// the goal's own detail.
 pub(crate) async fn cancel_failed_goal(
     pool: &SqlitePool,
     rt: &SupervisorRuntime,
@@ -985,12 +983,25 @@ pub(crate) async fn cancel_failed_goal(
         rt,
         goal,
         goal.revision,
+        CancelCause::GoalReplaced,
         FAILED_GOAL_CANCELLED,
         control.as_ref(),
     )
     .await
     .map_err(|error| SupervisorError::Invalid(error.to_string()))?;
     Ok(())
+}
+
+/// Whether the hub cancelled the goal to replace it with another one.
+pub(crate) async fn replaced_by_hub(
+    pool: &SqlitePool,
+    goal_id: &str,
+) -> Result<bool, SupervisorError> {
+    let mut conn = pool.acquire().await?;
+    let cause = ferryx_hub_work::store::cancel_cause(&mut conn, goal_id)
+        .await
+        .map_err(super::work_apply::store_error)?;
+    Ok(cause == Some(CancelCause::GoalReplaced))
 }
 
 /// Runs one owner command through the work store, inside the caller's write transaction.
@@ -1074,19 +1085,6 @@ pub(super) async fn note_in(
         .execute(conn)
         .await?;
     Ok(())
-}
-
-/// The owner's approval of a goal held in `awaiting_owner`, as the goal-control `approve`
-/// action runs it, for an approval the owner gave through another owner-only surface (`ferryx
-/// hub cron approve-rerun`, whose verified rerun releases a cron goal's publish hold). `by`
-/// names that surface.
-pub async fn approve_goal(
-    pool: &SqlitePool,
-    rt: &SupervisorRuntime,
-    goal: &SupervisorGoal,
-    by: &str,
-) -> Result<(), RequestFailure> {
-    approve(pool, rt, goal, goal.revision, by).await.map(|_| ())
 }
 
 /// Owner resume of a paused goal: the pause blocks close and the goal goes on from the phase it

@@ -229,6 +229,7 @@ async fn cancelling_a_plan_cancels_its_parts_and_tells_only_outside_waiters() {
     db.apply(&outside, wait_on(&second)).await.expect("wait");
     let cancel = Command::Cancel {
         revision: db.load(&parent).await.revision,
+        cause: ferryx_hub_work::CancelCause::Owner,
         cancelled_with: Vec::new(),
     };
 
@@ -798,4 +799,32 @@ async fn nothing_is_claimed_while_a_worker_asked_to_stop_has_an_open_pane() {
         .await
         .expect("closed");
     db.apply(&goal, claim("next")).await.expect("claimed");
+}
+
+#[tokio::test]
+async fn a_stale_check_is_named_as_broken() {
+    for (phase, sql, rule) in [
+        (
+            Phase::Done,
+            "UPDATE supervisor_goals SET evidence_revision = request_revision - 1",
+            "finished work without a current check",
+        ),
+        (
+            Phase::Checking,
+            "UPDATE supervisor_goals SET attempt_revision = request_revision - 1",
+            "a check while a correction is undelivered",
+        ),
+    ] {
+        let db = Db::new().await;
+        let goal = db.admit(1, &Admit::default()).await;
+        testkit::put(&db.pool, &goal, phase, &[]).await.expect("put");
+        let mut conn = db.pool.acquire().await.expect("conn");
+        assert_eq!(store::broken_rules(&mut conn).await.expect("rules"), []);
+        sqlx::query(sql).execute(&mut *conn).await.expect("update");
+
+        let broken = store::broken_rules(&mut conn).await.expect("rules");
+
+        assert_eq!(broken.len(), 1, "{broken:?}");
+        assert_eq!((broken[0].goal_id.as_str(), broken[0].rule), (goal.as_str(), rule));
+    }
 }

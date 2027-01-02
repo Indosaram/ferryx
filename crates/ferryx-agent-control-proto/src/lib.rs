@@ -901,6 +901,11 @@ pub struct ScheduledSendPayload {
     pub mode: SendMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_conversation_id: Option<String>,
+    /// As on `AgentControlOp::Send`: the sender will ask with `CloseRequest` whether this id
+    /// arrived, so nothing is typed unless its record is written. A daemon that does not know the
+    /// field ignores it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub receipt: bool,
 }
 
 /// Drops a draft held because its send ended with an unknown outcome. Types nothing.
@@ -1202,6 +1207,7 @@ mod tests {
             text: "go on".into(),
             mode: SendMode::AtMs(1_700_000_000_000),
             expected_conversation_id: None,
+            receipt: false,
         };
         let json = serde_json::to_value(&send).unwrap();
         assert_eq!(
@@ -1347,6 +1353,7 @@ mod tests {
             text: "hi".into(),
             mode: SendMode::AfterTurn,
             expected_conversation_id: Some("conv-A".into()),
+            receipt: false,
         });
         let sched_wire = serde_json::to_value(&guarded_sched).unwrap();
         assert_eq!(sched_wire["expectedConversationId"], "conv-A");

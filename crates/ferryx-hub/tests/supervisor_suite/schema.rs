@@ -318,11 +318,19 @@ async fn dispatch_state(pool: &SqlitePool, request_id: &str) -> String {
         .unwrap()
 }
 
+/// A started, unsettled dispatch on the binding's current generation, run and session.
 async fn live(pool: &SqlitePool, goal_id: &str) -> bool {
-    let mut conn = pool.acquire().await.unwrap();
-    ferryx_hub::supervisor::has_live_run(&mut conn, goal_id)
-        .await
-        .unwrap()
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM supervisor_dispatches d
+            JOIN supervisor_execution_bindings b ON b.goal_id = d.goal_id
+            WHERE d.goal_id = ? AND d.state = 'started' AND d.generation = b.generation
+              AND d.run_id = b.run_id AND d.provider_session_id = b.provider_session_id)",
+    )
+    .bind(goal_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
 }
 
 async fn count(pool: &SqlitePool, sql: &str) -> i64 {
@@ -638,6 +646,7 @@ async fn a_stale_revision_is_a_revision_conflict_and_changes_nothing() {
     );
     let cancel = Command::Cancel {
         revision: 1,
+        cause: ferryx_hub_work::CancelCause::Owner,
         cancelled_with: Vec::new(),
     };
     assert_eq!(refused(pool, goal_id, cancel).await, Refusal::Stale);
@@ -866,6 +875,7 @@ async fn unknown_vocabulary_and_malformed_input_are_refused() {
     );
     let cancel = Command::Cancel {
         revision: 1,
+        cause: ferryx_hub_work::CancelCause::Owner,
         cancelled_with: Vec::new(),
     };
     work::command(pool, goal_id, cancel).await;
@@ -1798,6 +1808,7 @@ async fn walk(fixture: &Fixture, walk_id: usize, path: &[Step]) -> (String, Vec<
     }
     let cancel = Command::Cancel {
         revision: work.revision,
+        cause: ferryx_hub_work::CancelCause::Owner,
         cancelled_with: Vec::new(),
     };
     work::command(pool, &goal_id, cancel).await;

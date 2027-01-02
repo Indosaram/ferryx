@@ -9,11 +9,13 @@ use ferryx_hub_work::store::{self, Context, Overdue, RuleBreak, StoreError};
 use ferryx_hub_work::{decide, BlockKind, Command, Phase, Refusal};
 use sqlx::SqlitePool;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::lanes::settle;
 use crate::lanes::settle_stop::SessionStopper;
 
+use super::owner_commands::stop_changes;
 use super::{announce_work, work_apply, SupervisorError, SupervisorRuntime};
 
 const ERROR_RETRY_DELAY: Duration = Duration::from_secs(60);
@@ -33,15 +35,29 @@ pub fn rule_breaks() -> Vec<(String, String)> {
         .clone()
 }
 
-/// Runs the watchdog for one hub generation. Subscribes to goal changes before its first pass
-/// and sleeps until the earliest due time, a change, the next hourly rule check, or 60 s after
-/// a pass that failed.
+/// Runs the watchdog for one hub generation. Subscribes to goal and stop changes before its first
+/// pass and sleeps until the earliest due time, a change, the next hourly rule check, or 60 s
+/// after a pass that failed or found this process not the holder.
 pub async fn run(
     pool: SqlitePool,
     rt: Arc<SupervisorRuntime>,
     stopper: Option<Arc<dyn SessionStopper>>,
 ) {
+    let clock = || chrono::Utc::now().timestamp_millis();
+    let sleeping = watch::Sender::new(Instant::now());
+    watch_over(pool, rt, stopper, clock, sleeping).await;
+}
+
+/// [`run`] on the wall clock `clock`; `sleeping` hears the time each sleep ends at.
+async fn watch_over(
+    pool: SqlitePool,
+    rt: Arc<SupervisorRuntime>,
+    stopper: Option<Arc<dyn SessionStopper>>,
+    clock: impl Fn() -> i64,
+    sleeping: watch::Sender<Instant>,
+) {
     let mut changes = rt.changes().subscribe();
+    let mut stops = stop_changes();
     let mut next_rule_check = Instant::now();
     // A close interrupted after its intent was recorded is finished first, once.
     match settle::resume_recorded_close_intents(&pool, stopper.as_deref()).await {
@@ -56,7 +72,7 @@ pub async fn run(
             next_rule_check = Instant::now() + RULE_CHECK_INTERVAL;
         }
 
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = clock();
         let next_wake = match pass(&pool, &rt, stopper.as_deref(), now_ms).await {
             Ok(Some(due_ms)) => {
                 let wait_ms = u64::try_from(due_ms.saturating_sub(now_ms)).unwrap_or(0);
@@ -69,7 +85,12 @@ pub async fn run(
             }
         };
 
+        // A change that is already waiting ends the sleep at once, so this is none.
+        if changes.is_empty() {
+            sleeping.send_replace(next_wake);
+        }
         tokio::select! {
+            _ = stops.changed() => {}
             received = changes.recv() => {
                 match received {
                     Ok(_) | Err(RecvError::Lagged(_)) => {}
@@ -94,6 +115,11 @@ pub async fn pass(
     stopper: Option<&dyn SessionStopper>,
     now_ms: i64,
 ) -> Result<Option<i64>, SupervisorError> {
+    // Taking the lease announces nothing here, so a standby looks again soon. A lifted stop
+    // announces itself.
+    if !crate::holder::is_holder_now() {
+        return Ok(Some(now_ms + ERROR_RETRY_DELAY.as_millis() as i64));
+    }
     if !can_act(pool).await? {
         return Ok(None);
     }
@@ -340,5 +366,123 @@ async fn check_rules(pool: &SqlitePool) {
         if let Err(error) = super::goal_report::report_line(pool, &goal_id, &key, &body).await {
             tracing::warn!(%goal_id, rule, %error, "work rule violation was not reported");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::supervisor::owner_commands;
+    use ferryx_hub_work::testkit::{admit, put};
+    use ferryx_hub_work::{limits, Dependency};
+
+    const HOUR_MS: i64 = 3_600_000;
+
+    /// A goal that waits for an event nobody sends; returns it with its limit.
+    async fn waiting_goal(pool: &SqlitePool) -> (String, i64) {
+        let work = admit(pool, "waiting").await.unwrap();
+        let event = ferryx_hub_work::BlockRef::Dependency(Dependency::Event("event-1".to_owned()));
+        let blocks = [(BlockKind::ExternalEvent, Some(event))];
+        let work = put(pool, &work.goal_id, Phase::Queued, &blocks)
+            .await
+            .unwrap();
+        (work.goal_id, work.blocks[0].escalate_at_ms.unwrap())
+    }
+
+    async fn notices(pool: &SqlitePool, goal_id: &str) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM work_outbox WHERE goal_id = ?")
+            .bind(goal_id)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// Keeps the paused clock from moving by itself while the database works; dropping the
+    /// sender lets it go again.
+    fn hold_clock() -> std::sync::mpsc::Sender<()> {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        tokio::task::spawn_blocking(move || held.recv());
+        release
+    }
+
+    /// Starts the watchdog on a wall clock that follows tokio's, `ahead_ms` ahead of it.
+    fn start(
+        pool: &SqlitePool,
+        rt: &Arc<SupervisorRuntime>,
+        ahead_ms: i64,
+    ) -> (tokio::task::JoinHandle<()>, watch::Receiver<Instant>) {
+        let (wall, began) = (chrono::Utc::now().timestamp_millis(), Instant::now());
+        let clock = move || wall + ahead_ms + began.elapsed().as_millis() as i64;
+        let sleeping = watch::Sender::new(began);
+        let slept = sleeping.subscribe();
+        let task = tokio::spawn(watch_over(pool.clone(), rt.clone(), None, clock, sleeping));
+        (task, slept)
+    }
+
+    #[tokio::test]
+    async fn a_running_watchdog_tells_a_passed_limit_once_and_reminds_once() {
+        let pool = crate::storage::memory().await.unwrap();
+        let rt = SupervisorRuntime::of_test_thread();
+        let (goal_id, limit) = waiting_goal(&pool).await;
+        tokio::time::pause();
+        let _clock = hold_clock();
+        let wall = chrono::Utc::now().timestamp_millis();
+        let began = Instant::now();
+        let (task, mut slept) = start(&pool, &rt, 0);
+
+        let mut told = 0;
+        // Bounded: the hourly rule check alone gets past both times in fewer rounds.
+        for _ in 0..200 {
+            slept.changed().await.unwrap();
+            let now = notices(&pool, &goal_id).await;
+            let passed = began.elapsed().as_millis() as i64;
+            if now == 1 && told == 0 {
+                assert!(wall + passed + 1_000 >= limit, "told before the limit");
+            }
+            if now == 2 {
+                assert!(passed >= limits::REMINDER_DELAY_MS, "reminded too early");
+            }
+            told = now;
+            if told == 2 {
+                break;
+            }
+            let wake = *slept.borrow_and_update();
+            let wait = wake.saturating_duration_since(Instant::now());
+            tokio::time::advance(wait + Duration::from_millis(1)).await;
+        }
+        task.abort();
+        assert_eq!(told, 2, "one late notice and one reminder");
+    }
+
+    #[tokio::test]
+    async fn lifting_a_stop_wakes_the_watchdog() {
+        let pool = crate::storage::memory().await.unwrap();
+        let rt = SupervisorRuntime::of_test_thread();
+        let (goal_id, limit) = waiting_goal(&pool).await;
+        owner_commands::stop_all(&pool).await.unwrap();
+        let overdue = limit - chrono::Utc::now().timestamp_millis() + HOUR_MS;
+        tokio::time::pause();
+        let _clock = hold_clock();
+        let (task, mut slept) = start(&pool, &rt, overdue);
+        slept.changed().await.unwrap();
+        assert_eq!(notices(&pool, &goal_id).await, 0);
+
+        // The clock stands still, so only the announcement can end the sleep.
+        owner_commands::resume(&pool).await.unwrap();
+        while notices(&pool, &goal_id).await == 0 {
+            slept.changed().await.unwrap();
+        }
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_standby_looks_again_within_a_minute() {
+        let pool = crate::storage::memory().await.unwrap();
+        let rt = SupervisorRuntime::of_test_thread();
+        let standby: crate::holder::HolderGate = Arc::new(|| false);
+
+        let next = crate::holder::scope(standby, pass(&pool, &rt, None, 1_000)).await;
+
+        assert_eq!(next.unwrap(), Some(61_000));
     }
 }

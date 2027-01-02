@@ -2,8 +2,8 @@
 //! changes a [`Work`].
 
 use crate::model::{
-    Attempt, Binding, Block, BlockRef, Dispatch, DispatchEnd, DispatchState, Evidence, Lane,
-    Latest, Notice, Phase, RequestId, Run, RunEnd, RunPhase, TextSource, Wait, Work,
+    Attempt, Binding, Block, BlockRef, CancelCause, Dispatch, DispatchEnd, DispatchState, Evidence,
+    Lane, Latest, Notice, Phase, RequestId, Run, RunEnd, RunPhase, TextSource, Wait, Work,
 };
 
 /// A new state of an open dispatch, with what its row needs.
@@ -102,6 +102,7 @@ pub enum Effect {
     Chosen(Binding),
     Unbind,
     Evidence(Evidence),
+    CancelCause(CancelCause),
     EverSent,
     Lane(Lane),
     Notice(Notice),
@@ -278,6 +279,7 @@ impl Work {
             | Effect::ReleasePartHold { .. }
             | Effect::GoalEnded { .. }
             | Effect::RecordDelivery
+            | Effect::CancelCause(_)
             | Effect::Explain { .. } => {}
         }
     }

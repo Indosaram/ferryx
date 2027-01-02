@@ -2,7 +2,7 @@
 
 use ferryx_hub_work::store::{self, DueNotice, Subject};
 use ferryx_hub_work::{
-    Block, BlockKind, BlockRef, Dependency, DispatchState, NoticeKind, Phase, Releaser,
+    Block, BlockKind, BlockRef, Dependency, DispatchState, NoticeKind, OwnerAction, Phase, Releaser,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -40,14 +40,14 @@ pub(super) struct OpenQuestion {
 }
 
 /// The text of `notice`, or `None` when there is nothing left to say: its block is closed, the
-/// goal has no report, the hub cancelled it by itself, or it is an upgrade stop, which [`upgrade_line`] words.
+/// goal has no report, or it is an upgrade stop, which [`upgrade_line`] words.
 pub(super) async fn build(
     pool: &SqlitePool,
     notice: &DueNotice,
 ) -> Result<Option<NoticeText>, SupervisorError> {
-    let Subject::Work(kind) = &notice.subject else {
+    if notice.subject == Subject::StoppedAtUpgrade {
         return Ok(None);
-    };
+    }
     let view = crate::lanes::view_by_goal(pool, &notice.goal_id)
         .await
         .map_err(|error| SupervisorError::Storage(error.to_string()))?;
@@ -56,6 +56,14 @@ pub(super) async fn build(
         return Ok(None);
     };
     let title = safe_title(title, &notice.goal_id);
+    let Subject::Work(kind) = &notice.subject else {
+        return Ok(notice.payload["body"].as_str().map(|body| NoticeText {
+            title,
+            body: body.to_owned(),
+            state: goal.run_state,
+            salience: Salience::Result,
+        }));
+    };
     match kind {
         NoticeKind::Done => Ok(settled_body(pool, &notice.goal_id)
             .await?
@@ -65,14 +73,6 @@ pub(super) async fn build(
                 state: RunState::Completed,
                 salience: Salience::Result,
             })),
-        NoticeKind::Cancelled
-            if goal
-                .state_detail
-                .as_deref()
-                .is_some_and(super::request::cancelled_by_hub) =>
-        {
-            Ok(None)
-        }
         NoticeKind::Cancelled => Ok(Some(NoticeText {
             body: text(&format!("취소됨: {title}"), &format!("Cancelled: {title}")),
             title,
@@ -219,7 +219,7 @@ fn block_notice(
     late: bool,
 ) -> NoticeText {
     let reference = block.reference.as_ref();
-    let (headline, next) = words(block.kind, reference, Some(detail), goal_id);
+    let (headline, next, _) = words(block.kind, reference, Some(detail), goal_id);
     let headline = if late {
         text(
             &format!("아직 기다리고 있어요 - {headline}"),
@@ -240,13 +240,14 @@ fn block_notice(
     }
 }
 
-/// What stopped, then why and what the owner can do.
+/// What stopped, then why and what the owner can do, with the ids of the actions that text offers.
 fn words(
     kind: BlockKind,
     reference: Option<&BlockRef>,
     detail: Option<&str>,
     goal_id: &str,
-) -> (String, String) {
+) -> (String, String, &'static [OwnerAction]) {
+    use OwnerAction::{Answer, Approve, Cancel, Correct, MapHost, Resend, Resume, Retry};
     let waited_for = match reference {
         Some(BlockRef::Dependency(Dependency::Child(id) | Dependency::Event(id))) => {
             format!(" ({id})")
@@ -254,13 +255,14 @@ fn words(
         Some(BlockRef::ImpossibleWait { goal, .. }) => format!(" ({goal})"),
         _ => String::new(),
     };
-    let (headline, next) = match kind {
+    let (headline, next, offered) = match kind {
         BlockKind::OwnerPause => (
             text("일시 중지했어요", "Paused"),
             text(
                 "이어서 하려면 재개해 주세요. 그만두려면 취소해 주세요.",
                 "Resume it when you are ready, or cancel it.",
             ),
+            &[Resume, Cancel],
         ),
         BlockKind::CeilingPause => (
             text("한도에 닿아 멈췄어요", "Paused at a safety limit"),
@@ -268,10 +270,12 @@ fn words(
                 "계속하려면 재개해 주세요. 그만두려면 취소해 주세요.",
                 "Resume it to continue, or cancel it.",
             ),
+            &[Resume, Cancel],
         ),
         BlockKind::UnknownSend => (
             text("전달을 확인해 주세요", "Delivery uncertain"),
             uncertain_words(goal_id),
+            &[Resend, Cancel],
         ),
         BlockKind::OwnerDecision => match reference {
             Some(BlockRef::RemoteHostUnmapped) => (
@@ -283,6 +287,7 @@ fn words(
                     "원격 컴퓨터를 지정해 주시면 이어서 해요. 아니면 취소해 주세요.",
                     "Map the remote host so it can continue, or cancel it.",
                 ),
+                &[MapHost, Cancel],
             ),
             Some(BlockRef::NothingToSend) => (
                 text("다음 지시가 필요해요", "Nothing to send"),
@@ -290,6 +295,7 @@ fn words(
                     "무엇을 할지 고쳐서 알려 주세요. 아니면 취소해 주세요.",
                     "Send a correction saying what to do next, or cancel it.",
                 ),
+                &[Correct, Cancel],
             ),
             Some(BlockRef::InstructionTooLong) => (
                 text("지시가 너무 길어요", "The instruction is too long"),
@@ -297,6 +303,7 @@ fn words(
                     "더 짧게 고쳐서 보내 주세요. 아니면 취소해 주세요.",
                     "Send a shorter correction, or cancel it.",
                 ),
+                &[Correct, Cancel],
             ),
             Some(BlockRef::DependencyFailed(_)) => (
                 text(
@@ -307,6 +314,7 @@ fn words(
                     "그대로 진행하려면 승인해 주세요. 고칠 점이 있으면 알려 준 뒤 승인해 주세요. 아니면 취소해 주세요.",
                     "Approve to go on without it (to change something, send a correction first, then approve), or cancel it.",
                 ),
+                &[Approve, Correct, Cancel],
             ),
             Some(BlockRef::ImpossibleWait { .. }) => (
                 text("기다릴 수 없는 작업이에요", "It cannot wait for that goal"),
@@ -314,6 +322,7 @@ fn words(
                     "그대로 진행하려면 승인해 주세요. 고칠 점이 있으면 알려 준 뒤 승인해 주세요. 아니면 취소해 주세요.",
                     "Approve to go on without it (to change something, send a correction first, then approve), or cancel it.",
                 ),
+                &[Approve, Correct, Cancel],
             ),
             Some(BlockRef::ObservedEnded) => (
                 text("지켜보던 세션이 끝났어요", "The watched session ended"),
@@ -321,6 +330,7 @@ fn words(
                     "지금 결과를 확인하려면 승인해 주세요. 고칠 점이 있으면 알려 준 뒤 승인해 주세요. 아니면 취소해 주세요.",
                     "Approve to check what is there (to change something, send a correction first, then approve), or cancel it.",
                 ),
+                &[Approve, Correct, Cancel],
             ),
             Some(BlockRef::PublishApproval) => (
                 text("게시 승인이 필요해요", "Publishing needs your approval"),
@@ -328,6 +338,7 @@ fn words(
                     "준비된 수정으로 다시 실행하려면 승인해 주세요. 아니면 취소해 주세요.",
                     "Approve the rerun with the staged fix, or cancel it.",
                 ),
+                &[Approve, Cancel],
             ),
             Some(BlockRef::Code(_) | BlockRef::Request(_) | BlockRef::Dependency(_)) | None => (
                 text("승인이 필요해요", "It needs your decision"),
@@ -335,6 +346,7 @@ fn words(
                     "진행하려면 승인해 주세요. 고칠 점이 있으면 알려 준 뒤 승인해 주세요. 아니면 취소해 주세요.",
                     "Approve it to continue (to change something, send a correction first, then approve), or cancel it.",
                 ),
+                &[Approve, Correct, Cancel],
             ),
         },
         BlockKind::WorkerQuestion => (
@@ -350,6 +362,11 @@ fn words(
                     "Send your answer as a correction, or cancel it.",
                 )
             },
+            if reference.is_some() {
+                &[Answer, Cancel]
+            } else {
+                &[Correct, Cancel]
+            },
         ),
         BlockKind::LimitReached => (
             text("시도 한도에 닿았어요", "The turn limit is used up"),
@@ -357,6 +374,7 @@ fn words(
                 "더 시도하려면 재시도해 주세요. 고칠 점이 있으면 알려 준 뒤 재시도해 주세요. 아니면 취소해 주세요.",
                 "Retry to give it more turns (to change something, send a correction first, then retry), or cancel it.",
             ),
+            &[Retry, Correct, Cancel],
         ),
         BlockKind::GrantMissing => (
             text("권한이 필요해요", "A permission is missing"),
@@ -364,6 +382,7 @@ fn words(
                 "권한을 준 뒤 승인하거나 재시도해 주세요. 아니면 취소해 주세요.",
                 "Grant it, then approve or retry, or cancel it.",
             ),
+            &[Approve, Retry, Cancel],
         ),
         BlockKind::RunFailed => (
             text("실행에 실패했어요", "The run failed"),
@@ -371,6 +390,7 @@ fn words(
                 "재시도해 주세요. 고칠 점이 있으면 알려 준 뒤 재시도해 주세요. 아니면 취소해 주세요.",
                 "Retry it (to change something, send a correction first, then retry), or cancel it.",
             ),
+            &[Retry, Correct, Cancel],
         ),
         BlockKind::SetupMissing => (
             text("설정이 필요해요", "Setup is missing"),
@@ -378,6 +398,7 @@ fn words(
                 "설정을 갖춘 뒤 재시도해 주세요. 고칠 점이 있으면 알려 준 뒤 재시도해 주세요. 아니면 취소해 주세요.",
                 "Fix the setup and retry (to change something, send a correction first, then retry), or cancel it.",
             ),
+            &[Retry, Correct, Cancel],
         ),
         BlockKind::HostUnreachable => (
             text(
@@ -388,6 +409,7 @@ fn words(
                 "연결되면 이어서 해요. 고칠 점을 알려 주거나 취소할 수도 있어요.",
                 "It continues once the computer is back; you can correct or cancel it.",
             ),
+            &[Correct, Cancel],
         ),
         BlockKind::ChildGoal => (
             text("하위 작업을 기다려요", "Waiting for a part of the work"),
@@ -395,6 +417,7 @@ fn words(
                 "끝나면 이어서 해요. 고칠 점을 알려 주거나 취소할 수도 있어요.",
                 "It continues when that finishes; you can correct or cancel it.",
             ),
+            &[Correct, Cancel],
         ),
         BlockKind::ExternalEvent => (
             text("외부 이벤트를 기다려요", "Waiting for an outside event"),
@@ -402,6 +425,7 @@ fn words(
                 "이벤트가 오면 이어서 해요. 고칠 점을 알려 주거나 취소할 수도 있어요.",
                 "It continues when the event arrives; you can correct or cancel it.",
             ),
+            &[Correct, Cancel],
         ),
         BlockKind::Capacity => (
             text("실행할 자리를 기다려요", "Waiting for room to run"),
@@ -409,6 +433,7 @@ fn words(
                 "자리가 나면 이어서 해요. 고칠 점을 알려 주거나 취소할 수도 있어요.",
                 "It continues when there is room; you can correct or cancel it.",
             ),
+            &[Correct, Cancel],
         ),
         BlockKind::CheckerUnavailable => (
             text(
@@ -419,6 +444,7 @@ fn words(
                 "확인은 계속 다시 시도해요. 재시도, 수정, 취소할 수 있어요.",
                 "The check keeps retrying; you can retry it now, correct or cancel it.",
             ),
+            &[Retry, Correct, Cancel],
         ),
         BlockKind::ObjectionWindow => (
             text("곧 완료로 처리해요", "About to finish"),
@@ -426,13 +452,14 @@ fn words(
                 "고칠 점이 있으면 지금 알려 주세요. 그만두려면 취소해 주세요.",
                 "Send a correction now if something is wrong, or cancel it.",
             ),
+            &[Correct, Cancel],
         ),
     };
     let next = match detail.map(str::trim).filter(|detail| !detail.is_empty()) {
         Some(detail) => format!("{}\n{next}", plain_reason(detail)),
         None => next,
     };
-    (format!("{headline}{waited_for}"), next)
+    (format!("{headline}{waited_for}"), next, offered)
 }
 
 fn safe_title(title: String, goal_id: &str) -> String {
@@ -455,7 +482,7 @@ pub(super) fn without_secrets(body: &str) -> String {
 mod tests {
     use super::*;
     use crate::locale::OwnerLocale;
-    use ferryx_hub_work::owner_actions;
+    use ferryx_hub_work::{owner_actions, ImpossibleWait, RequestId};
 
     #[test]
     fn a_block_a_correction_cannot_release_says_what_releases_it_after_one() {
@@ -490,7 +517,7 @@ mod tests {
     }
 
     #[test]
-    fn every_block_has_words_and_an_owner_block_names_a_release_in_both_languages() {
+    fn every_block_has_words_in_both_languages() {
         use BlockKind::*;
         let kinds = [
             OwnerPause,
@@ -533,15 +560,64 @@ mod tests {
                     assert!(told.body.lines().count() >= 2, "{kind:?}");
                     if kind.releaser() == Releaser::Owner {
                         assert_eq!(told.salience, Salience::Action, "{kind:?}");
-                        assert!(
-                            owner_actions(kind, None)
-                                .iter()
-                                .any(|action| action.as_str() != "cancel"),
-                            "{kind:?}"
-                        );
                     }
                 }
             });
+        }
+    }
+
+    #[test]
+    fn each_text_offers_the_actions_its_block_takes() {
+        use BlockKind::*;
+        use OwnerAction::{Answer, Approve, Cancel, Correct, MapHost, Resend, Resume, Retry};
+        let request = BlockRef::Request(RequestId {
+            revision: 1,
+            ordinal: 1,
+        });
+        let child = Dependency::Child("child".to_owned());
+        let impossible = BlockRef::ImpossibleWait {
+            why: ImpossibleWait::SelfWait,
+            goal: "goal".to_owned(),
+        };
+        let approve: &[OwnerAction] = &[Approve, Correct, Cancel];
+        let correct: &[OwnerAction] = &[Correct, Cancel];
+        let retry: &[OwnerAction] = &[Retry, Correct, Cancel];
+        let cases: Vec<(BlockKind, Option<BlockRef>, &[OwnerAction])> = vec![
+            (OwnerPause, None, &[Resume, Cancel]),
+            (CeilingPause, None, &[Resume, Cancel]),
+            // The text does not offer "delivered".
+            (UnknownSend, None, &[Resend, Cancel]),
+            (OwnerDecision, None, approve),
+            (OwnerDecision, Some(BlockRef::Code("CODE".to_owned())), approve),
+            (OwnerDecision, Some(BlockRef::RemoteHostUnmapped), &[MapHost, Cancel]),
+            (OwnerDecision, Some(BlockRef::NothingToSend), correct),
+            (OwnerDecision, Some(BlockRef::InstructionTooLong), correct),
+            (OwnerDecision, Some(BlockRef::DependencyFailed(None)), approve),
+            (OwnerDecision, Some(impossible), approve),
+            (OwnerDecision, Some(BlockRef::ObservedEnded), approve),
+            // Approving runs the staged fix; the text offers no correction.
+            (OwnerDecision, Some(BlockRef::PublishApproval), &[Approve, Cancel]),
+            (WorkerQuestion, Some(request), &[Answer, Cancel]),
+            (WorkerQuestion, None, correct),
+            (LimitReached, None, retry),
+            (GrantMissing, None, &[Approve, Retry, Cancel]),
+            (RunFailed, None, retry),
+            (SetupMissing, None, retry),
+            (HostUnreachable, None, correct),
+            (ChildGoal, Some(BlockRef::Dependency(child)), correct),
+            (ExternalEvent, None, correct),
+            (Capacity, None, correct),
+            (CheckerUnavailable, None, retry),
+            (ObjectionWindow, None, correct),
+        ];
+        for (kind, reference, expected) in cases {
+            let (_, _, offered) = words(kind, reference.as_ref(), None, "goal");
+            assert_eq!(offered, expected, "{kind:?} {reference:?}");
+            let taken = owner_actions(kind, reference.as_ref());
+            assert!(
+                offered.iter().all(|action| taken.contains(action)),
+                "{kind:?} {reference:?}: {offered:?} of {taken:?}"
+            );
         }
     }
 }

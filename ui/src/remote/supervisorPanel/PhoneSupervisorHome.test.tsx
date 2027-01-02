@@ -450,6 +450,19 @@ describe("PhoneSupervisorHome (v10 iOS-native redesign)", () => {
     expect(actions.setPaused).toHaveBeenLastCalledWith(false);
   });
 
+  it("lists only the stopped goals on the wide panel, with their stop line", () => {
+    const item = { runState: "paused" as const, origin: "owner" as const, doneMeans: [], detail: null, updatedAtMs: NOW };
+    const work = [
+      { ...item, goalId: "moving", title: "Moving goal" },
+      { ...item, goalId: "held", title: "Held goal", blocks: [{ kind: "owner_pause", releaser: "owner", sinceMs: NOW, actions: ["resume"] }] },
+    ];
+    render(<WidePanel state={{ kind: "ready", snapshot: { ...panelSnapshotFixture, work } }} now={NOW} actions={actionsMock()} />);
+
+    const rows = screen.getAllByTestId("work-row");
+    expect(rows).toHaveLength(1);
+    expect(within(rows[0]).getByTestId("stop-reason-line")).toHaveTextContent("you paused it");
+  });
+
   it("keeps the setup card in WidePanel when setupRequired is true even with chat configured", () => {
     render(
       <WidePanel

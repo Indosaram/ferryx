@@ -1523,6 +1523,7 @@ fn the_switch_governs_every_team_op_but_ask() {
         text: "go".into(),
         mode: SendMode::AfterTurn,
         expected_conversation_id: None,
+        receipt: false,
     });
     assert!(
         policy::authorize_agent_control_op(&device, &ask, false).is_ok(),
@@ -2964,6 +2965,7 @@ async fn a_scheduled_send_to_a_busy_pane_queues_and_types_nothing() {
             text: "run the tests".into(),
             mode: SendMode::AfterTurn,
             expected_conversation_id: None,
+            receipt: false,
         }),
     )
     .await
@@ -3101,6 +3103,7 @@ async fn a_withdrawn_sender_is_refused_at_drain(
                 text: "run the tests".into(),
                 mode: SendMode::AfterTurn,
                 expected_conversation_id: None,
+                receipt: false,
             },
             Some(device.id.clone()),
         )
@@ -6323,4 +6326,230 @@ async fn read_and_list_emit_turn_duration_ms_after_working_completion() {
             .await
             .unwrap()
     );
+}
+
+/// A hub that stopped after its instruction was typed, and a daemon whose turn store has since
+/// dropped that record: the daemon cannot say the id never arrived, so nothing is typed again.
+mod hub_turn_store_restart {
+    use std::sync::Arc;
+
+    use ferryx_agent_control::turn_result::TurnResultStore;
+    use ferryx_hub::agent_control::{AgentControl, AgentOp, Delivery, WorkerSend, LOCAL_HOST_ID};
+    use ferryx_hub::goals::contract::RequirementSpec;
+    use ferryx_hub::storage::WriteTx;
+    use ferryx_hub::supervisor::delivery::Revocations;
+    use ferryx_hub::supervisor::dispatcher::Dispatcher;
+    use ferryx_hub::supervisor::receipts::{SettleNotice, WorkerTransport};
+    use ferryx_hub::supervisor::run_queue::RunQueue;
+    use ferryx_hub::supervisor::{
+        provision_owner, AdmitRequest, BoundSession, ChannelProvider, ExecutionKind,
+        ExecutionTarget, SupervisorRuntime,
+    };
+    use ferryx_hub_work::store::{self, Context, NewGoal};
+    use ferryx_hub_work::BlockKind;
+    use tokio::sync::Notify;
+
+    use super::*;
+
+    const PANE: &str = "team-restart";
+    const INSTRUCTION: &str = "ship the restart check";
+    /// The records a daemon keeps (`MAX_RECORDS` of its turn result store).
+    const KEPT: u64 = 512;
+
+    fn turn_store(dir: &std::path::Path) -> TurnResultStore {
+        TurnResultStore::open(dir.join("turn-results.v1.json"))
+            .expect("turn store")
+    }
+
+    /// Types into the daemon's pane and never answers: the hub stops while it waits.
+    struct StopsAfterTyping {
+        gateway: Arc<RemoteGatewayState>,
+        typed: Notify,
+        request_id: std::sync::Mutex<Option<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl WorkerTransport for StopsAfterTyping {
+        async fn deliver(&self, send: &WorkerSend, _settled: SettleNotice) -> Delivery {
+            handle(
+                &self.gateway,
+                AgentControlOp::Send {
+                    session_id: send.session_id.clone(),
+                    text: send.text.clone(),
+                    request_id: Some(send.request_id.clone()),
+                    expected_conversation_id: None,
+                    receipt: true,
+                },
+            )
+            .await
+            .expect("typed");
+            *self.request_id.lock().expect("request id") = Some(send.request_id.clone());
+            self.typed.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    /// The hub's way to the daemon: `CloseRequest` is answered by the daemon itself.
+    struct Daemon(Arc<RemoteGatewayState>);
+
+    #[async_trait::async_trait]
+    impl AgentControl for Daemon {
+        async fn execute(
+            &self,
+            _host: Option<&str>,
+            op: AgentOp,
+        ) -> ferryx_hub::error::Result<serde_json::Value> {
+            let AgentOp::CloseRequest { request_id, age_ms } = op else {
+                return Ok(serde_json::json!({ "sessions": [{ "sessionId": PANE }] }));
+            };
+            handle(&self.0, AgentControlOp::CloseRequest { request_id, age_ms })
+                .await
+                .map_err(|error| ferryx_hub::error::HubError::Message(error.message))
+        }
+    }
+
+    fn dispatcher(
+        pool: &sqlx::SqlitePool,
+        gateway: &Arc<RemoteGatewayState>,
+        worker: &Arc<StopsAfterTyping>,
+    ) -> Dispatcher {
+        let runtime = SupervisorRuntime::of_test_thread();
+        Dispatcher::new(
+            pool.clone(),
+            Arc::clone(&runtime),
+            Arc::new(Daemon(Arc::clone(gateway))),
+            RunQueue::new(pool.clone(), runtime),
+            LOCAL_HOST_ID,
+        )
+        .with_pty_worker(Arc::clone(worker) as Arc<dyn WorkerTransport>)
+    }
+
+    /// One admitted goal whose owner chose the pane `PANE`.
+    async fn admitted(pool: &sqlx::SqlitePool) -> String {
+        let (identity, project, _) = provision_owner(
+            pool,
+            "owner",
+            "project",
+            "repo",
+            LOCAL_HOST_ID,
+            "/tmp/.git",
+        )
+        .await
+        .expect("owner");
+        let request = AdmitRequest {
+            supervisor_id: identity.supervisor_id,
+            owner_principal: "owner".to_owned(),
+            source_adapter: ChannelProvider::CLI,
+            source_message_id: "m1".to_owned(),
+            body: INSTRUCTION.to_owned(),
+            project_id: project.project_id,
+            channel_binding_id: None,
+            target: ExecutionTarget {
+                kind: ExecutionKind::Pty,
+                host_id: LOCAL_HOST_ID.to_owned(),
+            },
+            title: "title".to_owned(),
+            cwd: "/tmp".to_owned(),
+            instruction: INSTRUCTION.to_owned(),
+            requirements: vec![RequirementSpec {
+                id: "r1".to_owned(),
+                text: "it works".to_owned(),
+                verifier: "owner".to_owned(),
+            }],
+            mode: ferryx_hub::goals::types::GoalMode::Full,
+            turn_limit: 3,
+            operation_grant: Vec::new(),
+        };
+        let session = BoundSession {
+            host_id: LOCAL_HOST_ID.to_owned(),
+            session_id: PANE.to_owned(),
+        };
+        let goal_id = uuid::Uuid::new_v4();
+        let new = NewGoal {
+            request: &request,
+            goal_id,
+            source_message_id: "m1",
+            done_signals: "[]",
+            session: Some(&session),
+            observed: false,
+            blocks: Vec::new(),
+        };
+        let revocations = Revocations::default();
+        let context = Context {
+            revocations: &revocations,
+            now_ms: 1,
+            delivery: None,
+        };
+        let mut tx = pool.begin_write().await.expect("transaction");
+        store::admit_in(&mut tx, &context, &new)
+            .await
+            .expect("admitted");
+        tx.commit().await.expect("commit");
+        goal_id.to_string()
+    }
+
+    #[tokio::test]
+    async fn a_send_whose_record_was_dropped_is_unknown_after_a_restart_and_typed_once() {
+        let (backend, gateway, dir) = team_pane(PANE);
+        gateway.agent_events.publish(reading(
+            PANE,
+            AgentControlState::Working,
+            AgentStateSource::Provider,
+        ));
+        let pool = ferryx_hub::storage::memory().await.expect("hub database");
+        let goal = admitted(&pool).await;
+        let worker = Arc::new(StopsAfterTyping {
+            gateway: Arc::clone(&gateway),
+            typed: Notify::new(),
+            request_id: Default::default(),
+        });
+
+        // The hub stops: its dispatch is dropped before it can record what became of it.
+        let hub = dispatcher(&pool, &gateway, &worker);
+        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            tokio::select! {
+                results = hub.drain() => panic!("the send was not held: {results:?}"),
+                () = worker.typed.notified() => {}
+            }
+        })
+        .await
+        .expect("the instruction was typed");
+        drop(hub);
+        let request_id = worker
+            .request_id
+            .lock()
+            .expect("request id")
+            .clone()
+            .expect("a request id");
+
+        // Later messages push the record out of the daemon's store.
+        let mut turns = turn_store(dir.path());
+        let typed = turns.get(&request_id).expect("recorded").clone();
+        for index in 1..=KEPT {
+            let mut later = typed.clone();
+            later.request_id = format!("later-{index}");
+            later.typed = None;
+            later.created_at_ms = typed.created_at_ms + index;
+            turns.record(later).expect("recorded");
+        }
+        assert!(turn_store(dir.path()).get(&request_id).is_none());
+
+        let restarted = dispatcher(&pool, &gateway, &worker);
+        restarted.sweep().await;
+        restarted.sweep().await;
+        restarted.drain().await;
+
+        let mut conn = pool.acquire().await.expect("connection");
+        let work = store::load(&mut conn, &goal).await.expect("goal");
+        assert!(work.has_block(BlockKind::UnknownSend), "{:?}", work.blocks);
+        let notices: i64 = sqlx::query_scalar("SELECT count(*) FROM work_outbox WHERE goal_id = ?")
+            .bind(&goal)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("notices");
+        assert_eq!(notices, 1);
+        let writes = backend.writes.lock().expect("writes").concat();
+        let typed = String::from_utf8_lossy(&writes);
+        assert_eq!(typed.matches(INSTRUCTION).count(), 1, "{typed:?}");
+    }
 }

@@ -9,8 +9,8 @@ mod send;
 use crate::effect::{Change, DispatchMark, Effect};
 use crate::limits;
 use crate::model::{
-    Attempt, Block, BlockKind, BlockRef, Command, DispatchEnd, DispatchState, Notice, NoticeKind,
-    Phase, Refusal, Releaser, RequestId, TextSource, Work,
+    Attempt, Block, BlockKind, BlockRef, CancelCause, Command, DispatchEnd, DispatchState, Notice,
+    NoticeKind, Phase, Refusal, Releaser, RequestId, TextSource, Work,
 };
 use crate::project::project_lane;
 
@@ -117,11 +117,12 @@ pub fn decide(work: &Work, command: &Command, now: i64) -> Result<Change, Refusa
         } => owner::resolve_send(&mut tx, *revision, *resolution)?,
         Command::Cancel {
             revision,
+            cause,
             cancelled_with,
-        } => owner::cancel(&mut tx, *revision, cancelled_with)?,
+        } => owner::cancel(&mut tx, *revision, *cause, cancelled_with)?,
     }
     if !tx.effects.is_empty() {
-        tx.settle(work, matches!(command, Command::Correct { .. }));
+        tx.settle(work, command);
     }
     Ok(Change {
         effects: tx.effects,
@@ -369,7 +370,8 @@ impl Tx {
     }
 
     /// The rules that hold after every commit.
-    fn settle(&mut self, before: &Work, corrected: bool) {
+    fn settle(&mut self, before: &Work, command: &Command) {
+        let corrected = matches!(command, Command::Correct { .. });
         if self.work.phase == Phase::Queued {
             if self.work.is_observed() {
                 self.emit(Effect::Unbind);
@@ -428,7 +430,17 @@ impl Tx {
         }
         match self.work.phase {
             Phase::Done => self.notify("done", NoticeKind::Done),
-            Phase::Cancelled => self.notify("cancelled", NoticeKind::Cancelled),
+            Phase::Cancelled => {
+                if matches!(
+                    command,
+                    Command::Cancel {
+                        cause: CancelCause::Owner,
+                        ..
+                    }
+                ) {
+                    self.notify("cancelled", NoticeKind::Cancelled);
+                }
+            }
             Phase::Queued | Phase::Sending | Phase::Running | Phase::Checking => {}
         }
     }

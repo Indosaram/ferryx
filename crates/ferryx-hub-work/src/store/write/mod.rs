@@ -78,6 +78,15 @@ pub(super) async fn effect(
             goal_column(conn, goal, "retry_not_before_ms = ?", *not_before).await?;
         }
         Effect::Evidence(evidence) => evidence_of(conn, goal, evidence).await?,
+        Effect::CancelCause(cause) => {
+            goal_column(
+                conn,
+                goal,
+                "cancel_cause = ?",
+                codec::cancel_cause_name(*cause).to_owned(),
+            )
+            .await?;
+        }
         Effect::CreateDispatch { request, compose } => {
             create_dispatch(conn, goal, *request, compose, &at).await?;
         }

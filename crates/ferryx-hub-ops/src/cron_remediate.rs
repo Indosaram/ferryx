@@ -3047,6 +3047,7 @@ async fn cancel_recovered(
         rt,
         &goal,
         revision,
+        crate::supervisor::request::CancelCause::CronRecovered,
         &detail,
         crate::sessions::live::installed().as_ref(),
     )

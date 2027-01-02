@@ -552,6 +552,7 @@ fn a_handover_that_fails_midway_leaves_every_pane_record_for_the_successor() {
                 text: "after this turn".into(),
                 mode: SendMode::AfterTurn,
                 expected_conversation_id: None,
+                receipt: false,
             },
             None,
             0,

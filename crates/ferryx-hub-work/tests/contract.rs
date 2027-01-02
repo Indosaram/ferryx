@@ -153,6 +153,7 @@ fn resolve(w: &Work, resolution: SendResolution) -> Command {
 fn cancel(w: &Work) -> Command {
     Command::Cancel {
         revision: w.revision,
+        cause: ferryx_hub_work::CancelCause::Owner,
         cancelled_with: Vec::new(),
     }
 }
@@ -813,6 +814,7 @@ fn cancel_closes_dispatches_and_waits_and_tells_the_parent_only_when_it_stays() 
         &w,
         Command::Cancel {
             revision: w.revision,
+            cause: ferryx_hub_work::CancelCause::Owner,
             cancelled_with: vec!["plan".to_owned()],
         },
     );
@@ -1168,6 +1170,7 @@ fn s9_an_ended_goal_is_announced_to_whoever_waits() {
             &w,
             Command::Cancel {
                 revision: w.revision,
+                cause: ferryx_hub_work::CancelCause::Owner,
                 cancelled_with: if parent_cancelling {
                     vec!["plan".to_owned()]
                 } else {
@@ -1308,6 +1311,7 @@ fn m2_cancelling_a_plan_tells_none_of_the_goals_cancelled_with_it() {
             work,
             Command::Cancel {
                 revision: work.revision,
+                cause: ferryx_hub_work::CancelCause::Owner,
                 cancelled_with,
             },
         );

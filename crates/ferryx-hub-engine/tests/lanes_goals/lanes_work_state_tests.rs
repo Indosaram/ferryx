@@ -443,7 +443,6 @@ async fn a_lane_at_its_ceiling_is_paused_once_and_goes_on_in_its_phase() {
         1
     );
     assert_eq!(rig.count("SELECT COUNT(*) FROM work_outbox").await, 1);
-    assert_eq!(rig.count("SELECT COUNT(*) FROM lane_pauses").await, 0);
 
     assert!(
         pause::resume(&rig.pool, &SupervisorRuntime::of_test_thread(), &lane)
@@ -617,16 +616,9 @@ async fn a_lane_that_failed_before_the_conversion_follows_its_goal() {
 }
 
 #[tokio::test]
-async fn a_goals_lane_takes_no_legacy_transition_and_no_stale_pause_row() {
+async fn a_goals_lane_takes_no_legacy_transition() {
     let rig = Rig::new(Backend::Claude, AgentState::Idle).await;
     let (_, lane) = rig.running().await;
-    sqlx::query(
-        "INSERT INTO lane_pauses(lane_key, paused_at, paused_by) VALUES(?, 'then', 'session:lead')",
-    )
-    .bind(&lane)
-    .execute(&rig.pool)
-    .await
-    .unwrap();
 
     let refused = transition(&rig.pool, &lane, LaneStatus::Failed, Some("legacy")).await;
 
@@ -725,7 +717,7 @@ async fn a_database_held_at_its_ceiling_passes_its_check_after_the_upgrade() {
     let (goal, lane) = (old_states::goal_id(0), old_states::lane_key(0));
     let rig = Rig::on(pool, Backend::Claude, AgentState::Idle);
     assert_eq!(
-        rig.count("SELECT COUNT(*) FROM lane_pauses WHERE resumed_at IS NULL")
+        rig.count("SELECT COUNT(*) FROM sqlite_master WHERE name = 'lane_pauses'")
             .await,
         0
     );
@@ -734,15 +726,6 @@ async fn a_database_held_at_its_ceiling_passes_its_check_after_the_upgrade() {
 
     let work = rig.work(&goal).await;
     assert!(!work.has_pause(), "{:?}", work.blocks);
-    assert!(!session_held(&rig.pool, &SessionRef::new("h", "ses"))
-        .await
-        .unwrap());
-    // A row some later path leaves behind says nothing about a goal's lane either.
-    sqlx::query("UPDATE lane_pauses SET resumed_at = NULL WHERE lane_key = ?")
-        .bind(&lane)
-        .execute(&rig.pool)
-        .await
-        .unwrap();
     assert!(!session_held(&rig.pool, &SessionRef::new("h", "ses"))
         .await
         .unwrap());

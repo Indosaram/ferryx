@@ -818,6 +818,7 @@ impl<R: Runtime> McpBackend for TauriMcpBackend<R> {
                             text,
                             mode,
                             expected_conversation_id,
+                            receipt: false,
                         },
                     );
                     let resp = daemon

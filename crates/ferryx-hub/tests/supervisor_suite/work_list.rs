@@ -74,18 +74,10 @@ async fn owner_goal(
     )
 }
 
-async fn cancel(pool: &sqlx::SqlitePool, (goal_id, revision, state): &(String, i64, RunState)) {
-    transition_goal(
-        pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        goal_id,
-        *revision,
-        *state,
-        RunState::Cancelled,
-        Some("owner cancelled"),
-    )
-    .await
-    .unwrap();
+async fn cancel(pool: &sqlx::SqlitePool, (goal_id, ..): &(String, i64, RunState)) {
+    transition_goal(pool, goal_id, RunState::Cancelled, Some("owner cancelled"))
+        .await
+        .unwrap();
 }
 
 #[tokio::test]

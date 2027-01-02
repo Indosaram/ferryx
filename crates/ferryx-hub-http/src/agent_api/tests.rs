@@ -227,6 +227,7 @@ async fn creating_a_lane_without_an_owner_returns_conflict_and_writes_nothing() 
 async fn lane_actions_drive_the_lane_and_record_an_event() {
     let pool = crate::storage::memory().await.unwrap();
     lane(&pool, "a", "working", "").await;
+    lane(&pool, "b", "working", "").await;
     let app = router_with(pool.clone(), None);
     let (status, _) = call(&app, "POST", "/lanes/a/action", r#"{"action":"pause"}"#).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -245,29 +246,36 @@ async fn lane_actions_drive_the_lane_and_record_an_event() {
     let (status, body) = call(&app, "POST", "/lanes/a/action", r#"{"action":"close"}"#).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert!(body["error"].is_string());
+    // Nothing drives a lane without a goal, so it is never moved back to work.
+    let refused = |body: &serde_json::Value| {
+        let error = body["error"].as_str().unwrap();
+        assert!(error.starts_with("LEGACY_LANE_HISTORICAL:"), "{error}");
+    };
+    for action in ["send", "reopen"] {
+        let request = format!(r#"{{"action":"{action}"}}"#);
+        let (status, body) = call(&app, "POST", "/lanes/a/action", &request).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{action}");
+        refused(&body);
+    }
     let (status, body) = call(
         &app,
         "POST",
-        "/lanes/a/action",
-        r#"{"action":"send","text":"go on"}"#,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["lane"]["status"], "working");
-    let (status, body) = call(
-        &app,
-        "POST",
-        "/lanes/a/action",
+        "/lanes/b/action",
         r#"{"action":"close","force":true,"note":"shipped"}"#,
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["lane"]["status"], "closed");
-    let (status, body) = call(&app, "POST", "/lanes/a/action", r#"{"action":"reopen"}"#).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["lane"]["status"], "working");
+    let (status, body) = call(&app, "POST", "/lanes/b/action", r#"{"action":"reopen"}"#).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    refused(&body);
+    let statuses: Vec<String> = sqlx::query_scalar("SELECT status FROM lanes ORDER BY key")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(statuses, ["blocked", "closed"]);
     let events: Vec<(String, String)> =
-        sqlx::query_as("SELECT kind, body FROM lane_events WHERE lane_key = 'a' ORDER BY id")
+        sqlx::query_as("SELECT kind, body FROM lane_events ORDER BY id")
             .fetch_all(&pool)
             .await
             .unwrap();
@@ -275,13 +283,11 @@ async fn lane_actions_drive_the_lane_and_record_an_event() {
         events,
         vec![
             ("blocked".into(), "wrong file".into()),
-            ("lane_action".into(), "go on".into()),
             ("lane_action".into(), "shipped".into()),
-            ("lane_action".into(), "reopen".into()),
         ]
     );
     let reason: String = sqlx::query_scalar(
-        "SELECT reason FROM lane_history WHERE lane_key = 'a' AND to_status = 'closed'",
+        "SELECT reason FROM lane_history WHERE lane_key = 'b' AND to_status = 'closed'",
     )
     .fetch_one(&pool)
     .await

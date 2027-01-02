@@ -342,7 +342,8 @@ async fn cancelling_a_parent_cancels_its_parts() {
         .await
         .unwrap()
         .unwrap();
-    cancel_goal(&pool, &rt, &goal, goal.revision, "owner cancelled", None)
+    let by = ferryx_hub_work::CancelCause::Owner;
+    cancel_goal(&pool, &rt, &goal, goal.revision, by, "owner cancelled", None)
         .await
         .unwrap();
     assert_eq!(state(&pool, &goal.goal_id).await, RunState::Cancelled);

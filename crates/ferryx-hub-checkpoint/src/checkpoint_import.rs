@@ -1234,6 +1234,7 @@ mod tests {
         build_archive, export, read_archive, ExportRequest,
         CHECKPOINT_PROVIDER_ROLLBACK_UNSUPPORTED, CHECKPOINT_TOO_LARGE, SUPERVISOR_MEMORY_AGENT,
     };
+    use ferryx_hub_work::store::apply;
 
     const SUP: &str = "aaaaaaaa-0000-4000-8000-000000000001";
     const OTHER_SUP: &str = "bbbbbbbb-0000-4000-8000-000000000002";
@@ -3222,44 +3223,199 @@ mod tests {
         fs::remove_dir_all(&fx.root).unwrap();
     }
 
-    #[tokio::test]
-    async fn a_version_1_manifest_without_schema_version_still_imports() {
-        let fx = fixture("v1-import", &[("lane-a", G1, "local")], false).await;
-        let files = read_archive(&fs::read(&fx.archive).unwrap()).unwrap();
-        let mut raw: serde_json::Map<String, serde_json::Value> =
-            serde_json::from_slice(&files[ARCHIVE_MANIFEST]).unwrap();
-        raw.insert("format_version".to_owned(), serde_json::json!(1));
-        raw.remove("schema_version");
-        let manifest_bytes = serde_json::to_vec(&raw).unwrap();
-        let mut entries: Vec<(&str, &[u8])> = vec![(ARCHIVE_MANIFEST, manifest_bytes.as_slice())];
-        for (name, data) in &files {
-            if name != ARCHIVE_MANIFEST {
-                entries.push((name.as_str(), data.as_slice()));
-            }
-        }
-        let v1_archive = fx.root.join("v1.tar.zst");
-        fs::write(&v1_archive, build_archive(&entries).unwrap()).unwrap();
+    /// The goal of the old hub that had already finished.
+    const G4: &str = "dddddddd-0000-4000-8000-000000000004";
 
-        let hub = fx.root.join("hub");
-        preflight(&v1_archive, &hub, ImportKind::Restore)
+    /// Machine-a's hub as a build without the work core leaves it: a ready goal, one its owner
+    /// paused, one waiting for the owner and a finished one.
+    async fn old_source_hub(dir: &Path) -> SqlitePool {
+        let pool = ferryx_hub_work::testkit::old_database(&dir.join(LIVE_DB))
             .await
-            .expect("v1 manifest passes preflight");
-        import(
-            &v1_archive,
+            .unwrap();
+        seed_identity(&pool, SUP).await;
+        exec(
+            &pool,
+            "INSERT INTO supervisor_projects(project_id, supervisor_id, name, repo_identity, created_at)
+             VALUES(?, ?, 'ferryx', 'github.com/o/ferryx', ?)",
+            &[PROJECT, SUP, NOW],
+        )
+        .await;
+        // (lane, lane status, goal, run state, held from, whether its instruction was sent)
+        for (lane, status, goal, run_state, held_from, sent) in [
+            ("lane-a", "working", G1, "ready", "", false),
+            ("lane-b", "working", G2, "paused", "ready", false),
+            ("lane-c", "working", G3, "awaiting_owner", "", true),
+            ("lane-d", "verified_done", G4, "completed", "", true),
+        ] {
+            // A settled attempt names its run, its session and when it was claimed.
+            let (state, run_id, session, claimed_at) = if sent {
+                ("settled", "old-run", "old-session", NOW)
+            } else {
+                ("ready", "", "", "")
+            };
+            let request = ferryx_hub_core::supervisor::dispatch_request_id(goal, 1, 1);
+            exec(
+                &pool,
+                "INSERT INTO lanes(key, title, lead_session_key, cwd, session_key, status, done_signals,
+                     last_activity_at, host_id)
+                 VALUES(?, 'Lane', 'lead', '/tmp', 'lead', ?, 'file a', ?, 'local')",
+                &[lane, status, NOW],
+            )
+            .await;
+            exec(
+                &pool,
+                "INSERT INTO lane_goal(lane_key, updated_at) VALUES(?, ?)",
+                &[lane, NOW],
+            )
+            .await;
+            exec(
+                &pool,
+                "INSERT INTO supervisor_goals(goal_id, supervisor_id, project_id, lane_key,
+                     owner_principal, run_state, held_from, created_at, updated_at)
+                 VALUES(?, ?, ?, ?, 'owner:u1', ?, nullif(?, ''), ?, ?)",
+                &[goal, SUP, PROJECT, lane, run_state, held_from, NOW, NOW],
+            )
+            .await;
+            exec(
+                &pool,
+                "INSERT INTO supervisor_execution_bindings(goal_id, kind, host_id, updated_at)
+                 VALUES(?, 'pty', 'local', ?)",
+                &[goal, NOW],
+            )
+            .await;
+            exec(
+                &pool,
+                "INSERT INTO supervisor_dispatches(goal_id, goal_revision, ordinal, request_id,
+                     generation, instruction, state, run_id, provider_session_id, claimed_at,
+                     created_at, updated_at)
+                 VALUES(?, 1, 1, ?, 1, 'continue', ?, nullif(?, ''), nullif(?, ''), nullif(?, ''),
+                     ?, ?)",
+                &[goal, &request, state, run_id, session, claimed_at, NOW, NOW],
+            )
+            .await;
+        }
+        pool
+    }
+
+    /// The archive the build before the work core wrote of `pool`: its database is copied by the
+    /// same steps as now, and its manifest is format 1 with no `schema_version`.
+    async fn format_1_archive(root: &Path, pool: &SqlitePool) -> PathBuf {
+        let current = root.join("current.tar.zst");
+        let request = ExportRequest::new(
+            root.join("source"),
+            "machine-a".to_owned(),
+            current.clone(),
+            default_private_writer(),
+        );
+        export(pool, &request).await.unwrap();
+        let mut files = read_archive(&fs::read(&current).unwrap()).unwrap();
+        let mut manifest: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_slice(&files[ARCHIVE_MANIFEST]).unwrap();
+        manifest.insert("format_version".to_owned(), serde_json::json!(1));
+        manifest.remove("schema_version");
+        files.insert(
+            ARCHIVE_MANIFEST.to_owned(),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        );
+        let entries: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(name, data)| (name.as_str(), data.as_slice()))
+            .collect();
+        let archive = root.join("format-1.tar.zst");
+        fs::write(&archive, build_archive(&entries).unwrap()).unwrap();
+        archive
+    }
+
+    /// A goal's phase, run state and the kinds of its open blocks.
+    async fn converted(pool: &SqlitePool, goal: &str) -> (String, String, Vec<String>) {
+        let (phase, run_state) =
+            sqlx::query_as("SELECT phase, run_state FROM supervisor_goals WHERE goal_id = ?")
+                .bind(goal)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        let blocks = sqlx::query_scalar(
+            "SELECT kind FROM work_blocks WHERE goal_id = ? AND closed_at_ms IS NULL",
+        )
+        .bind(goal)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        (phase, run_state, blocks)
+    }
+
+    fn goal_is(phase: &str, run_state: &str, blocks: &[&str]) -> (String, String, Vec<String>) {
+        let blocks = blocks.iter().map(|kind| (*kind).to_owned()).collect();
+        (phase.to_owned(), run_state.to_owned(), blocks)
+    }
+
+    #[tokio::test]
+    async fn an_archive_from_before_the_work_core_is_converted_and_its_goals_continue() {
+        let root = temp_root("pre-work-core");
+        fs::create_dir_all(root.join("source")).unwrap();
+        let old = old_source_hub(&root.join("source")).await;
+        let archive = format_1_archive(&root, &old).await;
+        crate::storage::close_fully(&old).await;
+
+        let hub = root.join("hub");
+        preflight(&archive, &hub, ImportKind::Restore)
+            .await
+            .unwrap();
+        let outcome = import(
+            &archive,
             &hub,
             "machine-a",
             &[],
-            options(&fx.root, &hub, 1_800_000_000),
+            options(&root, &hub, 1_800_000_000),
         )
         .await
-        .expect("v1 manifest imports");
+        .unwrap();
+        assert_eq!(outcome.supervisor_id.as_deref(), Some(SUP));
+        assert!(outcome.unmapped_hosts.is_empty());
         let pool = open_target(&hub).await;
+
+        assert_eq!(converted(&pool, G1).await, goal_is("queued", "ready", &[]));
         assert_eq!(
-            hub_rows(&pool).await,
-            (vec![SUP.to_owned()], vec![G1.to_owned()])
+            converted(&pool, G2).await,
+            goal_is("queued", "paused", &["owner_pause"])
         );
+        assert_eq!(
+            converted(&pool, G3).await,
+            goal_is("checking", "awaiting_owner", &["owner_decision"])
+        );
+        assert_eq!(converted(&pool, G4).await, goal_is("done", "completed", &[]));
+
+        let revocations = Revocations::default();
+        let context = Context {
+            revocations: &revocations,
+            now_ms: 1_800_000_100_000,
+            delivery: None,
+        };
+        let revision: i64 =
+            sqlx::query_scalar("SELECT revision FROM supervisor_goals WHERE goal_id = ?")
+                .bind(G2)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let resume = WorkCommand::Resume {
+            revision: u64::try_from(revision).unwrap(),
+        };
+        apply(&pool, &context, G2, resume).await.unwrap();
+        assert_eq!(converted(&pool, G2).await, goal_is("queued", "ready", &[]));
+        for (goal, run_id) in [(G1, "run-a"), (G2, "run-b")] {
+            let claim = WorkCommand::Claim {
+                run_id: run_id.to_owned(),
+                harness_id: "harness".to_owned(),
+                account_id: "account".to_owned(),
+            };
+            apply(&pool, &context, goal, claim).await.unwrap();
+            assert_eq!(
+                converted(&pool, goal).await,
+                goal_is("sending", "dispatching", &[])
+            );
+        }
         crate::storage::close_fully(&pool).await;
-        fs::remove_dir_all(&fx.root).unwrap();
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[tokio::test]

@@ -87,11 +87,6 @@ pub const SEND_REFUSED_RETRY: &str = "SEND_REFUSED_RETRY";
 /// The pre-write refusal of a pane a person (or a raw write) just touched. When the hub's own
 /// typing fence still passes for the request, the owner did not revoke it: the pane was busy.
 pub const BUSY_PANE_REFUSAL: &str = "CONTROL_CONFLICT";
-/// Least time between a busy-pane refusal and the claim of its resend (the store's rule).
-pub const REFUSED_RETRY_DELAY: Duration =
-    Duration::from_millis(ferryx_hub_work::limits::SEND_REFUSAL_BACKOFF_MS.unsigned_abs());
-/// Most refusals resent automatically; the next one holds the goal for the owner.
-pub const REFUSED_RETRY_LIMIT: u32 = ferryx_hub_work::limits::MAX_SEND_REFUSALS;
 pub const LANE_PAUSED: &str = "LANE_PAUSED";
 /// A store error after the claim and before the transmit; nothing was sent.
 pub const DISPATCH_FAILED: &str = "DISPATCH_FAILED";
@@ -1296,8 +1291,15 @@ impl Dispatcher {
             reference: None,
             detail: Some(detail.clone()),
         };
-        self.give_back(claimed, attempt, NotSentReason::Held, Some(then), detail)
-            .await
+        self.give_back(
+            claimed,
+            attempt,
+            NotSentReason::Held,
+            Some(then),
+            detail,
+            None,
+        )
+        .await
     }
 
     /// `NotSent`, then `then`. A claim the store no longer holds (a cancel or correction took
@@ -1309,6 +1311,7 @@ impl Dispatcher {
         reason: NotSentReason,
         then: Option<Command>,
         detail: String,
+        failure: Option<&'static str>,
     ) -> Result<DispatchResult, SupervisorError> {
         let request_id = claimed.request_id.as_str();
         match work_apply::not_sent(
@@ -1318,7 +1321,7 @@ impl Dispatcher {
             attempt,
             reason,
             then,
-            (detail == work_apply::CLAIM_EXPIRED).then_some(work_apply::CLAIM_EXPIRED),
+            failure,
         )
         .await
         {
@@ -1340,6 +1343,7 @@ impl Dispatcher {
         attempt: &Attempt,
     ) -> Result<Option<DispatchResult>, SupervisorError> {
         let request_id = claimed.request_id.as_str();
+        let mut failure = None;
         let why = if self
             .runtime
             .revocations()
@@ -1357,10 +1361,13 @@ impl Dispatcher {
             let mut tx = self.pool.begin_write().await?;
             let expired = work_apply::claim_expired(&mut tx, request_id).await?;
             match claim_moved(&mut tx, request_id).await {
-                Ok(_) if expired => Some((
-                    NotSentReason::LeaseLost,
-                    work_apply::CLAIM_EXPIRED.to_owned(),
-                )),
+                Ok(_) if expired => {
+                    failure = Some(work_apply::CLAIM_EXPIRED);
+                    Some((
+                        NotSentReason::LeaseLost,
+                        work_apply::CLAIM_EXPIRED.to_owned(),
+                    ))
+                }
                 Ok((_, _, None)) => {
                     let now = crate::storage::now_rfc3339();
                     pane::record_handed(&mut tx, &attempt.run_id, &now)
@@ -1377,7 +1384,7 @@ impl Dispatcher {
         let Some((reason, why)) = why else {
             return Ok(None);
         };
-        self.give_back(claimed, attempt, reason, None, why.clone())
+        self.give_back(claimed, attempt, reason, None, why.clone(), failure)
             .await?;
         Ok(Some(DispatchResult::Released {
             request_id: request_id.to_owned(),
@@ -1400,7 +1407,7 @@ impl Dispatcher {
         let then = (!work.has_pause()).then_some(Command::Pause {
             revision: work.revision,
         });
-        self.give_back(claimed, attempt, NotSentReason::Held, then, detail)
+        self.give_back(claimed, attempt, NotSentReason::Held, then, detail, None)
             .await
     }
 
@@ -1812,7 +1819,8 @@ impl Dispatcher {
                 if code == STALE_SUPERVISOR_FENCE || code == SUPERVISOR_NOT_HOLDER =>
             {
                 let why = code.to_string();
-                self.give_back(sent, attempt, NotSentReason::LeaseLost, None, why.clone())
+                let reason = NotSentReason::LeaseLost;
+                self.give_back(sent, attempt, reason, None, why.clone(), None)
                     .await?;
                 // Another machine holds the lease, so this hub stands down.
                 if code == STALE_SUPERVISOR_FENCE {
@@ -1830,7 +1838,8 @@ impl Dispatcher {
                     .is_err() =>
             {
                 let why = code.describe();
-                self.give_back(sent, attempt, NotSentReason::Revoked, None, why.clone())
+                let reason = NotSentReason::Revoked;
+                self.give_back(sent, attempt, reason, None, why.clone(), None)
                     .await?;
                 Ok(released("SUPERSEDED", &why))
             }
@@ -1867,7 +1876,9 @@ impl Dispatcher {
                     };
                     (NotSentReason::Held, Some(decision))
                 };
-                let held = self.give_back(sent, attempt, why, then, detail).await?;
+                let held = self
+                    .give_back(sent, attempt, why, then, detail, None)
+                    .await?;
                 Ok(match held {
                     DispatchResult::Held {
                         state: RunState::Ready,

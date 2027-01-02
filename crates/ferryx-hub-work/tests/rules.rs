@@ -64,6 +64,7 @@ fn wait_on(id: &str) -> Command {
 async fn cancel(db: &Db, goal: &str) -> store::Applied {
     let command = Command::Cancel {
         revision: db.load(goal).await.revision,
+        cause: ferryx_hub_work::CancelCause::Owner,
         cancelled_with: Vec::new(),
     };
     db.apply(goal, command).await.expect("cancel")
@@ -119,6 +120,7 @@ async fn a_goal_many_wait_for_ends_all_or_nothing_at_every_write() {
         } else {
             Command::Cancel {
                 revision: db.load(&awaited).await.revision,
+                cause: ferryx_hub_work::CancelCause::Owner,
                 cancelled_with: Vec::new(),
             }
         };

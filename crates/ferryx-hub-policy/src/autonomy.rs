@@ -392,9 +392,17 @@ impl ActionLoop {
                         tracing::warn!(%error, "owner alert sweep failed");
                     }
                     let now = Utc::now();
-                    let pending = !unseen_inbox(&self.pool, now).await.unwrap_or_default().is_empty()
+                    // A failed query counts as nothing pending; the next sweep asks again.
+                    let pending = !unseen_inbox(&self.pool, now)
+                        .await
+                        .inspect_err(|error| tracing::warn!(%error, "unseen inbox query failed"))
+                        .unwrap_or_default()
+                        .is_empty()
                         || unanswered_due(&self.pool, &self.lead_session_key, now)
                             .await
+                            .inspect_err(|error| {
+                                tracing::warn!(%error, "unanswered outcome query failed");
+                            })
                             .unwrap_or_default();
                     if pending && deadline.is_none() {
                         deadline = Some(tokio::time::Instant::now() + self.coalesce_window);

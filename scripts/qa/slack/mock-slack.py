@@ -3,18 +3,19 @@
 POST /api/apps.connections.open -> ws url; WS /ws speaks Socket Mode (hello, envelopes, acks);
 POST /api/chat.postMessage, chat.update, and chat.postEphemeral are recorded;
 POST /inject {payload, type} pushes one envelope."""
-import asyncio, json, sys, uuid
+import asyncio, itertools, json, sys, uuid
 from aiohttp import web
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 9801
 LOG = open(sys.argv[2] if len(sys.argv) > 2 else "/tmp/mock-slack.jsonl", "a", buffering=1)
 sockets, acks = set(), []
+posted = itertools.count(1)
 def log(kind, **kw): LOG.write(json.dumps({"kind": kind, **kw}) + "\n")
 async def open_conn(req):
     log("connections.open", auth=req.headers.get("Authorization", "")[:12])
     return web.json_response({"ok": True, "url": f"ws://127.0.0.1:{PORT}/ws"})
 async def post_message(req):
     body = await req.json(); log("chat.postMessage", auth=req.headers.get("Authorization", "")[:12], body=body)
-    return web.json_response({"ok": True, "channel": body.get("channel"), "ts": "1.0"})
+    return web.json_response({"ok": True, "channel": body.get("channel"), "ts": f"1.{next(posted)}"})
 async def update_message(req):
     body = await req.json(); log("chat.update", auth=req.headers.get("Authorization", "")[:12], body=body)
     return web.json_response({"ok": True, "channel": body.get("channel"), "ts": body.get("ts", "1.0")})

@@ -248,21 +248,19 @@ pub async fn supervisor_degraded(pool: &SqlitePool) -> bool {
     }
 }
 
-/// `GOAL_LAUNCH_FAILED` while any goal is degraded with a launch failure detail (every
-/// `LAUNCH_FAILED` prefix the dispatcher writes), retried or not: work the owner asked for is
-/// not running. Other degraded goals (a failed verifier) and held or finished goals are not
-/// counted. The message names the count and the oldest failure's detail.
+/// `GOAL_LAUNCH_FAILED` while any goal is degraded with an open `setup_missing` block, retried or
+/// not: work the owner asked for is not running. Other degraded goals (an unreachable host) and
+/// held or finished goals are not counted. The message names the count and the oldest failure's
+/// detail.
 pub async fn goal_launch_fault(pool: &SqlitePool) -> Result<Option<SetupFault>, SupervisorError> {
-    let prefix = super::dispatcher::LAUNCH_FAILED;
-    let (count, first): (i64, Option<String>) = sqlx::query_as(
-        "SELECT COUNT(*),
-                (SELECT state_detail FROM supervisor_goals
-                  WHERE run_state = 'degraded' AND substr(state_detail, 1, length(?1)) = ?1
-                  ORDER BY updated_at, goal_id LIMIT 1)
-           FROM supervisor_goals
-          WHERE run_state = 'degraded' AND substr(state_detail, 1, length(?1)) = ?1",
-    )
-    .bind(prefix)
+    const FAILED: &str = "FROM supervisor_goals g
+          WHERE g.run_state = 'degraded' AND EXISTS(SELECT 1 FROM work_blocks b
+                 WHERE b.goal_id = g.goal_id
+                   AND b.kind = 'setup_missing' AND b.closed_at_ms IS NULL)";
+    let (count, first): (i64, Option<String>) = sqlx::query_as(&format!(
+        "SELECT COUNT(*), (SELECT g.state_detail {FAILED} ORDER BY g.updated_at, g.goal_id LIMIT 1)
+           {FAILED}"
+    ))
     .fetch_one(pool)
     .await?;
     Ok((count > 0).then(|| SetupFault {

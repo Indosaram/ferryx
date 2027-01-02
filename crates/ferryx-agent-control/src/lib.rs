@@ -454,6 +454,7 @@ pub fn parse_agents_command(args: &[String]) -> Result<ParsedAgentsCommand, Usag
                 text,
                 mode,
                 expected_conversation_id,
+                receipt: false,
             })
         }
         "answer" => {
@@ -1633,6 +1634,7 @@ mod tests {
                 text: "follow up".into(),
                 mode: SendMode::AfterTurn,
                 expected_conversation_id: Some("conv-A".into()),
+                receipt: false,
             })
         );
         let queued_at = parse_agents_cli(&argv(&[
@@ -1653,6 +1655,7 @@ mod tests {
             AgentControlOp::ScheduledSend(ScheduledSendPayload {
                 mode: SendMode::AtMs(1_700_000_000_000),
                 ..
+                receipt: false,
             })
         ));
         assert!(

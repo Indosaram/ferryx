@@ -316,18 +316,9 @@ async fn a_pane_bound_to_an_open_goal_is_not_bound_twice() {
         matches!(replay, SubmitOutcome::Admitted(work) if work.duplicate && work.receipt.goal_id == first)
     );
     // Once the first goal is cancelled the pane is free again.
-    let goal = goal_of(&pool, &first).await.unwrap().unwrap();
-    transition_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &first,
-        goal.revision,
-        goal.run_state,
-        RunState::Cancelled,
-        Some("owner cancel"),
-    )
-    .await
-    .unwrap();
+    transition_goal(&pool, &first, RunState::Cancelled, Some("owner cancel"))
+        .await
+        .unwrap();
     let (second, _) = admit(&pool, "m-3", pane_choice(PANE)).await;
     assert_ne!(second, first);
 }
@@ -376,17 +367,9 @@ async fn a_pane_is_released_when_its_goal_completes() {
     )
     .await
     .unwrap();
-    transition_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &first,
-        goal.revision,
-        RunState::Dispatching,
-        RunState::Running,
-        None,
-    )
-    .await
-    .unwrap();
+    transition_goal(&pool, &first, RunState::Running, None)
+        .await
+        .unwrap();
     // While the goal runs (and while it is verified) the pane stays bound to it.
     let refused = submit_work(
         &pool,
@@ -410,18 +393,9 @@ async fn a_pane_is_released_when_its_goal_completes() {
     )
     .await
     .unwrap();
-    let goal = goal_of(&pool, &first).await.unwrap().unwrap();
-    transition_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &first,
-        goal.revision,
-        goal.run_state,
-        RunState::Verifying,
-        None,
-    )
-    .await
-    .unwrap();
+    transition_goal(&pool, &first, RunState::Verifying, None)
+        .await
+        .unwrap();
     let refused = submit_work(
         &pool,
         &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
@@ -431,17 +405,9 @@ async fn a_pane_is_released_when_its_goal_completes() {
     .await
     .unwrap_err();
     assert_eq!(refused.code(), SESSION_ALREADY_BOUND, "{refused}");
-    transition_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &first,
-        goal.revision,
-        RunState::Verifying,
-        RunState::Completed,
-        Some("verified"),
-    )
-    .await
-    .unwrap();
+    transition_goal(&pool, &first, RunState::Completed, Some("verified"))
+        .await
+        .unwrap();
     let (second, _) = admit(&pool, "m-4", pane_choice(PANE)).await;
     assert_ne!(second, first, "a completed goal no longer holds its pane");
 }

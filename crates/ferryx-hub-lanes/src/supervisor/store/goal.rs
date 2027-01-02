@@ -149,24 +149,6 @@ pub async fn execution_binding_of(
     load_binding(&mut conn, goal_id).await
 }
 
-/// True when the goal has a started, unsettled dispatch on its binding's current generation,
-/// run and provider session.
-pub async fn has_live_run(
-    conn: &mut SqliteConnection,
-    goal_id: &str,
-) -> Result<bool, SupervisorError> {
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS(
-            SELECT 1 FROM supervisor_dispatches d
-            JOIN supervisor_execution_bindings b ON b.goal_id = d.goal_id
-            WHERE d.goal_id = ? AND d.state = 'started' AND d.generation = b.generation
-              AND d.run_id = b.run_id AND d.provider_session_id = b.provider_session_id)",
-    )
-    .bind(goal_id)
-    .fetch_one(&mut *conn)
-    .await?)
-}
-
 /// The request id of the goal's dispatch in flight on the binding's current generation, if
 /// any. See [`Dispatch::is_in_flight`].
 pub async fn in_flight_dispatch(
@@ -186,20 +168,6 @@ pub async fn in_flight_dispatch(
         .await?)
 }
 
-/// Refuses with `DISPATCH_IN_FLIGHT` while the goal has a dispatch in flight.
-pub async fn require_nothing_in_flight(
-    conn: &mut SqliteConnection,
-    goal_id: &str,
-) -> Result<(), SupervisorError> {
-    match in_flight_dispatch(conn, goal_id).await? {
-        Some(request_id) => Err(SupervisorError::DispatchInFlight {
-            goal_id: goal_id.to_owned(),
-            request_id,
-        }),
-        None => Ok(()),
-    }
-}
-
 /// Every goal, dispatch and receipt write is a supervisor side effect: the lease is asked
 /// immediately before it, so a standby (or a holder whose lease ran out) writes nothing and
 /// the row stays as it was for the holder. `subject` names the goal or dispatch held.
@@ -210,24 +178,6 @@ pub fn require_holder(subject: &str) -> Result<(), SupervisorError> {
     Err(SupervisorError::Standby {
         goal_id: subject.to_owned(),
     })
-}
-
-/// An owner hold or correction landed while a dispatch of `goal_id` is claimed: that claim
-/// may already be past its confirm call and waiting for the pane, so it is revoked in the
-/// generation's typing fence ([`delivery::Revocations::check_before_typing`]) and nothing of it is typed.
-pub async fn revoke_claimed(
-    conn: &mut SqliteConnection,
-    rt: &SupervisorRuntime,
-    goal_id: &str,
-) -> Result<(), SupervisorError> {
-    let claimed: Vec<String> = sqlx::query_scalar(
-        "SELECT request_id FROM supervisor_dispatches WHERE goal_id = ? AND state = 'claimed'",
-    )
-    .bind(goal_id)
-    .fetch_all(&mut *conn)
-    .await?;
-    rt.revocations().revoke(claimed);
-    Ok(())
 }
 
 /// Records the provider session of the binding's current generation (first launch). A
@@ -310,30 +260,6 @@ pub async fn refuse_legacy_goal_action(
         });
     }
     Ok(())
-}
-
-/// Attaches a pane the legacy lane runner launched, in one statement that refuses a lane the
-/// supervisor owns ([`supervisor_owns_lane`]): false when it was refused and nothing changed.
-/// An adoption checks the lane's pane under its write lock, and this checks the adoption row
-/// in the same write, so exactly one of a racing adoption and legacy launch commits.
-pub async fn attach_legacy_pane(
-    pool: &SqlitePool,
-    lane_key: &str,
-    session_id: &str,
-) -> Result<bool, sqlx::Error> {
-    let attached = sqlx::query(
-        "UPDATE lanes SET omo_thread_id = ?, updated_at = ? WHERE key = ?
-           AND NOT EXISTS(SELECT 1 FROM supervisor_goals WHERE lane_key = ?)
-           AND NOT EXISTS(SELECT 1 FROM supervisor_requests WHERE source_message_id = ?)",
-    )
-    .bind(session_id)
-    .bind(now_rfc3339())
-    .bind(lane_key)
-    .bind(lane_key)
-    .bind(format!("{ADOPT_MESSAGE_PREFIX}{lane_key}"))
-    .execute(pool)
-    .await?;
-    Ok(attached.rows_affected() == 1)
 }
 
 /// The operations a goal was granted at admission, read from

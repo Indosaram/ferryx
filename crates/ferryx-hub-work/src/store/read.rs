@@ -6,7 +6,8 @@ use sqlx::{Row, SqliteConnection};
 use super::codec::{self, uint};
 use super::{load, StoreError};
 use crate::{
-    decide, limits, owner_actions, Attempt, Block, BlockKind, Command, DispatchState, Work,
+    decide, limits, owner_actions, Attempt, Block, BlockKind, CancelCause, Command, DispatchState,
+    Work,
 };
 
 /// Goals whose ready instruction may be claimed now, longest untouched first.
@@ -28,6 +29,25 @@ pub async fn runnable(conn: &mut SqliteConnection, now_ms: i64) -> Result<Vec<St
     .bind(now_ms)
     .fetch_all(conn)
     .await?)
+}
+
+/// Who cancelled the goal; `None` for a goal that is not cancelled.
+///
+/// # Errors
+/// Storage errors and unreadable rows.
+pub async fn cancel_cause(
+    conn: &mut SqliteConnection,
+    goal_id: &str,
+) -> Result<Option<CancelCause>, StoreError> {
+    let stored: Option<Option<String>> =
+        sqlx::query_scalar("SELECT cancel_cause FROM supervisor_goals WHERE goal_id = ?")
+            .bind(goal_id)
+            .fetch_optional(conn)
+            .await?;
+    Ok(stored
+        .flatten()
+        .map(|text| codec::cancel_cause(&text))
+        .transpose()?)
 }
 
 /// The open blocks of one goal, oldest first.
@@ -148,7 +168,8 @@ pub struct RuleBreak {
     pub rule: &'static str,
 }
 
-/// Checks every open goal, and every finished one that still has an open block.
+/// Checks every open goal, every finished one that still has an open block, and every done one
+/// whose evidence is older than its request. Goals done before the upgrade have none stored.
 ///
 /// # Errors
 /// Storage errors and unreadable rows.
@@ -156,6 +177,7 @@ pub async fn broken_rules(conn: &mut SqliteConnection) -> Result<Vec<RuleBreak>,
     let goals: Vec<String> = sqlx::query_scalar(
         "SELECT g.goal_id FROM supervisor_goals g
           WHERE g.phase NOT IN ('done','cancelled')
+             OR (g.phase = 'done' AND g.evidence_revision <> g.request_revision)
              OR EXISTS(SELECT 1 FROM work_blocks b
                         WHERE b.goal_id = g.goal_id AND b.closed_at_ms IS NULL)
           ORDER BY g.goal_id",

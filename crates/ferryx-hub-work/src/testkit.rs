@@ -14,8 +14,8 @@ use uuid::Uuid;
 
 use crate::store::{admit_in, load, write_effects, Context, NewGoal, StoreError};
 use crate::{
-    project_lane, Binding, Block, BlockKind, BlockRef, DispatchEnd, DispatchMark, Effect, Notice,
-    NoticeKind, Phase, Releaser, RequestId, RunEnd, TextSource, Work,
+    project_lane, Binding, Block, BlockKind, BlockRef, DispatchEnd, DispatchMark, Effect, Evidence,
+    Notice, NoticeKind, Phase, Releaser, RequestId, RunEnd, TextSource, Work,
 };
 
 /// The last migration of a build without the work core.
@@ -309,6 +309,12 @@ impl Put {
                 request,
                 end: DispatchEnd::Superseded,
             });
+        }
+        if phase == Phase::Done {
+            self.emit(Effect::Evidence(Evidence {
+                id: "testkit".to_owned(),
+                request_revision: self.work.request_revision,
+            }));
         }
         self.emit(Effect::Phase(phase));
         let deadline = match phase {

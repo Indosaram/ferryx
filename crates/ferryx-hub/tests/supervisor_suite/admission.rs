@@ -5,6 +5,7 @@
 //! by the claim. Signals are awaited with a bounded deadline; nothing waits on wall-clock time.
 use crate::work::claim_dispatch;
 use crate::work::transition_goal;
+use ferryx_hub_work::limits::{MAX_SEND_REFUSALS, SEND_REFUSAL_BACKOFF_MS};
 use ferryx_hub_work::{store, Command};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -31,8 +32,8 @@ use ferryx_hub::supervisor::admission::{
     WORKER_CONTRACT,
 };
 use ferryx_hub::supervisor::dispatcher::{
-    DispatchResult, Dispatcher, GRANT_REVOKED, HUB_RESTARTED, OWNER_APPROVAL_REQUIRED,
-    REFUSED_RETRY_DELAY, REFUSED_RETRY_LIMIT, SEND_REFUSED, SEND_REFUSED_RETRY,
+    DispatchResult, Dispatcher, GRANT_REVOKED, HUB_RESTARTED, OWNER_APPROVAL_REQUIRED, SEND_REFUSED,
+    SEND_REFUSED_RETRY,
 };
 use ferryx_hub::supervisor::{
     admit_request, admit_request_with, bind_project_host, create_project, ensure_identity,
@@ -1112,7 +1113,7 @@ async fn refused_record(pool: &SqlitePool, goal_id: &str) -> Option<(i64, i64, i
     .unwrap()
 }
 
-/// Moves the goal's resend delay into the past, as if [`REFUSED_RETRY_DELAY`] had passed.
+/// Moves the goal's resend delay into the past, as if [`SEND_REFUSAL_BACKOFF_MS`] had passed.
 async fn expire_refused_delay(pool: &SqlitePool, goal_id: &str) {
     let moved = sqlx::query(
         "UPDATE supervisor_goals SET retry_not_before_ms = 0
@@ -1158,7 +1159,7 @@ async fn state_detail(pool: &SqlitePool, goal_id: &str) -> String {
 
 #[tokio::test]
 async fn a_busy_pane_refusal_is_resent_with_a_new_request_only_after_the_delay() {
-    assert_eq!(REFUSED_RETRY_DELAY, Duration::from_secs(90));
+    assert_eq!(SEND_REFUSAL_BACKOFF_MS, 90_000);
     let pool = owner_pool().await;
     let work = admitted(
         submit_work(
@@ -1235,7 +1236,7 @@ async fn a_busy_pane_refusal_is_resent_with_a_new_request_only_after_the_delay()
 
 #[tokio::test]
 async fn busy_pane_refusals_past_the_limit_hold_the_goal_for_the_owner() {
-    assert_eq!(REFUSED_RETRY_LIMIT, 5);
+    assert_eq!(MAX_SEND_REFUSALS, 5);
     let pool = owner_pool().await;
     let work = admitted(
         submit_work(
@@ -1249,7 +1250,7 @@ async fn busy_pane_refusals_past_the_limit_hold_the_goal_for_the_owner() {
     );
     let goal_id = work.receipt.goal_id.clone();
     let refusing = dispatcher(&pool, Arc::new(RefusingControl));
-    for attempt in 1..=REFUSED_RETRY_LIMIT {
+    for attempt in 1..=MAX_SEND_REFUSALS {
         if attempt > 1 {
             expire_refused_delay(&pool, &goal_id).await;
         }
@@ -2781,27 +2782,15 @@ async fn a_second_submit_in_a_bound_thread_with_live_work_names_the_running_goal
     // QA failure scenario: the thread's goal completed, so the next submit is new work.
     crate::work::transition_goal(
         &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
         &goal_id,
-        1,
-        ferryx_hub::supervisor::RunState::Ready,
         ferryx_hub::supervisor::RunState::Verifying,
         None,
     )
     .await
     .unwrap();
-    let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
-    transition_goal(
-        &pool,
-        &ferryx_hub::supervisor::SupervisorRuntime::of_test_thread(),
-        &goal_id,
-        goal.revision,
-        RunState::Verifying,
-        RunState::Completed,
-        Some("verified"),
-    )
-    .await
-    .unwrap();
+    transition_goal(&pool, &goal_id, RunState::Completed, Some("verified"))
+        .await
+        .unwrap();
     let next = admitted(
         handle_message(
             &pool,

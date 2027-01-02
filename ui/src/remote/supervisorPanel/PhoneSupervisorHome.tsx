@@ -39,8 +39,7 @@ import { PrSection } from "../../components/supervisorPanel/PrSection";
 import { DeliveryPill, HeldDraftIndicator, HeldRowList, SnoozedPill } from "../../components/supervisorPanel/Rows";
 import { SetupCard } from "../../components/supervisorPanel/SetupCard";
 import { StatusGlyph } from "../../components/supervisorPanel/StatusGlyph";
-import { StopReasonLine, useStopReasonActions } from "../../components/supervisorPanel/StopReasonLine";
-import { ErrorNote } from "../../components/ui/ErrorNote";
+import { StopFeedback, useStopReasonActions } from "../../components/supervisorPanel/StopReasonLine";
 import { activeRuleCount, SupervisorRulesList } from "../../components/supervisorPanel/SupervisorRulesList";
 import { TranscriptSection } from "../../components/supervisorPanel/TranscriptSection";
 import { cn } from "../../lib/cn";
@@ -68,6 +67,7 @@ import type { SealedSecretEnvelope } from "../secretSeal";
 import { PhoneChatPanel, type PhoneChatSource } from "../supervisorChat/PhoneChatPanel";
 import { pullContentProps, usePullToRefresh } from "../home/usePullToRefresh";
 import { useStablePick } from "../../lib/useStablePick";
+import { StoppedWorkRow } from "./StoppedWorkRow";
 import { sessionTriageChips, type SessionTriageChips } from "./panelModel";
 import { SupervisorReconnecting } from "../../components/supervisorPanel/SupervisorReconnecting";
 import type { SupervisorNotice } from "./leaseFeed";
@@ -253,7 +253,12 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
   }, [phoneMoodId, view?.decisions.length, view?.handling.length]);
   const controls = useSupervisorControls(actions, view?.paused ?? false);
   const { feedback } = controls;
-  const stopActions = useStopReasonActions(props.orchestration?.client, "phone", props.orchestration?.goals);
+  const stopActions = useStopReasonActions(
+    props.orchestration?.client,
+    "phone",
+    props.orchestration?.goals,
+    actions.converse,
+  );
   const stoppedWork = (snapshot?.work ?? []).filter((item) => describeGoalBlock(item.blocks) !== null);
   const allSessions = useMemo(
     () => (snapshot && view ? buildAllSessionsList(snapshot, view, judgedNow) : []),
@@ -725,21 +730,10 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
     );
   };
 
-  const stopError = stopActions.error ? <ErrorNote error={stopActions.error} className="text-status-warning" /> : null;
+  const stopError =
+    stopActions.error || stopActions.reply ? <StopFeedback actions={stopActions} /> : null;
   const stoppedWorkRow = (item: WorkItem) => (
-    <div key={item.goalId} data-testid="work-row" className="flex flex-col gap-1 px-4 py-3">
-      <p className="truncate text-phone-input text-chat-foreground">{item.title}</p>
-      <StopReasonLine
-        touch
-        blocks={item.blocks}
-        handlers={stopActions.handlersFor(item.goalId)}
-        disabled={stopActions.pending}
-        className="text-phone-label"
-      />
-      {item.detail && item.detail !== item.blocks?.[0]?.detail ? (
-        <p className="break-words text-phone-label text-chat-foreground-secondary">{item.detail}</p>
-      ) : null}
-    </div>
+    <StoppedWorkRow key={item.goalId} item={item} actions={stopActions} />
   );
 
   const sessionGroup = (label: string, items: UnifiedSessionItem[]) =>
@@ -1161,7 +1155,7 @@ export function PhoneSupervisorHome(props: PhoneSupervisorHomeProps) {
               <div data-testid="phone-supervisor-subview" className={cn("flex flex-col gap-3.5", SUBVIEW_ENTER)}>
                 <SubviewHeader title={ORCHESTRATION_COPY.title} onBack={back} />
                 {props.orchestration ? (
-                  <OrchestrationPanel touch surface="phone" client={props.orchestration.client} changed={props.orchestration.changed} goals={props.orchestration.goals} messengers={props.orchestration.messengers} />
+                  <OrchestrationPanel touch surface="phone" converse={actions.converse} client={props.orchestration.client} changed={props.orchestration.changed} goals={props.orchestration.goals} messengers={props.orchestration.messengers} />
                 ) : (
                   <SupervisorReconnecting className="px-1 text-sm" onOpenMachines={props.onOpenMachines ?? null} />
                 )}

@@ -8705,6 +8705,7 @@ mod forwarded_timeout_tests {
                     text: "hello".to_owned(),
                     mode: ferryx_agent_control_proto::SendMode::AfterTurn,
                     expected_conversation_id: None,
+                    receipt: false,
                 },
             ),
             host_id: None,

@@ -2017,6 +2017,33 @@ mod tests {
         assert!(transcript.is_empty(), "{transcript}");
     }
 
+    /// A hub's steer goes through the send queue, which types it without waiting for idle.
+    #[tokio::test]
+    async fn a_scheduled_send_with_a_receipt_that_cannot_be_recorded_types_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir(dir.path().join(format!("{TURN_RESULT_STATE_FILE}.tmp")))
+            .expect("blocker");
+        let host = Host::in_dir(dir, vec![user("go")]);
+
+        let sent = host
+            .run(AgentControlOp::ScheduledSend(
+                ferryx_agent_control_proto::ScheduledSendPayload {
+                    request_id: "r-steer".to_string(),
+                    session_id: PANE.to_string(),
+                    text: "go".to_string(),
+                    mode: ferryx_agent_control_proto::SendMode::Now,
+                    expected_conversation_id: None,
+                    receipt: true,
+                },
+            ))
+            .await;
+
+        assert_eq!(sent["delivery"]["state"], "failed", "{sent}");
+        assert_eq!(sent["delivery"]["code"], "RECORD_UNAVAILABLE", "{sent}");
+        let transcript = std::fs::read_to_string(Host::transcript(host.dir.path())).expect("read");
+        assert!(transcript.is_empty(), "{transcript}");
+    }
+
     #[tokio::test]
     async fn a_delivery_after_its_id_was_closed_types_nothing() {
         let host = Host::new(vec![user("go")]);
@@ -2051,6 +2078,7 @@ mod tests {
                 text: "go".to_string(),
                 mode: ferryx_agent_control_proto::SendMode::AfterTurn,
                 expected_conversation_id: None,
+                receipt: false,
             },
         ))
         .await;

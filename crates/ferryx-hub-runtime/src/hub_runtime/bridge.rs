@@ -1134,6 +1134,8 @@ pub fn pane_send_request(
         text: text.to_owned(),
         mode,
         expected_conversation_id: conversation.map(str::to_owned),
+        // The hub closes an unanswered id and sends it again: it is typed only when recorded.
+        receipt: true,
     })
 }
 

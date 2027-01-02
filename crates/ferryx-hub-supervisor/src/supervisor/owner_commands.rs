@@ -841,6 +841,7 @@ async fn cancel_goal(pool: &SqlitePool, goal_id: &str) -> Result<String> {
         &SupervisorRuntime::current(),
         &goal,
         goal.revision,
+        super::request::CancelCause::Owner,
         "cancelled by owner",
         agent_control().as_ref(),
     )

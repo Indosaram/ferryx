@@ -1,4 +1,6 @@
 use super::*;
+use crate::supervisor::{work_apply, RunState};
+use ferryx_hub_work::BlockKind;
 
 /// The owner's own words that hand a session to the supervisor; matched case-insensitively.
 pub(super) const HANDOVER_PHRASES: [&str; 2] = ["이 세션 맡아", "take this session"];
@@ -55,16 +57,16 @@ impl OwnershipCommand {
     }
 }
 
-/// Pauses or resumes the ownership loop of exactly the session the owner addressed: the goal
-/// whose execution binding names that pane, a running one before one that merely still names it
-/// (a pane the owner kept after its goal ended is not owned again, as in admission). Zero or
-/// several addressed sessions ask the owner which one instead of guessing, and a session no
-/// live goal is bound to is refused, because only a session the supervisor already owns has a
-/// loop to pause.
+/// Pauses or resumes the goal of exactly the session the owner addressed, as the owner's own
+/// pause or resume request does: the goal whose execution binding names that pane, a running one
+/// before one that merely still names it (a pane the owner kept after its goal ended is not owned
+/// again, as in admission). Zero or several addressed sessions ask the owner which one instead of
+/// guessing, and a session no live goal is bound to is refused, because only a session the
+/// supervisor already owns has a goal to pause.
 pub(super) async fn ownership_turn(
     pool: &SqlitePool,
-    rt: &SupervisorRuntime,
-    owner: &str,
+    rt: &Arc<SupervisorRuntime>,
+    actor: &ActorContext,
     command: OwnershipCommand,
     turn: Option<u64>,
 ) -> Result<SubmitOutcome, AdmissionError> {
@@ -96,7 +98,7 @@ pub(super) async fn ownership_turn(
     )
     .bind(session.host_id())
     .bind(session.backend_session_id())
-    .bind(owner)
+    .bind(&actor.principal)
     .fetch_optional(pool)
     .await?;
     let Some(goal_id) = bound else {
@@ -105,14 +107,68 @@ pub(super) async fn ownership_turn(
             message: format!("session {session} is not a session the supervisor owns"),
         });
     };
-    let paused = command == OwnershipCommand::Pause;
-    super::ownership::set_paused(pool, &goal_id, paused).await?;
+    let goal = super::goal_of(pool, &goal_id)
+        .await
+        .map_err(|error| AdmissionError::Refused {
+            code: error.code(),
+            message: error.to_string(),
+        })?
+        .ok_or_else(|| AdmissionError::Refused {
+            code: "SUPERVISOR_SESSION_NOT_OWNED",
+            message: format!("goal {goal_id} of session {session} is gone"),
+        })?;
+    let (action, done) = match command {
+        OwnershipCommand::Pause => {
+            let work = work_apply::load(pool, &goal_id)
+                .await
+                .map_err(|error| AdmissionError::Refused {
+                    code: error.code(),
+                    message: error.to_string(),
+                })?;
+            if work.has_block(BlockKind::OwnerPause) {
+                return Ok(SubmitOutcome::Conversational {
+                    reason: format!("Goal {goal_id} of session {session} is already paused."),
+                });
+            }
+            ("pause", "paused: nothing is sent or checked until you resume it")
+        }
+        OwnershipCommand::Resume => {
+            if goal.run_state != RunState::Paused {
+                return Ok(SubmitOutcome::Conversational {
+                    reason: format!("Goal {goal_id} of session {session} is not paused."),
+                });
+            }
+            ("resume", "resumed")
+        }
+    };
+    let context = super::request::RequestContext {
+        principal: actor.principal.clone(),
+        adapter: actor.source_adapter,
+        channel_binding_id: actor.channel_binding_id.clone(),
+        control: None,
+        memory: None,
+        runtime: Arc::clone(rt),
+    };
+    let request_id: String = format!("{action}:{}:{goal_id}", actor.source_message_id)
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(256)
+        .collect();
+    let envelope = serde_json::json!({
+        "requestId": request_id.trim(),
+        "goalId": goal_id,
+        "expectedRevision": goal.revision,
+        "action": action,
+        "payload": {},
+    });
+    super::request::handle(pool, &context, envelope)
+        .await
+        .map_err(|failure| AdmissionError::Refused {
+            code: "SUPERVISOR_REQUEST_REFUSED",
+            message: format!("{}: {}", failure.code, failure.message),
+        })?;
     Ok(SubmitOutcome::Conversational {
-        reason: if paused {
-            format!("Goal {goal_id} is paused: session {session} is not nudged or continued until you resume it.")
-        } else {
-            format!("Goal {goal_id} is resumed: session {session} is owned again.")
-        },
+        reason: format!("Goal {goal_id} of session {session} is {done}."),
     })
 }
 

@@ -119,6 +119,7 @@ pub async fn cancel(pool: &SqlitePool, goal_id: &str) {
     let revision = load(pool, goal_id).await.revision;
     let cancel = Command::Cancel {
         revision,
+        cause: ferryx_hub_work::CancelCause::Owner,
         cancelled_with: Vec::new(),
     };
     command(pool, goal_id, cancel).await;
@@ -133,10 +134,7 @@ pub async fn pause(pool: &SqlitePool, goal_id: &str) {
 /// The arguments are those of the transition the test used to write directly.
 pub async fn transition_goal(
     pool: &SqlitePool,
-    _rt: &SupervisorRuntime,
     goal_id: &str,
-    _revision: i64,
-    _from: RunState,
     to: RunState,
     detail: Option<&str>,
 ) -> Result<SupervisorGoal, SupervisorError> {

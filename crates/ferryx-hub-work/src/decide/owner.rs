@@ -4,8 +4,8 @@ use super::{run, Tx};
 use crate::effect::Effect;
 use crate::limits;
 use crate::model::{
-    is_admission_hold, BlockKind, BlockRef, DispatchEnd, DispatchState, Phase, Refusal, RequestId,
-    RunEnd, RunPhase, SendResolution,
+    is_admission_hold, BlockKind, BlockRef, CancelCause, DispatchEnd, DispatchState, Phase,
+    Refusal, RequestId, RunEnd, RunPhase, SendResolution,
 };
 
 fn seen(tx: &Tx, revision: u64) -> Result<(), Refusal> {
@@ -396,8 +396,14 @@ pub(super) fn resolve_send(
     Ok(())
 }
 
-pub(super) fn cancel(tx: &mut Tx, revision: u64, cancelled_with: &[String]) -> Result<(), Refusal> {
+pub(super) fn cancel(
+    tx: &mut Tx,
+    revision: u64,
+    cause: CancelCause,
+    cancelled_with: &[String],
+) -> Result<(), Refusal> {
     seen(tx, revision)?;
+    tx.emit(Effect::CancelCause(cause));
     // A claim may already be typed, so the worker is stopped as well as the claim revoked.
     if !tx.work.is_observed() && matches!(tx.work.phase, Phase::Sending | Phase::Running) {
         if tx.work.phase == Phase::Sending {

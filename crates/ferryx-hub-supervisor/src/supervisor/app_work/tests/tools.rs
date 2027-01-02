@@ -484,7 +484,7 @@ async fn the_owner_pauses_and_resumes_an_owned_session_in_chat() {
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(pause_key(&pool, &goal_id).await, None, "a fresh goal runs");
+    assert!(!owner_paused(&pool, &goal_id).await, "a fresh goal runs");
 
     let paused = AppTurnGuard::begin_with_mentions(
         crate::supervisor::SupervisorRuntime::of_test_thread().turns(),
@@ -496,7 +496,7 @@ async fn the_owner_pauses_and_resumes_an_owned_session_in_chat() {
         .handle(app(Some(paused.token()), submit()))
         .await
         .unwrap();
-    assert_eq!(pause_key(&pool, &goal_id).await.as_deref(), Some("1"));
+    assert!(owner_paused(&pool, &goal_id).await);
     let reply = value["reason"].as_str().unwrap();
     assert!(reply.contains(&goal_id), "reply {reply:?} names no goal");
 
@@ -510,7 +510,7 @@ async fn the_owner_pauses_and_resumes_an_owned_session_in_chat() {
         .handle(app(Some(resumed.token()), submit()))
         .await
         .unwrap();
-    assert_eq!(pause_key(&pool, &goal_id).await, None);
+    assert!(!owner_paused(&pool, &goal_id).await);
     assert_eq!(goals(&pool).await, 1, "pausing never admits a second goal");
 }
 

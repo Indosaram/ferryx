@@ -8,7 +8,6 @@ use uuid::Uuid;
 use crate::supervisor::admission::{self, AdmissionError, SubmitOutcome};
 use crate::supervisor::backlog::{self, BacklogItem, GoalEndState};
 use crate::supervisor::memory_import::looks_like_secret;
-use crate::supervisor::request::FAILED_GOAL_CANCELLED;
 use crate::supervisor::run_queue::failed_for_good;
 use crate::supervisor::system_work::{SYSTEM_CHANNEL, SYSTEM_TURNS};
 use crate::supervisor::transcript::{self, Role};
@@ -103,6 +102,7 @@ async fn cancel_orphaned_goals(
             rt,
             &goal,
             goal.revision,
+            request::CancelCause::Owner,
             "backlog item cancelled",
             control.as_ref(),
         )
@@ -215,7 +215,7 @@ async fn settle_and_recover(
             }
             // The starter's own cancel of a failed goal: the pass that made it stopped before
             // queueing the item again.
-            "cancelled" if state_detail.as_deref() == Some(FAILED_GOAL_CANCELLED) => {
+            "cancelled" if request::replaced_by_hub(pool, goal_id).await? => {
                 let reason = item
                     .reason
                     .clone()
@@ -624,16 +624,18 @@ mod tests {
             .await
             .unwrap();
         let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
-        request::cancel_goal(
-            &pool,
-            &rt,
-            &goal,
-            goal.revision,
-            FAILED_GOAL_CANCELLED,
-            None,
+        request::cancel_failed_goal(&pool, &rt, &goal)
+            .await
+            .unwrap();
+        // The owner hears nothing of the hub's own cancel.
+        let told: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM work_outbox WHERE goal_id = ? AND kind = 'cancelled'",
         )
+        .bind(&goal_id)
+        .fetch_one(&pool)
         .await
         .unwrap();
+        assert_eq!(told, 0);
 
         backlog::set_paused(&pool, true).await.unwrap();
         tick(&pool, &rt).await.unwrap();
@@ -673,7 +675,8 @@ mod tests {
         let rt = SupervisorRuntime::new();
         let (item_id, goal_id) = started_item(&pool, &rt).await;
         let goal = goal_of(&pool, &goal_id).await.unwrap().unwrap();
-        request::cancel_goal(&pool, &rt, &goal, goal.revision, "cancelled by owner", None)
+        let cause = request::CancelCause::Owner;
+        request::cancel_goal(&pool, &rt, &goal, goal.revision, cause, "cancelled by owner", None)
             .await
             .unwrap();
 
