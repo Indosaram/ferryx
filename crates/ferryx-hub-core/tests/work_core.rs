@@ -79,6 +79,14 @@ async fn work_core_converts_every_old_state() {
             "a goal asks the owner for two decisions at once",
         ),
         (
+            "SELECT count(*) FROM supervisor_goals g WHERE phase = 'queued' AND
+               (SELECT count(*) FROM supervisor_dispatches d
+                 WHERE d.goal_id = g.goal_id AND d.state = 'ready') <>
+               (SELECT count(*) = 0 FROM work_blocks b
+                 WHERE b.goal_id = g.goal_id AND b.ref = 'NOTHING_TO_SEND')",
+            "queued work has neither one ready dispatch nor the question for an instruction",
+        ),
+        (
             "SELECT count(*) FROM work_outbox o JOIN supervisor_goals g USING(goal_id)
               WHERE g.phase IN ('done','cancelled')",
             "a finished goal got an upgrade notice",

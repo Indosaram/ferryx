@@ -349,13 +349,19 @@ SELECT goal_id,
    AND observed = 0 AND (phase NOT IN ('sending','running') OR reason LIKE 'PAIRED_HOST_UNREACHABLE%');
 
 -- Queued with no instruction at all: only the owner can say what to do. A goal that already
--- waits for his decision is not asked about twice: once he answers, the work core sends its latest
--- instruction again or opens this block itself.
+-- waits for his decision is not asked about twice: that question becomes the one for an
+-- instruction, because an approval would have nothing to send.
+CREATE TEMP TABLE nothing_to_send AS
+SELECT goal_id FROM supervisor_goals
+ WHERE phase = 'queued' AND NOT EXISTS(SELECT 1 FROM supervisor_dispatches d WHERE d.goal_id = supervisor_goals.goal_id AND d.state = 'ready');
+
+UPDATE work_blocks SET ref = 'NOTHING_TO_SEND'
+ WHERE kind = 'owner_decision' AND goal_id IN (SELECT goal_id FROM temp.nothing_to_send);
+
 INSERT INTO work_blocks(goal_id, kind, releaser, ref, detail, goal_revision, opened_at_ms, notice_key)
 SELECT goal_id, 'owner_decision', 'owner', 'NOTHING_TO_SEND', 'NOTHING_TO_SEND', revision, clock.now, 'upgrade:' || goal_id
-  FROM supervisor_goals, clock
- WHERE phase = 'queued' AND NOT EXISTS(SELECT 1 FROM supervisor_dispatches d WHERE d.goal_id = supervisor_goals.goal_id AND d.state = 'ready')
-   AND NOT EXISTS(SELECT 1 FROM work_blocks b WHERE b.goal_id = supervisor_goals.goal_id AND b.kind = 'owner_decision');
+  FROM supervisor_goals JOIN temp.nothing_to_send USING(goal_id), clock
+ WHERE NOT EXISTS(SELECT 1 FROM work_blocks b WHERE b.goal_id = supervisor_goals.goal_id AND b.kind = 'owner_decision');
 
 INSERT INTO work_blocks(goal_id, kind, releaser, ref, detail, goal_revision, opened_at_ms, escalate_at_ms)
 SELECT DISTINCT w.goal_id, w.kind, 'dependency', ifnull(w.child_goal_id, w.event_key), '', g.revision, clock.now, clock.now + 86400000
@@ -391,6 +397,7 @@ DROP TABLE temp.ended;
 DROP TABLE temp.why;
 DROP TABLE temp.in_flight;
 DROP TABLE temp.lost_child;
+DROP TABLE temp.nothing_to_send;
 DROP TABLE temp.clock;
 
 ALTER TABLE supervisor_goals DROP COLUMN run_state;

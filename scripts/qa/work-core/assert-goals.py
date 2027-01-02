@@ -40,7 +40,7 @@ def check_db(db_path):
 
         blocks_by_goal = {}
         for row in conn.execute(
-            """SELECT goal_id, kind, releaser, notice_key, closed_at_ms
+            """SELECT goal_id, kind, releaser, ref, notice_key, closed_at_ms
                FROM work_blocks WHERE closed_at_ms IS NULL"""
         ).fetchall():
             blocks_by_goal.setdefault(row["goal_id"], []).append(row)
@@ -77,6 +77,11 @@ def check_db(db_path):
             )
             if not open_blocks and not moving:
                 errors.append(f"goal {gid} is in phase '{phase}' with nothing that moves it on")
+            asked = any(b["ref"] == "NOTHING_TO_SEND" for b in open_blocks)
+            if phase == "queued" and (gid in ready) == asked:
+                errors.append(
+                    f"goal {gid} is queued with neither one instruction nor a question for one"
+                )
             for blk in open_blocks:
                 if blk["releaser"] == "owner":
                     nkey = blk["notice_key"]

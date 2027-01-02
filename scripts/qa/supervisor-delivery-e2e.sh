@@ -987,6 +987,29 @@ scenario_limits() {
     wait_for "the late notice of $kind" 120 has_late_notice "$kind"
     [ "$(late_notices "$kind")" -eq 1 ] || fail "$kind has more than one late notice"
   done
+
+  # The owner can see what is stuck and how much finished.
+  isolated "$CLI" hub status >"$S/evidence/hub-status.json" || fail "hub status refused"
+  python3 - "$S/evidence/hub-status.json" <<'PY' || fail "hub status does not count the stuck work"
+import json, sys
+
+def find(value, key):
+    if isinstance(value, dict):
+        if key in value:
+            return value
+        value = list(value.values())
+    for item in value if isinstance(value, list) else []:
+        found = find(item, key)
+        if found is not None:
+            return found
+    return None
+
+work = find(json.load(open(sys.argv[1])), "openPastLimit")
+assert work is not None, "no work measurements"
+assert set(work["openPastLimit"]) == {"host_unreachable", "external_event"}, work["openPastLimit"]
+assert work["openNow"] == 1 and work["admitted"] == 1, work
+assert "medianFinishMs" in work and work["finished"] == 0, work
+PY
 }
 
 table_exists() { [ -n "$(db "SELECT 1 FROM sqlite_master WHERE name = '$1'")" ]; }
