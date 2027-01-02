@@ -3,7 +3,7 @@ import { createNavigationContainerRef, NavigationContainer } from "@react-naviga
 import { createNativeStackNavigator } from "@react-navigation/native-stack";
 import { act, fireEvent, render, screen, within } from "@testing-library/react-native";
 import * as Clipboard from "expo-clipboard";
-import { Alert, Linking } from "react-native";
+import { Alert, Linking, Text } from "react-native";
 import { initialWindowMetrics, SafeAreaProvider } from "react-native-safe-area-context";
 
 import { fakeNetwork, manualClock, settle } from "../../../connection/testing/fakes";
@@ -296,28 +296,191 @@ describe("the buttons", () => {
   });
 });
 
-describe("a conversation that is muted or kept unread", () => {
-  const choose = async (label: string) => {
-    await press(screen.getByTestId("mail-more"));
-    await press(screen.getByText(label));
-  };
-  test("is muted and unmuted with a word, and a failure says so", async () => {
+/** Chooses from a menu of the system, which draws its entries itself. */
+const choose = async (menu: string, label: string) => {
+  await fireEvent(screen.getByTestId(menu), "pressAction", { nativeEvent: { event: label } });
+  await act(settle);
+};
+
+describe("menus", () => {
+  test("a conversation is muted and unmuted with a word, and a failure says so", async () => {
     let fails = false;
     const { called } = await open([full(1)], { answers: { IsThreadMuted: () => true, MuteThread: () => (fails ? Promise.reject(new Error("x")) : null) } });
-    await choose("Unmute conversation");
+    await choose("mail-more", "Unmute conversation");
     expect(called("UnmuteThread")).toEqual([["a", "<m1@example.com>"]]);
     expect(screen.getByText("Conversation unmuted")).toBeTruthy();
     fails = true;
-    await choose("Mute conversation");
+    await choose("mail-more", "Mute conversation");
     expect(screen.getByText("The conversation could not be muted or unmuted.")).toBeTruthy();
   });
 
-  test("is marked unread and closed", async () => {
+  test("a message is marked unread and closed", async () => {
     const { called, navigation } = await open([full(1)]);
-    await choose("Mark as unread");
+    await choose("mail-more", "Mark as unread");
     expect(called("MarkUnread")).toEqual([["m1"]]);
     expect(navigation.getCurrentRoute()?.name).toBe("Before");
   });
+
+  test("pin, snooze, remind and delegate do what they say", async () => {
+    const snooze = jest.fn();
+    const remind = jest.fn();
+    const { called, navigation } = await open([full(1)], { ports: { snooze, remind } });
+    await choose("mail-more", "Pin");
+    await choose("mail-more", "Unpin");
+    expect([called("PinEmail"), called("UnpinEmail")]).toEqual([[["m1"]], [["m1"]]]);
+    await choose("mail-more", "Snooze");
+    await choose("mail-more", "Remind me");
+    expect([snooze.mock.calls, remind.mock.calls]).toEqual([[["m1"]], [["m1"]]]);
+    await choose("mail-more", "Delegate");
+    expect(navigation.getCurrentRoute()?.name).toBe("MailDelegate");
+  });
+
+  test("a hidden button comes back with the undo", async () => {
+    await open([full(1)]);
+    await choose("mail-action-star", "Hide this button");
+    expect(screen.queryByTestId("mail-action-star")).toBeNull();
+    await press(screen.getByText("Undo"));
+    expect(screen.getByTestId("mail-action-star")).toBeTruthy();
+    await choose("mail-action-star", "Move to the menu");
+    expect(screen.queryByTestId("mail-action-star")).toBeNull();
+    await choose("mail-more", "Customize buttons");
+    expect(screen.getByTestId("mail-toolbar-sheet")).toBeTruthy();
+  });
+
+  test("the view menu changes the colors and the pictures", async () => {
+    await open([full(1, { body_html: "<p>raw</p>" })]);
+    const before = mockOffline.mock.calls.at(-1)?.[0].isDark;
+    await choose("mail-view", "Dark background");
+    expect(mockOffline).toHaveBeenLastCalledWith(expect.objectContaining({ isDark: !before }));
+    await choose("mail-view", "Show pictures (2 blocked)");
+    expect(pageOf().pictures).toBe(true);
+    await choose("mail-view", "Show pictures");
+    expect(pageOf().pictures).toBe(false);
+  });
+
+  test("the AI summary and category are shown and put away", async () => {
+    await open([full(1)], { answers: { GetEmailSummary: () => ({ summary: "In short" }) as never, ClassifyEmail: () => ({ category: "promotion" }) as never } });
+    await choose("mail-assistant", "Summarize");
+    expect(screen.getByText("In short")).toBeTruthy();
+    await press(screen.getByText("Summary"));
+    expect(screen.queryByText("In short")).toBeNull();
+    await choose("mail-assistant", "Classify");
+    expect(screen.getByText("Classified as Promotion")).toBeTruthy();
+    await press(screen.getByText("Dismiss"));
+    expect(screen.queryByText("Classified as Promotion")).toBeNull();
+  });
+
+  test("an answer that comes after the message was closed opens nothing", async () => {
+    let answer = (_draft: { draft: string }) => {};
+    const compose = jest.fn();
+    const { navigation } = await open([full(1)], { ports: { compose }, answers: { GetReplyDraft: () => new Promise((resolve) => (answer = resolve as typeof answer)) } });
+    await press(screen.getByTestId("mail-action-reply-ai"));
+    await act(async () => {
+      navigation.goBack();
+      await settle();
+      answer({ draft: "late" });
+      await settle();
+    });
+    expect(compose).not.toHaveBeenCalled();
+  });
+
+  test("a label is removed, and comes back with the undo", async () => {
+    let labels = [{ id: "l1", account_id: "a", name: "Work", color: "#ff0000", created_at: "" }];
+    const all = labels;
+    const { called } = await open([full(1)], {
+      answers: {
+        ListEmailLabels: () => labels,
+        RemoveLabelFromEmail() {
+          labels = [];
+          return null;
+        },
+        AddLabelToEmail() {
+          labels = all;
+          return null;
+        },
+      },
+    });
+    await fireEvent(screen.getByLabelText("Work"), "pressAction", { nativeEvent: { event: "Remove the label Work" } });
+    await act(settle);
+    expect(screen.queryByLabelText("Work")).toBeNull();
+    await press(screen.getByText("Undo"));
+    expect(called("AddLabelToEmail")).toEqual([["m1", "l1"]]);
+    expect(screen.getByLabelText("Work")).toBeTruthy();
+  });
+});
+
+describe("the head of a message", () => {
+  test("names the sender and every recipient, and a tap opens the address", async () => {
+    const { navigation } = await open([full(1, { to_addresses: '["me@example.com","Ada <ada@example.com>"]', cc_addresses: '["bob@example.com"]' })]);
+    for (const shown of ["sender@example.com", "me@example.com", "Ada <ada@example.com>", "bob@example.com", "To", "Cc"]) expect(screen.getByText(shown)).toBeTruthy();
+    await press(screen.getByText("Ada <ada@example.com>"));
+    expect(navigation.getCurrentRoute()).toMatchObject({ name: "MailAddress", params: { accountId: "a", address: "ada@example.com" } });
+  });
+
+  test("a tap copies the subject", async () => {
+    await open([full(1)]);
+    await press(screen.getByTestId("mail-subject"));
+    expect(Clipboard.setStringAsync).toHaveBeenCalledWith("Subject 1");
+    expect(screen.getByText("Subject copied")).toBeTruthy();
+  });
+
+  test("a lookalike address is marked and explained", async () => {
+    await open([full(1, { from_address: "pay@xn--pple-43d.com" })]);
+    await press(screen.getByTestId("mail-lookalike"));
+    expect(screen.getByText(/may imitate an address you know/)).toBeTruthy();
+  });
+});
+
+describe("translation", () => {
+  const AUTOMATIC: Answers = { GetAppSetting: (key) => (key === "translation_config" ? JSON.stringify({ provider: "byok", defaultTargetLang: "en" }) : null) };
+  test("is not offered where the phone cannot translate", async () => {
+    await open([full(1)]);
+    await choose("mail-assistant", "Translate");
+    expect(mockTranslate).not.toHaveBeenCalled();
+  });
+
+  test("says what went wrong, and remembers another language", async () => {
+    mockPlatform.translates = true;
+    const { called } = await open([full(1, { body_text: "Bonjour tout le monde" })], { answers: AUTOMATIC });
+    mockTranslate.mockRejectedValueOnce(Object.assign(new Error("raw"), { code: "TRANSLATION_UNAVAILABLE" }));
+    await choose("mail-assistant", "Translate");
+    expect(screen.getByText("This phone cannot translate that language.")).toBeTruthy();
+    mockTranslate.mockResolvedValueOnce({ segments: ["x"], from: "en" });
+    await choose("mail-assistant", "Translate");
+    expect(screen.getByText("This message is already in that language.")).toBeTruthy();
+    mockTranslate.mockResolvedValue({ segments: ["Hello everybody"], from: "fr" });
+    await choose("mail-assistant", "Translate");
+    expect(screen.getByTestId("mail-plain-body")).toHaveTextContent("Hello everybody");
+    expect(screen.getByText("Translated from French to English")).toBeTruthy();
+    await fireEvent(screen.getByLabelText("Translate into"), "pressAction", { nativeEvent: { event: "Korean" } });
+    await act(settle);
+    expect(mockTranslate).toHaveBeenLastCalledWith(["Bonjour tout le monde"], "en", "ko");
+    expect(called("SetAppSetting").at(-1)?.[1]).toMatchObject({ provider: "byok", defaultTargetLang: "ko" });
+  });
+});
+
+test("a forward and a reply to everybody start in the composer with their message", async () => {
+  const compose = jest.fn();
+  await open([full(1)], { ports: { compose } });
+  await press(screen.getByTestId("mail-action-forward"));
+  await press(screen.getAllByLabelText("Forward").at(0) as never);
+  await press(screen.getAllByLabelText("Reply all").at(0) as never);
+  expect(compose.mock.calls.map(([{ kind, all, email }]) => [kind, all, email.id])).toEqual([
+    ["forward", undefined, "m1"],
+    ["forward", undefined, "m1"],
+    ["reply", true, "m1"],
+  ]);
+});
+
+test("the card of an invitation stands above the text", async () => {
+  await open([full(1)], { ports: { invite: ({ email }) => <Text>{`Invitation in ${email.id}`}</Text> } });
+  expect(screen.getByText("Invitation in m1")).toBeTruthy();
+});
+
+test("only the first tracker domains are named", async () => {
+  mockOffline.mockResolvedValue({ html: "", blockedCount: 0, trackersBlocked: 5, trackerDomains: ["a.com", "b.com", "c.com", "d.com", "e.com"] });
+  await open([full(1, { body_html: "<p>raw</p>" })]);
+  expect(screen.getByText("5 trackers blocked: a.com, b.com, c.com +2 more")).toBeTruthy();
 });
 
 describe("attachments", () => {
@@ -467,6 +630,17 @@ describe("around the message", () => {
   });
 });
 
+test.each([
+  ["translation is switched off", { provider: "skip" }, "안녕하세요 반갑습니다 여러분", "<p>x</p>"],
+  ["it is the own language", { defaultTargetLang: "ko" }, "안녕하세요 반갑습니다 여러분", "<p>x</p>"],
+  ["the language is not known", {}, "안녕", "<p>x</p>"],
+  ["the message is long", {}, "안녕하세요 반갑습니다 여러분", "x".repeat(9_000)],
+])("nothing is translated by itself when %s", async (_why, config, body_text, body_html) => {
+  mockPlatform.translates = true;
+  await open([full(1, { body_text, body_html })], { answers: { GetAppSetting: (key) => (key === "translation_config" ? JSON.stringify({ alwaysTranslateFrom: ["ko"], defaultTargetLang: "en", ...config }) : null) } });
+  expect(mockTranslate).not.toHaveBeenCalled();
+});
+
 describe("the sheets", () => {
   const go = async (navigation: Awaited<ReturnType<typeof open>>["navigation"], to: () => void) =>
     act(async () => {
@@ -485,6 +659,23 @@ describe("the sheets", () => {
     await act(async () => void jest.advanceTimersByTime(UNDO_MS));
     await act(settle);
     expect(called("BlockSender")).toEqual([["a", "sender@example.com", true]]);
+  });
+
+  test("an address is copied, written to and searched for", async () => {
+    const compose = jest.fn();
+    const search = jest.fn();
+    const { navigation } = await open([full(1)], { ports: { compose, search } });
+    const use = async (label: string) => {
+      await go(navigation, () => navigation.navigate("MailAddress", { accountId: "a", address: "sender@example.com" }));
+      await press(screen.getByText(label));
+      expect(navigation.getCurrentRoute()?.name).toBe("MailMessage");
+    };
+    await use("Copy address");
+    expect(Clipboard.setStringAsync).toHaveBeenCalledWith("sender@example.com");
+    await use("Write a message");
+    expect(compose).toHaveBeenCalledWith({ kind: "new", accountId: "a", to: "sender@example.com" });
+    await use("Search messages from this address");
+    expect(search).toHaveBeenCalledWith("from:sender@example.com");
   });
 
   test("a priority that is not saved jumps back", async () => {
