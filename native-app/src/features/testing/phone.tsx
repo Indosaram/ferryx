@@ -207,6 +207,7 @@ function testEngine({ data, clock, network, app, pointer }: World, open: (target
     network: network.port,
     app: app.port,
     access: data,
+    input: () => ({ clientInstanceId: "phone-1", sha256Hex: async (text: string) => sha256(text) }),
     continuity: {
       session: () => data.session(),
       read: async () => pointer.now,

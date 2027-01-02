@@ -1,0 +1,120 @@
+[
+  {
+    "name": "a syllable is sent once, when the keyboard is done with it",
+    "steps": [
+      {"text":"ㅇ","open":0,"send":"","pending":"ㅇ"},
+      {"text":"아","open":0,"send":"","pending":"아"},
+      {"text":"안","open":0,"send":"","pending":"안"},
+      {"text":"안ㄴ","open":1,"send":"안","pending":"ㄴ"},
+      {"text":"안녀","open":1,"send":"","pending":"녀"},
+      {"text":"안녕","open":1,"send":"","pending":"녕"},
+      {"text":"안녕","open":2,"send":"녕","pending":""},
+      {"text":"안녕 ","open":3,"send":" ","pending":""}
+    ]
+  },
+  {
+    "name": "a final consonant that moves to the next syllable",
+    "steps": [
+      {"text":"ㄷ","open":0,"send":"","pending":"ㄷ"},
+      {"text":"달","open":0,"send":"","pending":"달"},
+      {"text":"닭","open":0,"send":"","pending":"닭"},
+      {"text":"달가","open":1,"send":"달","pending":"가"},
+      {"text":"달가","open":2,"send":"가","pending":""}
+    ]
+  },
+  {
+    "name": "backspace inside a syllable takes one letter and sends nothing",
+    "steps": [
+      {"text":"값","open":0,"send":"","pending":"값"},
+      {"text":"갑","open":0,"send":"","pending":"갑"},
+      {"text":"가","open":0,"send":"","pending":"가"},
+      {"text":"ㄱ","open":0,"send":"","pending":"ㄱ"},
+      {"text":"","open":0,"send":"","pending":""},
+      {"text":"닭","open":0,"send":"","pending":"닭"},
+      {"text":"닭","open":1,"send":"닭","pending":""}
+    ]
+  },
+  {
+    "name": "backspace on sent text reaches the program",
+    "steps": [
+      {"text":"안녕","open":2,"send":"안녕","pending":""},
+      {"text":"안","open":1,"send":"\u007f","pending":""},
+      {"text":"","open":0,"send":"\u007f","pending":""}
+    ]
+  },
+  {
+    "name": "another language in the middle of a syllable keeps the letters",
+    "steps": [
+      {"text":"안","open":0,"send":"","pending":"안"},
+      {"text":"안","open":1,"send":"안","pending":""},
+      {"text":"안a","open":2,"send":"a","pending":""},
+      {"text":"안aㅎ","open":2,"send":"","pending":"ㅎ"},
+      {"text":"안aㅎ","open":3,"send":"","pending":"ㅎ"},
+      {"text":"안aㅎb","open":4,"send":"ㅎb","pending":""}
+    ]
+  },
+  {
+    "name": "single letters are joined before they are sent",
+    "steps": [
+      {"text":"ㅎ","open":1,"send":"","pending":"ㅎ"},
+      {"text":"ㅎㅏ","open":2,"send":"","pending":"하"},
+      {"text":"ㅎㅏㄴ","open":3,"send":"","pending":"한"},
+      {"text":"ㅎㅏ","open":2,"send":"","pending":"하"},
+      {"text":"ㅎㅏㄴ ","open":4,"send":"한 ","pending":""},
+      {"text":"ㅎㅏㄴ","open":3,"send":"\u007f","pending":""},
+      {"text":"ㅎㅏ","open":2,"send":"\u007f","pending":"하"}
+    ]
+  },
+  {
+    "name": "laughter is sent as typed",
+    "steps": [
+      {"text":"ㅋ","open":0,"send":"","pending":"ㅋ"},
+      {"text":"ㅋㅋ","open":1,"send":"","pending":"ㅋㅋ"},
+      {"text":"ㅋㅋ!","open":3,"send":"ㅋㅋ!","pending":""}
+    ]
+  },
+  {
+    "name": "a keyboard that composes sent text again changes nothing until the text differs",
+    "steps": [
+      {"text":"안녕","open":2,"send":"안녕","pending":""},
+      {"text":"안녕","open":1,"send":"","pending":""},
+      {"text":"안녀","open":1,"send":"\u007f","pending":"녀"},
+      {"text":"안녀","open":2,"send":"녀","pending":""}
+    ]
+  },
+  {
+    "name": "a corrected word replaces the sent one",
+    "steps": [
+      {"text":"teh ","open":4,"send":"teh ","pending":""},
+      {"text":"the ","open":4,"send":"\u007f\u007f\u007fhe ","pending":""}
+    ]
+  },
+  {
+    "name": "a surrogate pair is never cut in half",
+    "steps": [
+      {"text":"😀","open":2,"send":"😀","pending":""},
+      {"text":"😁","open":2,"send":"\u007f😁","pending":""},
+      {"text":"","open":0,"send":"\u007f","pending":""}
+    ]
+  },
+  {
+    "name": "one backspace takes a letter with its accents",
+    "steps": [
+      {"text":"e\u0301","open":2,"send":"e\u0301","pending":""},
+      {"text":"e","open":1,"send":"\u007fe","pending":""}
+    ]
+  },
+  {
+    "name": "a no-break space is sent as a space",
+    "steps": [
+      {"text":"a\u00a0","open":2,"send":"a ","pending":""}
+    ]
+  },
+  {
+    "name": "an emoji that becomes another one is replaced as a whole",
+    "steps": [
+      {"text":"😀","open":2,"send":"😀","pending":""},
+      {"text":"😁","open":2,"send":"\u007f😁","pending":""}
+    ]
+  }
+]

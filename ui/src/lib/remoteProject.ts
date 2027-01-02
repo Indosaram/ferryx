@@ -232,18 +232,7 @@ export async function cancelRemoteDropUpload(uploadId: string): Promise<boolean>
   return invoke<boolean>("cmd_remote_upload_cancel", { uploadId });
 }
 
-export function quoteRemotePath(path: string, platform: "posix" | "windows" | string): string {
-  if (platform === "windows") {
-    if (/[\s]/.test(path)) {
-      return `"${path}"`;
-    }
-    return path;
-  }
-  if (/[\s'"\\$`!*?[\]();&|<>]/.test(path)) {
-    return `'${path.replace(/'/g, `'\\''`)}'`;
-  }
-  return path;
-}
+export { quoteRemotePath } from "./terminalPaste";
 
 export interface RemoteWorktree {
   /** Absolute worktree path returned by cmd_ssh_create_remote_worktree (RemoteWorktree DTO). */

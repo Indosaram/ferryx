@@ -11,6 +11,8 @@ import { type PreviewParams, usePreviewScreens } from "../features/preview/scree
 import { type MachineParams, useMachineScreens } from "../features/machines/screens";
 import { type HomeParams, MachineWorktrees, useHomeScreens } from "../features/home/screens";
 import { type ChatSheetParams, useChatSheets } from "../features/chat/controls/screens";
+import { SessionTerminal } from "../features/terminal/SessionTerminal";
+import { type TerminalParams, useTerminalScreens } from "../features/terminal/screens";
 import { useWorktreeScreens, type WorktreeScreensOptions } from "../features/worktrees/screens";
 import type { SessionContentProps } from "../features/worktrees/sessionContent";
 import { internalBuild } from "../internalBuild";
@@ -19,13 +21,13 @@ import { strings } from "../strings";
 import { Row, RowGroup, useStackOptions } from "../ui";
 import { type GalleryParams, useGalleryScreens } from "../ui/gallery/screens";
 
-export type RootStackParamList = GalleryParams & AccountParams & MachineParams & HomeParams & FilesParams & PreviewParams & BrowserParams & ChatSheetParams;
+export type RootStackParamList = GalleryParams & AccountParams & MachineParams & HomeParams & FilesParams & PreviewParams & BrowserParams & ChatSheetParams & TerminalParams;
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
 
 const Chat = (props: SessionContentProps) => <ChatPane {...props} composer={Composer} />;
-/** What shows an open session: plan todo 14 adds `terminal`. */
-const SESSION: WorktreeScreensOptions = { contents: { chat: Chat } };
+/** What shows an open session. */
+const SESSION: WorktreeScreensOptions = { contents: { chat: Chat, terminal: SessionTerminal } };
 
 /** Signed out, the app starts with the sign-in; signed in, with the worktrees of all computers. `notices`: what the start could not carry over. */
 export function RootStack({ notices }: { notices: readonly string[] }) {
@@ -39,6 +41,7 @@ export function RootStack({ notices }: { notices: readonly string[] }) {
   const preview = usePreviewScreens();
   const browser = useBrowserScreens();
   const chat = useChatSheets();
+  const terminal = useTerminalScreens();
   const internal = useInternalScreens();
   return (
     <Stack.Navigator screenOptions={useStackOptions()}>
@@ -53,6 +56,7 @@ export function RootStack({ notices }: { notices: readonly string[] }) {
         {browser}
         {chat}
         {signedIn ? account : null}
+        {terminal}
         {internal}
       </Stack.Group>
     </Stack.Navigator>

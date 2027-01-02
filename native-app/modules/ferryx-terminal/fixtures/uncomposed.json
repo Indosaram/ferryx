@@ -1,0 +1,59 @@
+[
+ {
+  "name": "Samsung Cheonjiin without a composing region, as recorded on an SM-N981N",
+  "texts": [
+   "이",
+   "아",
+   "안",
+   "안ㄴㆍ",
+   "안ㄴᆢ",
+   "안녀",
+   "안녕",
+   "안녕히",
+   "안녕하",
+   "안녕핫",
+   "안녕핫ㆍ",
+   "안녕하서",
+   "안녕하세",
+   "안녕하셍",
+   "안녕하셍ㆍ",
+   "안녕하셍ᆢ",
+   "안녕하세요",
+   "안녕하세요 ",
+   "안녕하세요 기",
+   "안녕하세요 가",
+   "안녕하세요 갑",
+   "안녕하세요 값",
+   "안녕하세요 값 ",
+   "안녕하세요 값 디",
+   "안녕하세요 값 다",
+   "안녕하세요 값 단",
+   "안녕하세요 값 달",
+   "안녕하세요 값 닭"
+  ],
+  "sent": "안녕하세요 값 ",
+  "pending": "닭"
+ },
+ {
+  "name": "a two-set keyboard moves a final consonant into the next syllable",
+  "texts": [
+   "ㄷ",
+   "다",
+   "달",
+   "닭",
+   "달가"
+  ],
+  "sent": "달",
+  "pending": "가"
+ },
+ {
+  "name": "other text is not held back",
+  "texts": [
+   "a",
+   "ab",
+   "ab "
+  ],
+  "sent": "ab ",
+  "pending": ""
+ }
+]
