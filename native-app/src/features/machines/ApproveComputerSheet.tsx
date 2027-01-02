@@ -1,5 +1,5 @@
 import type { NativeStackScreenProps } from "@react-navigation/native-stack";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { StyleSheet, View } from "react-native";
 
 import { strings } from "../../strings";
@@ -17,22 +17,28 @@ export function ApproveComputerSheet({ navigation, route }: NativeStackScreenPro
   const roster = useRoster();
   const [busy, setBusy] = useState<"approve" | "deny" | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const deciding = useRef(false);
   const say = strings.machines.addComputer;
   const decide = async (verb: "approve" | "deny") => {
     const signedIn = session();
-    if (busy || !signedIn) return;
+    if (deciding.current || !signedIn) return;
+    deciding.current = true;
     setBusy(verb);
     setError(null);
     try {
       await service[verb](signedIn, request, code);
-      haptic(verb === "approve" ? "success" : "commit");
       if (verb === "approve") roster.joined(request.name);
-      if (navigation.isFocused()) navigation.popTo("Machines");
+      if (!navigation.isFocused()) return;
+      haptic(verb === "approve" ? "success" : "commit");
+      if (navigation.getState().routes.some(({ name }) => name === "Machines")) navigation.popTo("Machines");
+      else navigation.popToTop();
     } catch (failure) {
       if (refused(signedIn, failure)) return;
+      deciding.current = false;
+      setBusy(null);
+      if (!navigation.isFocused()) return;
       haptic("error");
       setError(joinError(failure));
-      setBusy(null);
     }
   };
   return (

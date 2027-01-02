@@ -1,9 +1,9 @@
 import { combineActivitySummaries, resolveActivityIndicator, type ActivitySummary } from "../../lib/activity";
-import { MACHINE_STATE_LABELS, pairedMachineStatus } from "../../lib/machineStatus";
+import { ACCOUNT_PLACEHOLDER_REASONS } from "../../lib/effectiveProjects";
+import { MACHINE_STATE_LABELS, pairedMachineStatus, pairedPathLabel } from "../../lib/machineStatus";
 import type { PairedHostReachabilityView } from "../../lib/pairedHostReachability";
-import { pairedPathLabel, type PairedHostRouteView } from "../../lib/pairedHostRoute";
+import type { PairedHostRouteView } from "../../lib/pairedHostRoute";
 import type { AgentState, Worktree } from "../../lib/types";
-import { ACCOUNT_PLACEHOLDER_REASONS } from "../../lib/useAccountProjects";
 import type { RemoteHostState } from "../../state/remoteHostStore";
 import type { StatusDotState } from "../ui/StatusDot";
 import type { SidebarSlotState } from "./SidebarStateSlot";

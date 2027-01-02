@@ -2,7 +2,7 @@
 // sidebar rows (and lane lifecycle) the desktop takes its badges from.
 import type { SidebarModel, SidebarWorktreeNode } from "../../components/sidebar/sidebarModel";
 import { workspaceDisplayLabel } from "../RemoteSessionList";
-import { phoneProjectLabel } from "../RemoteSidebar";
+import { phoneProjectLabel } from "../worktreeSessions";
 import type { MobileChatWorkspaceProps } from "./MobileChatWorkspace";
 
 export type CheckoutRef = {

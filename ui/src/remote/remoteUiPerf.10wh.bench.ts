@@ -22,7 +22,7 @@ import {
   type RemoteSessionInventory,
   type RemoteSessionInventoryEntry,
 } from "./remoteSessionInventory";
-import { assignSessionsToWorktrees } from "./RemoteSidebar";
+import { assignSessionsToWorktrees } from "./worktreeSessions";
 import { loadRemoteSidebar } from "./remoteSidebarSource";
 
 function fmt(ms: number): string {

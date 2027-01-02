@@ -12,7 +12,6 @@ import {
   selfMachineId,
   type AccountProjectEntry,
   type AccountProjectResolution,
-  type AccountProjectUnavailable,
 } from "./accountProjectIdentity";
 import {
   ACCOUNT_SIDEBAR_SIGNED_OUT,
@@ -25,7 +24,7 @@ import {
   type AccountSidebarSyncStatus,
 } from "./accountSidebarSync";
 import { releaseAccountSidebarView, setAccountSidebarView, type AccountSidebarView } from "./accountSidebarView";
-import { ACCOUNT_PLACEHOLDER_PREFIX, isAccountPlaceholderWorkspaceId } from "./effectiveProjects";
+import { ACCOUNT_PLACEHOLDER_REASONS, ACCOUNT_PLACEHOLDER_PREFIX, isAccountPlaceholderWorkspaceId } from "./effectiveProjects";
 import { pairedDuplicateMatcher } from "./projectPromotion";
 import { useSshHosts } from "./sshHosts";
 import {
@@ -38,17 +37,6 @@ import {
 import { getCachedSshHosts } from "./sshHosts";
 import { accountSidebarSyncedKeysStorageKey, accountSidebarUnkeyedStorageKey } from "./storageKeys";
 import { DEFAULT_WORKSPACE_ID, type RegisteredProject } from "./tauri";
-
-/** The text a placeholder row shows through the sidebar's listing-failure slot. */
-export const ACCOUNT_PLACEHOLDER_REASONS: Record<AccountProjectUnavailable, string> = {
-  notOnThisMachine: "No longer registered on this machine",
-  notRead: "This machine's project list could not be read",
-  serviceTooOld: "This machine's background service needs an update",
-  notPaired: "Its machine is not paired with this desktop",
-  machineOffline: "Its machine is offline",
-  pendingInventory: "Waiting for its machine's project list",
-  notOnHost: "Its machine no longer lists this project",
-};
 
 const EMPTY_DOCUMENT: AccountSidebarDocument = emptyAccountSidebarDocument();
 const NO_FAILURES: Readonly<Record<string, string>> = {};

@@ -4,7 +4,7 @@ import { Alert, Linking, Platform } from "react-native";
 
 import { prepareScanner, scanCode } from "../../../modules/ferryx-scanner";
 import { strings } from "../../strings";
-import { answer, computer, layOut, openComputer, openPhone, openRow, PAIRED, refused, RELAY, SIGNED_IN } from "../testing/phone";
+import { answer, computer, layOut, openComputer, openPhone, openPhoneAtComputers, openRow, PAIRED, refused, RELAY, SIGNED_IN } from "../testing/phone";
 
 jest.mock("../../../modules/ferryx-scanner", () => ({ prepareScanner: jest.fn(async () => undefined), scanCode: jest.fn() }));
 jest.mock("expo-camera", () => ({ CameraView: jest.requireActual("react-native").View, useCameraPermissions: jest.fn() }));
@@ -21,7 +21,7 @@ beforeEach(() => void jest.spyOn(Alert, "alert").mockImplementation(() => undefi
 afterEach(() => jest.restoreAllMocks());
 
 test("the list shows each computer with its state and what its agents do", async () => {
-  await openPhone({
+  await openPhoneAtComputers({
     stored: { ...SIGNED_IN, ...PAIRED },
     computers: [computer("studio"), computer("laptop", { online: false })],
     open: async (target) =>
@@ -42,7 +42,7 @@ test("the list shows each computer with its state and what its agents do", async
 });
 
 test("one spinner for the first load, and its own words when it takes long", async () => {
-  const phone = await openPhone({ stored: SIGNED_IN, service: { computers: jest.fn(() => new Promise<never>(() => {})) } });
+  const phone = await openPhoneAtComputers({ stored: SIGNED_IN, service: { computers: jest.fn(() => new Promise<never>(() => {})) } });
   expect(screen.getAllByLabelText(say.loading)).toHaveLength(1);
   await phone.pass(10_000);
   expect(screen.getByText(say.slow)).toBeTruthy();
@@ -50,7 +50,7 @@ test("one spinner for the first load, and its own words when it takes long", asy
 
 test("an account without computers says how to add one; a list that failed can be asked for again", async () => {
   const computers = jest.fn(async () => Promise.reject(new TypeError("Network request failed")));
-  const phone = await openPhone({ stored: SIGNED_IN, service: { computers } });
+  const phone = await openPhoneAtComputers({ stored: SIGNED_IN, service: { computers } });
   await layOut("machines");
   expect(screen.getByText(say.failed)).toBeTruthy();
   expect(screen.queryByText(say.none)).toBeNull();
@@ -62,7 +62,7 @@ test("an account without computers says how to add one; a list that failed can b
 
 test("a computer that is added by its code is approved only after the question", async () => {
   const findRequest = jest.fn(async () => request);
-  const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")], service: { findRequest } });
+  const phone = await openPhoneAtComputers({ stored: SIGNED_IN, computers: [computer("studio")], service: { findRequest } });
   await phone.header(say.add);
   await fireEvent.changeText(screen.getByTestId("join-code"), "abc");
   await press("find-computer");
@@ -94,7 +94,7 @@ test("a computer that is added by its code is approved only after the question",
 });
 
 test("a request that is not mine is refused", async () => {
-  const phone = await openPhone({ stored: SIGNED_IN, service: { findRequest: jest.fn(async () => request) } });
+  const phone = await openPhoneAtComputers({ stored: SIGNED_IN, service: { findRequest: jest.fn(async () => request) } });
   await phone.header(say.add);
   await fireEvent.changeText(screen.getByTestId("join-code"), "ABCD-EFGH");
   await press("find-computer");
@@ -108,7 +108,7 @@ test("a request that is not mine is refused", async () => {
 test("the camera reads the code of this service once and ignores another", async () => {
   camera({ granted: true, canAskAgain: true });
   const findRequest = jest.fn(async () => request);
-  const phone = await openPhone({ stored: SIGNED_IN, service: { findRequest } });
+  const phone = await openPhoneAtComputers({ stored: SIGNED_IN, service: { findRequest } });
   await phone.header(say.add);
   await press("open-scanner");
   await fireEvent(screen.getByTestId("camera"), "barcodeScanned", { data: "https://evil.test/approve?code=ABCD-EFGH" });
@@ -124,7 +124,7 @@ test("the camera reads the code of this service once and ignores another", async
 
 test("Android reads the code with the scanner of the system, which asks for no permission", async () => {
   const findRequest = jest.fn(async () => request);
-  const phone = await openPhone({ stored: SIGNED_IN, service: { findRequest } });
+  const phone = await openPhoneAtComputers({ stored: SIGNED_IN, service: { findRequest } });
   await phone.header(say.add);
   jest.replaceProperty(Platform, "OS", "android");
   const scan = jest.mocked(scanCode);
@@ -166,7 +166,7 @@ test.each<[string, (phone: Awaited<ReturnType<typeof openPhone>>) => unknown]>([
   }],
   ["left the app", (phone) => act(async () => phone.app.show(false))],
 ])("the scanner does not open over a person who has %s meanwhile", async (_what, leave) => {
-  const phone = await openPhone({ stored: SIGNED_IN, service: { findRequest: jest.fn(async () => request) } });
+  const phone = await openPhoneAtComputers({ stored: SIGNED_IN, service: { findRequest: jest.fn(async () => request) } });
   await phone.header(say.add);
   jest.replaceProperty(Platform, "OS", "android");
   jest.mocked(scanCode).mockClear();
@@ -182,7 +182,7 @@ test.each<[string, (phone: Awaited<ReturnType<typeof openPhone>>) => unknown]>([
 });
 
 test("the scanner opens by itself when Play services finish downloading it", async () => {
-  const phone = await openPhone({ stored: SIGNED_IN });
+  const phone = await openPhoneAtComputers({ stored: SIGNED_IN });
   await phone.header(say.add);
   jest.replaceProperty(Platform, "OS", "android");
   const scan = jest.mocked(scanCode);
@@ -195,7 +195,7 @@ test("the scanner opens by itself when Play services finish downloading it", asy
 });
 
 test("a second tap does not start preparing the scanner twice", async () => {
-  const phone = await openPhone({ stored: SIGNED_IN });
+  const phone = await openPhoneAtComputers({ stored: SIGNED_IN });
   await phone.header(say.add);
   jest.replaceProperty(Platform, "OS", "android");
   const prepare = jest.mocked(prepareScanner);
@@ -219,7 +219,7 @@ test("a second tap does not start preparing the scanner twice", async () => {
 
 test("a scanner that fails after leaving the app does not report an error", async () => {
   const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
-  const phone = await openPhone({ stored: SIGNED_IN });
+  const phone = await openPhoneAtComputers({ stored: SIGNED_IN });
   await phone.header(say.add);
   jest.replaceProperty(Platform, "OS", "android");
   const prepare = jest.mocked(prepareScanner);
@@ -237,7 +237,7 @@ test("a scanner that fails after leaving the app does not report an error", asyn
 
 test("without the camera the code can still be typed", async () => {
   const ask = camera({ granted: false, canAskAgain: false });
-  const phone = await openPhone({ stored: SIGNED_IN });
+  const phone = await openPhoneAtComputers({ stored: SIGNED_IN });
   await phone.header(say.add);
   await press("open-scanner");
   expect(ask).not.toHaveBeenCalled();
@@ -254,7 +254,7 @@ test("an open computer leads to its resources and agent accounts", async () => {
     "/api/v1/agent-accounts": () => answer({ profiles: [{ id: "a1", provider: "claude", label: "Work", enabled }] }),
     "/api/v1/agent-accounts/toggle": () => (accept ? answer({ ok: (enabled = !enabled) }) : answer({ code: "FAILED" }, 500)),
   });
-  const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")], open: async () => studio.connection });
+  const phone = await openPhoneAtComputers({ stored: SIGNED_IN, computers: [computer("studio")], open: async () => studio.connection });
   await layOut("machines");
   await openRow("machine-account:studio");
   await phone.settled();
@@ -274,7 +274,7 @@ test("an open computer leads to its resources and agent accounts", async () => {
 });
 
 test("a computer that reports nothing says so instead of numbers", async () => {
-  const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")] });
+  const phone = await openPhoneAtComputers({ stored: SIGNED_IN, computers: [computer("studio")] });
   await layOut("machines");
   await openRow("machine-account:studio");
   await phone.settled();
@@ -284,7 +284,7 @@ test("a computer that reports nothing says so instead of numbers", async () => {
 });
 
 test("versions that do not fit together ask for an update", async () => {
-  const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")], open: async () => Promise.reject(refused("UPDATE_REQUIRED")) });
+  const phone = await openPhoneAtComputers({ stored: SIGNED_IN, computers: [computer("studio")], open: async () => Promise.reject(refused("UPDATE_REQUIRED")) });
   await layOut("machines");
   await openRow("machine-account:studio");
   await phone.settled();
@@ -292,7 +292,7 @@ test("versions that do not fit together ask for an update", async () => {
 });
 
 test("the details name the network, the service and the computer", async () => {
-  const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")] });
+  const phone = await openPhoneAtComputers({ stored: SIGNED_IN, computers: [computer("studio")] });
   await layOut("machines");
   await openRow("machine-account:studio");
   await phone.settled();
@@ -308,6 +308,7 @@ test("the details name the network, the service and the computer", async () => {
 test("a pairing is forgotten after the question, with the key of its computer", async () => {
   const phone = await openPhone({ stored: PAIRED });
   await press("paired-computers");
+  await phone.header(strings.home.computers);
   await layOut("machines");
   expect(screen.getByText("Attic")).toBeTruthy();
   await fireEvent(screen.getByTestId(/^machine-paired:/), "pressAction", { nativeEvent: { event: say.remove } });
@@ -320,7 +321,7 @@ test("a pairing is forgotten after the question, with the key of its computer", 
 });
 
 test("checking a plan limit while offline keeps the notice and does not reopen cached computers", async () => {
-  const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")] });
+  const phone = await openPhoneAtComputers({ stored: SIGNED_IN, computers: [computer("studio")] });
   await layOut("machines");
   jest.mocked(phone.service.computers).mockRejectedValueOnce(refused("PLAN_LIMIT", 402));
   jest.mocked(phone.service.entitlement).mockRejectedValueOnce(new TypeError("Network request failed"));
@@ -336,7 +337,7 @@ test("checking a plan limit while offline keeps the notice and does not reopen c
 });
 
 test("retrying a slow first load returns to the slow notice if it hangs again", async () => {
-  const phone = await openPhone({ stored: SIGNED_IN, service: { computers: jest.fn(() => new Promise<never>(() => {})) } });
+  const phone = await openPhoneAtComputers({ stored: SIGNED_IN, service: { computers: jest.fn(() => new Promise<never>(() => {})) } });
   await phone.pass(10_000);
   expect(screen.getByText(say.slow)).toBeTruthy();
   await fireEvent.press(screen.getByText(say.retry));
@@ -348,7 +349,7 @@ test("retrying a slow first load returns to the slow notice if it hangs again", 
 test("leaving AddComputer while looking up a code does not open ApproveComputer later", async () => {
   let resolveRequest: (value: typeof request) => void = () => {};
   const findRequest = jest.fn(() => new Promise<typeof request>((resolve) => { resolveRequest = resolve; }));
-  const phone = await openPhone({ stored: SIGNED_IN, service: { findRequest } });
+  const phone = await openPhoneAtComputers({ stored: SIGNED_IN, service: { findRequest } });
   await phone.header(say.add);
   await fireEvent.changeText(screen.getByTestId("join-code"), "ABCD-EFGH");
   await press("find-computer");
@@ -361,7 +362,7 @@ test("leaving AddComputer while looking up a code does not open ApproveComputer 
 test("double-tapping Continue on AddComputer only looks up the code once", async () => {
   let resolveRequest: (value: typeof request) => void = () => {};
   const findRequest = jest.fn(() => new Promise<typeof request>((resolve) => { resolveRequest = resolve; }));
-  const phone = await openPhone({ stored: SIGNED_IN, service: { findRequest } });
+  const phone = await openPhoneAtComputers({ stored: SIGNED_IN, service: { findRequest } });
   await phone.header(say.add);
   await fireEvent.changeText(screen.getByTestId("join-code"), "ABCD-EFGH");
   const button = screen.getByTestId("find-computer");
@@ -380,16 +381,16 @@ test("leaving SignIn while sending a link does not hijack navigation to CheckEma
   await fireEvent.changeText(screen.getByTestId("email"), "me@example.com");
   await press("send-link");
   await press("paired-computers");
-  expect(phone.navigation.getCurrentRoute()).toMatchObject({ name: "Machines" });
+  expect(phone.navigation.getCurrentRoute()).toMatchObject({ name: "Home" });
   resolveLogin("handle-1");
   await phone.settled();
-  expect(phone.navigation.getCurrentRoute()).toMatchObject({ name: "Machines" });
+  expect(phone.navigation.getCurrentRoute()).toMatchObject({ name: "Home" });
 });
 
 test("dismissing ApproveComputer while approving does not pop AddComputer afterward", async () => {
   let resolveApprove: () => void = () => {};
   const approve = jest.fn(() => new Promise<void>((resolve) => { resolveApprove = resolve; }));
-  const phone = await openPhone({ stored: SIGNED_IN, service: { findRequest: jest.fn(async () => request), approve } });
+  const phone = await openPhoneAtComputers({ stored: SIGNED_IN, service: { findRequest: jest.fn(async () => request), approve } });
   await phone.header(say.add);
   await fireEvent.changeText(screen.getByTestId("join-code"), "ABCD-EFGH");
   await press("find-computer");
@@ -403,7 +404,7 @@ test("dismissing ApproveComputer while approving does not pop AddComputer afterw
 });
 
 test("an empty Android scan result reports an invalid QR code instead of silent cancel", async () => {
-  const phone = await openPhone({ stored: SIGNED_IN });
+  const phone = await openPhoneAtComputers({ stored: SIGNED_IN });
   await phone.header(say.add);
   jest.replaceProperty(Platform, "OS", "android");
   jest.mocked(scanCode).mockResolvedValueOnce("");
@@ -425,7 +426,7 @@ test("rapidly tapping two agent account switches sends only one toggle request",
       }),
     "/api/v1/agent-accounts/toggle": () => new Promise((resolve) => { finishToggle = () => resolve(answer({ ok: true })); }),
   });
-  const phone = await openPhone({ stored: SIGNED_IN, computers: [computer("studio")], open: async () => studio.connection });
+  const phone = await openPhoneAtComputers({ stored: SIGNED_IN, computers: [computer("studio")], open: async () => studio.connection });
   await layOut("machines");
   await openRow("machine-account:studio");
   await phone.settled();
@@ -441,21 +442,38 @@ test("rapidly tapping two agent account switches sends only one toggle request",
   await phone.settled();
 });
 
-test("failing to open pricing or system settings does not leave an unhandled rejection", async () => {
-  jest.replaceProperty(Platform, "OS", "android");
+test("failing to open pricing does not leave an unhandled rejection", async () => {
   const openURL = jest.spyOn(Linking, "openURL").mockRejectedValueOnce(new Error("no browser"));
+  jest.replaceProperty(Platform, "OS", "android");
   const phone = await openPhone({ stored: SIGNED_IN, service: { computers: jest.fn(async () => { throw refused("PLAN_LIMIT", 402); }) } });
   await press("pricing");
   await phone.settled();
   expect(openURL).toHaveBeenCalledTimes(1);
+});
 
-  jest.replaceProperty(Platform, "OS", "ios");
+test("failing to open system settings does not leave an unhandled rejection", async () => {
   camera({ granted: false, canAskAgain: false });
   const openSettings = jest.spyOn(Linking, "openSettings").mockRejectedValueOnce(new Error("no settings"));
-  const phone2 = await openPhone({ stored: SIGNED_IN });
-  await phone2.header(say.add);
+  const phone = await openPhoneAtComputers({ stored: SIGNED_IN });
+  await phone.header(say.add);
   await press("open-scanner");
   await fireEvent.press(screen.getByText(say.scanner.settings));
-  await phone2.settled();
+  await phone.settled();
   expect(openSettings).toHaveBeenCalledTimes(1);
+});
+
+test("approving a computer from empty Home returns to Home instead of pushing Machines", async () => {
+  const phone = await openPhone({
+    stored: SIGNED_IN,
+    computers: [],
+    service: { findRequest: jest.fn(async () => request) },
+  });
+  await fireEvent.press(screen.getByText(say.add));
+  await fireEvent.changeText(screen.getByTestId("join-code"), "ABCD-EFGH");
+  await press("find-computer");
+  await phone.settled();
+  await press("approve");
+  await phone.settled();
+  expect(phone.navigation.getCurrentRoute()).toMatchObject({ name: "Home" });
+  expect(phone.navigation.getRootState()?.routes.map(({ name }) => name)).toEqual(["Home"]);
 });

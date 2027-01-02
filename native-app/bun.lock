@@ -7,6 +7,7 @@
       "dependencies": {
         "@expo/ui": "58.2.1",
         "@legendapp/list": "3.10.0",
+        "@noble/hashes": "2.4.0",
         "@react-navigation/native": "7.5.5",
         "@react-navigation/native-stack": "7.22.0",
         "@ubjs/core": "0.31.0-8",
@@ -60,6 +61,7 @@
     },
   },
   "patchedDependencies": {
+    "react-native-screens@4.31.0": "patches/react-native-screens@4.31.0.patch",
     "react-native-webrtc@155.0.2": "patches/react-native-webrtc@155.0.2.patch",
   },
   "packages": {
@@ -414,6 +416,8 @@
     "@napi-rs/canvas-win32-arm64-msvc": ["@napi-rs/canvas-win32-arm64-msvc@1.2.1", "", { "os": "win32", "cpu": "arm64" }, "sha512-COZrzxhGGpWwP+3xMtppDz3J7ycLKsIZfClKxAmJRZFR5sVmiujy+ShnMyzmQtzTzpFInxkzQ35maAxYjR88kA=="],
 
     "@napi-rs/canvas-win32-x64-msvc": ["@napi-rs/canvas-win32-x64-msvc@1.2.1", "", { "os": "win32", "cpu": "x64" }, "sha512-oPzPLrFlox/NAcqVVT8mHaXF0FsQ2XXX3nWy/l5yV/NksxBf9V/nnCes+O5fz+xzzwDNVjL5EOk7+siz5HmfCA=="],
+
+    "@noble/hashes": ["@noble/hashes@2.4.0", "", {}, "sha512-X5XaVWZIBCT7HHZGm5I7ZQXDwLG+bGXuSrMQAW+7Zvl87h1kmc1ZB1VSRJcpUfoUrGQp4Fkoxm5kZ+Ms+aW+eA=="],
 
     "@noxcturnal/noxcturnal-darwin-arm64": ["@noxcturnal/noxcturnal-darwin-arm64@0.2.5", "", { "os": "darwin", "cpu": "arm64" }, "sha512-teywZsgVvHZkhJ8PMO6yeu/ItjnqQhavwQIe2FzQPmoy9YDjEuVxQBfVpFvpNXVlgzbVPBlQkCPiX52a3DKcAQ=="],
 

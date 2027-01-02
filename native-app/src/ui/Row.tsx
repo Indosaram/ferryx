@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import type { ReactElement, ReactNode } from "react";
 import { Platform, StyleSheet, useWindowDimensions, View } from "react-native";
 
 import { Icon } from "./Icon";
@@ -19,6 +19,8 @@ export type RowProps = {
   /** Up to two quiet lines below it. */
   detail?: string;
   icon?: IconName;
+  /** In place of the icon, such as the mark of an agent. */
+  leading?: ReactElement;
   /** Short text at the trailing edge: a time or a current setting. */
   value?: string;
   status?: StatusProps;
@@ -29,13 +31,19 @@ export type RowProps = {
   selected?: boolean;
   destructive?: boolean;
   disabled?: boolean;
+  /** Looks disabled but still says on a press why it cannot be used. */
+  dimmed?: boolean;
   /** Opens on a long press. Offer the same actions somewhere visible too. */
   menu?: readonly MenuAction[];
+  /** Opens on a press, in place of `onPress`. */
+  choices?: readonly MenuAction[];
   testID?: string;
 };
 
 /** One line of a list. With large text its trailing part moves below the title instead of squeezing it. */
-export function Row({ menu, ...props }: RowProps) {
+export function Row({ menu, choices, ...props }: RowProps) {
+  if (props.disabled) return <RowBody {...props} />;
+  if (choices) return <Menu actions={choices}>{open => <RowBody {...props} onPress={open ?? undefined} inMenu={!open} />}</Menu>;
   if (!menu) return <RowBody {...props} />;
   return (
     <Menu actions={menu} onLongPress>
@@ -49,6 +57,7 @@ function RowBody({
   overline,
   detail,
   icon,
+  leading,
   value,
   status,
   onPress,
@@ -57,8 +66,10 @@ function RowBody({
   selected,
   destructive = false,
   disabled = false,
+  dimmed = false,
+  inMenu = false,
   testID,
-}: Omit<RowProps, "menu"> & { onLongPress?: () => void }) {
+}: Omit<RowProps, "menu" | "choices"> & { onLongPress?: () => void; inMenu?: boolean }) {
   const ink = destructive ? "danger" : "text";
   const trailing =
     value !== undefined || status ? (
@@ -71,17 +82,9 @@ function RowBody({
         {status ? <Status {...status} /> : null}
       </>
     ) : null;
-  return (
-    <Touch
-      testID={testID}
-      accessibilityRole={onPress ? (selected === undefined ? "button" : "radio") : "none"}
-      accessibilityState={{ disabled, ...(selected === undefined ? {} : { checked: selected }) }}
-      disabled={disabled || (!onPress && !onLongPress)}
-      onPress={onPress}
-      onLongPress={onLongPress}
-      style={[styles.row, disabled && styles.disabled]}
-    >
-      <RowContent icon={icon} ink={ink} trailing={trailing}>
+  const content = (
+    <>
+      <RowContent icon={icon} leading={leading} ink={ink} trailing={trailing}>
         {overline !== undefined ? (
           <Text variant="caption" color="textSecondary" numberOfLines={1}>
             {overline}
@@ -96,6 +99,22 @@ function RowBody({
       </RowContent>
       {selected ? <Icon name="check" size={20} color="link" /> : null}
       {opens && Platform.OS === "ios" ? <Icon name="chevron" size={14} color="textTertiary" /> : null}
+    </>
+  );
+  const look = [styles.row, (disabled || dimmed) && styles.disabled];
+  // The system opens the menu: the row must leave it the press.
+  if (inMenu) return <View testID={testID} accessible accessibilityRole="button" accessibilityState={{ disabled }} style={look}>{content}</View>;
+  return (
+    <Touch
+      testID={testID}
+      accessibilityRole={onPress ? (selected === undefined ? "button" : "radio") : "none"}
+      accessibilityState={{ disabled, ...(selected === undefined ? {} : { checked: selected }) }}
+      disabled={disabled || (!onPress && !onLongPress)}
+      onPress={onPress}
+      onLongPress={onLongPress}
+      style={look}
+    >
+      {content}
     </Touch>
   );
 }
@@ -130,11 +149,11 @@ export function SwitchRow({ title, detail, icon, disabled = false, on, onChange,
   );
 }
 
-function RowContent({ icon, ink, trailing, children }: { icon?: IconName; ink: "text" | "danger"; trailing?: ReactNode; children: ReactNode }) {
+function RowContent({ icon, leading, ink, trailing, children }: { icon?: IconName; leading?: ReactElement; ink: "text" | "danger"; trailing?: ReactNode; children: ReactNode }) {
   const stacked = useWindowDimensions().fontScale >= LARGE_TEXT;
   return (
     <>
-      {icon ? <Icon name={icon} color={ink === "text" ? "textSecondary" : ink} /> : null}
+      {leading ?? (icon ? <Icon name={icon} color={ink === "text" ? "textSecondary" : ink} /> : null)}
       <View style={[styles.content, stacked ? styles.stacked : styles.beside]}>
         <View style={[styles.words, !stacked && styles.fill]}>{children}</View>
         {trailing ? <View style={[styles.trailing, !stacked && styles.end]}>{trailing}</View> : null}

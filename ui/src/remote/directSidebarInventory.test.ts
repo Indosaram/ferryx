@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { directSidebarInventory } from "./directSidebarInventory";
 import type { RemoteWorkspaceModel } from "./RemoteSessionList";
-import { assignSessionsToWorktrees } from "./RemoteSidebar";
+import { assignSessionsToWorktrees } from "./worktreeSessions";
 import { mergeSessionInventory, parseSessionsPayload } from "./remoteSessionInventory";
 
 const node = { key: "node", workspaceId: "ws", worktreeSlug: null, path: "/repo" } as Parameters<typeof assignSessionsToWorktrees>[1][number];

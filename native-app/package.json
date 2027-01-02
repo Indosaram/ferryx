@@ -19,6 +19,7 @@
   "dependencies": {
     "@expo/ui": "58.2.1",
     "@legendapp/list": "3.10.0",
+    "@noble/hashes": "2.4.0",
     "@react-navigation/native": "7.5.5",
     "@react-navigation/native-stack": "7.22.0",
     "@ubjs/core": "0.31.0-8",
@@ -95,6 +96,10 @@
       "<rootDir>/android/",
       "<rootDir>/src/features/files/page/"
     ],
+    "transformIgnorePatterns": [
+      "/node_modules/(?!(.pnpm|react-native|@react-native|@react-native-community|expo|@expo|@expo-google-fonts|react-navigation|@react-navigation|@sentry/react-native|native-base|standard-navigation|@noble))",
+      "/node_modules/react-native-reanimated/plugin/"
+    ],
     "resolver": "react-native-reanimated/jest/resolver",
     "modulePaths": [
       "<rootDir>/node_modules"
@@ -104,6 +109,7 @@
     }
   },
   "patchedDependencies": {
+    "react-native-screens@4.31.0": "patches/react-native-screens@4.31.0.patch",
     "react-native-webrtc@155.0.2": "patches/react-native-webrtc@155.0.2.patch"
   }
 }
