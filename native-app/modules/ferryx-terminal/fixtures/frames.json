@@ -1,0 +1,83 @@
+{
+  "apply": [
+    {
+      "name": "a full frame fills the screen",
+      "frames": [
+        {"type":"grid","cols":8,"rows":3,"cursor":{"x":1,"y":0,"visible":true,"blinking":false,"wideTail":false,"visualStyle":"block"},"lines":[{"index":0,"runs":[{"text":"hello","fg":[255,0,0],"bg":null,"attrs":1,"cells":5}]},{"index":1,"runs":[]},{"index":2,"runs":[{"text":"ab","fg":null,"bg":null,"attrs":0,"cells":2},{"text":"cd","fg":null,"bg":null,"attrs":8,"cells":2}],"wrapped":true}]}
+      ],
+      "screen": {"cols":8,"rows":3,"cursor":[1,0],"text":["hello","","abcd"]}
+    },
+    {
+      "name": "a diff replaces only the rows it names and always moves the cursor",
+      "frames": [
+        {"type":"grid","cols":6,"rows":2,"cursor":{"x":0,"y":0,"visible":true,"blinking":false,"wideTail":false,"visualStyle":"block"},"lines":[{"index":0,"runs":[{"text":"first","fg":null,"bg":null,"attrs":0,"cells":5}]},{"index":1,"runs":[{"text":"second","fg":null,"bg":null,"attrs":0,"cells":6}]}]},
+        {"type":"gridDiff","cols":6,"rows":2,"cursor":{"x":3,"y":1,"visible":true,"blinking":false,"wideTail":false,"visualStyle":"bar"},"lines":[{"index":1,"runs":[{"text":"changed","fg":null,"bg":null,"attrs":0,"cells":7}]}]}
+      ],
+      "screen": {"cols":6,"rows":2,"cursor":[3,1],"text":["first","changed"]}
+    },
+    {
+      "name": "a full frame clears the rows it leaves out",
+      "frames": [
+        {"type":"grid","cols":4,"rows":2,"cursor":{"x":0,"y":0,"visible":true,"blinking":false,"wideTail":false,"visualStyle":"block"},"lines":[{"index":0,"runs":[{"text":"one","fg":null,"bg":null,"attrs":0,"cells":3}]},{"index":1,"runs":[{"text":"two","fg":null,"bg":null,"attrs":0,"cells":3}]}]},
+        {"type":"grid","cols":4,"rows":2,"cursor":{"x":0,"y":0,"visible":true,"blinking":false,"wideTail":false,"visualStyle":"block"},"lines":[{"index":1,"runs":[{"text":"new","fg":null,"bg":null,"attrs":0,"cells":3}]}]}
+      ],
+      "screen": {"cols":4,"rows":2,"cursor":[0,0],"text":["","new"]}
+    },
+    {
+      "name": "a diff for another height keeps the rows that still fit",
+      "frames": [
+        {"type":"grid","cols":4,"rows":3,"cursor":{"x":0,"y":2,"visible":true,"blinking":false,"wideTail":false,"visualStyle":"block"},"lines":[{"index":0,"runs":[{"text":"one","fg":null,"bg":null,"attrs":0,"cells":3}]},{"index":1,"runs":[{"text":"two","fg":null,"bg":null,"attrs":0,"cells":3}]},{"index":2,"runs":[{"text":"six","fg":null,"bg":null,"attrs":0,"cells":3}]}]},
+        {"type":"gridDiff","cols":4,"rows":2,"cursor":{"x":0,"y":1,"visible":true,"blinking":false,"wideTail":false,"visualStyle":"block"},"lines":[]}
+      ],
+      "screen": {"cols":4,"rows":2,"cursor":[0,1],"text":["one","two"]}
+    },
+    {
+      "name": "a taller diff adds empty rows",
+      "frames": [
+        {"type":"grid","cols":4,"rows":1,"cursor":{"x":0,"y":0,"visible":true,"blinking":false,"wideTail":false,"visualStyle":"block"},"lines":[{"index":0,"runs":[{"text":"one","fg":null,"bg":null,"attrs":0,"cells":3}]}]},
+        {"type":"gridDiff","cols":4,"rows":3,"cursor":{"x":0,"y":2,"visible":true,"blinking":false,"wideTail":false,"visualStyle":"block"},"lines":[{"index":2,"runs":[{"text":"end","fg":null,"bg":null,"attrs":0,"cells":3}]}]}
+      ],
+      "screen": {"cols":4,"rows":3,"cursor":[0,2],"text":["one","","end"]}
+    },
+    {
+      "name": "a diff before any full frame starts from an empty screen",
+      "frames": [
+        {"type":"gridDiff","cols":4,"rows":2,"cursor":{"x":0,"y":0,"visible":true,"blinking":false,"wideTail":false,"visualStyle":"block"},"lines":[{"index":1,"runs":[{"text":"one","fg":null,"bg":null,"attrs":0,"cells":3}]}]}
+      ],
+      "screen": {"cols":4,"rows":2,"cursor":[0,0],"text":["","one"]}
+    },
+    {
+      "name": "a row outside the screen is ignored",
+      "frames": [
+        {"type":"grid","cols":4,"rows":1,"cursor":{"x":0,"y":0,"visible":true,"blinking":false,"wideTail":false,"visualStyle":"block"},"lines":[{"index":0,"runs":[{"text":"one","fg":null,"bg":null,"attrs":0,"cells":3}]},{"index":9,"runs":[{"text":"out","fg":null,"bg":null,"attrs":0,"cells":3}]}]}
+      ],
+      "screen": {"cols":4,"rows":1,"cursor":[0,0],"text":["one"]}
+    },
+    {
+      "name": "a host from before cell counts",
+      "frames": [
+        {"type":"grid","cols":8,"rows":1,"cursor":{"x":4,"y":0,"visible":true,"blinking":false,"wideTail":false,"visualStyle":"block"},"lines":[{"index":0,"runs":[{"text":"한글","fg":null,"bg":null,"attrs":0},{"text":" ok","fg":null,"bg":null,"attrs":0}]}]}
+      ],
+      "screen": {"cols":8,"rows":1,"cursor":[4,0],"text":["한글 ok"]}
+    }
+  ],
+  "refuse": [
+    "ready> ",
+    "{\"type\":\"notice\",\"message\":\"connected\"}",
+    "{\"type\":\"grid\"}",
+    "{\"type\":\"grid\",\"cols\":4,\"rows\":1,\"cursor\":{\"x\":0,\"y\":0,\"visible\":true,\"blinking\":false,\"wideTail\":false,\"visualStyle\":\"block\"},\"lines\":[{\"index\":0,\"runs\":[{\"text\":\"one\",\"fg\":null,\"bg\":null,\"attrs\":0,\"cel",
+    "{\"type\":\"grid\",\"cols\":0,\"rows\":1,\"cursor\":{\"x\":0,\"y\":0,\"visible\":true,\"blinking\":false,\"wideTail\":false,\"visualStyle\":\"block\"},\"lines\":[{\"index\":0,\"runs\":[{\"text\":\"one\",\"fg\":null,\"bg\":null,\"attrs\":0,\"cells\":3}]}]}",
+    "{\"type\":\"grid\",\"cols\":4,\"rows\":-1,\"cursor\":{\"x\":0,\"y\":0,\"visible\":true,\"blinking\":false,\"wideTail\":false,\"visualStyle\":\"block\"},\"lines\":[{\"index\":0,\"runs\":[{\"text\":\"one\",\"fg\":null,\"bg\":null,\"attrs\":0,\"cells\":3}]}]}",
+    "{\"type\":\"grid\",\"cols\":4,\"rows\":1.5,\"cursor\":{\"x\":0,\"y\":0,\"visible\":true,\"blinking\":false,\"wideTail\":false,\"visualStyle\":\"block\"},\"lines\":[{\"index\":0,\"runs\":[{\"text\":\"one\",\"fg\":null,\"bg\":null,\"attrs\":0,\"cells\":3}]}]}",
+    "{\"type\":\"grid\",\"cols\":4,\"rows\":1,\"lines\":[{\"index\":0,\"runs\":[{\"text\":\"one\",\"fg\":null,\"bg\":null,\"attrs\":0,\"cells\":3}]}]}",
+    "{\"type\":\"grid\",\"cols\":4,\"rows\":1,\"cursor\":{\"x\":0,\"y\":0,\"visible\":true,\"blinking\":false,\"wideTail\":false,\"visualStyle\":\"beam\"},\"lines\":[{\"index\":0,\"runs\":[{\"text\":\"one\",\"fg\":null,\"bg\":null,\"attrs\":0,\"cells\":3}]}]}",
+    "{\"type\":\"grid\",\"cols\":4,\"rows\":1,\"cursor\":{\"x\":-1,\"y\":0,\"visible\":true,\"blinking\":false,\"wideTail\":false,\"visualStyle\":\"block\"},\"lines\":[{\"index\":0,\"runs\":[{\"text\":\"one\",\"fg\":null,\"bg\":null,\"attrs\":0,\"cells\":3}]}]}",
+    "{\"type\":\"grid\",\"cols\":4,\"rows\":1,\"cursor\":{\"x\":0,\"y\":0,\"visible\":true,\"blinking\":false,\"wideTail\":false,\"visualStyle\":\"block\"},\"lines\":null}",
+    "{\"type\":\"grid\",\"cols\":4,\"rows\":1,\"cursor\":{\"x\":0,\"y\":0,\"visible\":true,\"blinking\":false,\"wideTail\":false,\"visualStyle\":\"block\"},\"lines\":[{\"index\":\"0\",\"runs\":[{\"text\":\"one\",\"fg\":null,\"bg\":null,\"attrs\":0,\"cells\":3}]}]}",
+    "{\"type\":\"grid\",\"cols\":4,\"rows\":1,\"cursor\":{\"x\":0,\"y\":0,\"visible\":true,\"blinking\":false,\"wideTail\":false,\"visualStyle\":\"block\"},\"lines\":[{\"index\":0,\"runs\":[{\"text\":7,\"fg\":null,\"bg\":null,\"attrs\":0,\"cells\":3}]}]}",
+    "{\"type\":\"grid\",\"cols\":4,\"rows\":1,\"cursor\":{\"x\":0,\"y\":0,\"visible\":true,\"blinking\":false,\"wideTail\":false,\"visualStyle\":\"block\"},\"lines\":[{\"index\":0,\"runs\":[{\"text\":\"one\",\"fg\":null,\"bg\":null,\"attrs\":-1,\"cells\":3}]}]}",
+    "{\"type\":\"grid\",\"cols\":4,\"rows\":1,\"cursor\":{\"x\":0,\"y\":0,\"visible\":true,\"blinking\":false,\"wideTail\":false,\"visualStyle\":\"block\"},\"lines\":[{\"index\":0,\"runs\":[{\"text\":\"one\",\"fg\":[256,0,0],\"bg\":null,\"attrs\":0,\"cells\":3}]}]}",
+    "{\"type\":\"grid\",\"cols\":4,\"rows\":1,\"cursor\":{\"x\":0,\"y\":0,\"visible\":true,\"blinking\":false,\"wideTail\":false,\"visualStyle\":\"block\"},\"lines\":[{\"index\":0,\"runs\":[{\"text\":\"one\",\"fg\":null,\"bg\":[0,0],\"attrs\":0,\"cells\":3}]}]}",
+    "{\"type\":\"grid\",\"cols\":4,\"rows\":1,\"cursor\":{\"x\":0,\"y\":0,\"visible\":true,\"blinking\":false,\"wideTail\":false,\"visualStyle\":\"block\"},\"lines\":[{\"index\":0,\"runs\":[{\"text\":\"one\",\"bg\":null,\"attrs\":0,\"cells\":3}]}]}"
+  ]
+}
