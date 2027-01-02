@@ -787,8 +787,6 @@ pub async fn get_workspace_state(
             .into_iter()
             .filter(shown)
             .collect();
-        let raw_backend_empty = raw_backend_sessions.is_empty();
-        let raw_terminal_empty = raw_terminal_sessions.is_empty();
 
         let state_ref = &state;
         let backend_sessions: Vec<String> = if device.access_scope == DeviceAccessScope::Machine {
@@ -896,28 +894,6 @@ pub async fn get_workspace_state(
                     id: session_id.clone(),
                     label: "Terminal".to_string(),
                     session_id: Some(session_id),
-                    activity_state,
-                    ..Default::default()
-                }];
-            }
-        } else if raw_backend_empty
-            && raw_terminal_empty
-            // A machine device starts its own sessions; this shell would be one nobody shows.
-            && device.access_scope != DeviceAccessScope::Machine
-        {
-            if let Ok((session_id, _)) = state.terminal_service.spawn_shell(80, 24) {
-                tracing::info!(
-                    "Auto-spawned default shell session {session_id} for headless remote gateway"
-                );
-                active_context.session_id = Some(session_id.clone());
-                let activity_state = state
-                    .machine_services
-                    .as_ref()
-                    .and_then(|ms| ms.sessions.session_activity_state(&session_id));
-                active_context.terminal_tabs = vec![RemoteTerminalTabInfo {
-                    id: session_id,
-                    label: "Terminal".to_string(),
-                    session_id: active_context.session_id.clone(),
                     activity_state,
                     ..Default::default()
                 }];

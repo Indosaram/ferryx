@@ -1093,6 +1093,124 @@ mod spawned {
     }
 
     #[tokio::test]
+    async fn ownerless_shell_adopted_in_handover_gets_no_record_tab_or_metadata() {
+        use ferryx_daemon::daemon::protocol::{DaemonSessionDetails, DaemonSessionDetailsParams};
+        use ferryx_daemon::daemon::server::transferred_ownership::adopt_transferred_ownership;
+
+        let predecessor = daemon_running("exec sleep 60");
+        let id = spawn(&predecessor).await;
+        let export = predecessor
+            .service
+            .terminal_service
+            .pty_manager()
+            .export_session_off_runtime(&id)
+            .await
+            .expect("export the live PTY");
+        let (master, mut snapshot) = export.into_parts();
+        // A gateway-spawned shell has no worktree_path, while its live process cwd is inside the
+        // project root.
+        snapshot.worktree_path = None;
+
+        let successor = Daemon::new();
+        successor
+            ._server
+            .handle_register_workspace("project", predecessor._repo.path().to_str().unwrap())
+            .unwrap();
+        let mut declared = DaemonSessionDetails::new(DaemonSessionDetailsParams {
+            session_id: id.clone(),
+            workspace_id: None,
+            worktree: None,
+            cwd: Some(predecessor._repo.path().to_string_lossy().into_owned()),
+            cols: snapshot.cols,
+            rows: snapshot.rows,
+            running: true,
+            start_sequence: None,
+            end_sequence: None,
+            last_output_age_ms: None,
+            suspended: false,
+        });
+        declared.incarnation = snapshot.incarnation.clone();
+        adopt_transferred_ownership(&successor.service.session_metadata, &id, &declared, None)
+            .expect("ownerless shell is adopted without metadata");
+
+        let adopter = successor.service.terminal_service.pty_manager();
+        adopter
+            .expect_transferred_owner(snapshot.clone())
+            .expect("predecessor identity");
+        let output = adopter
+            .adopt_transferred_session(master, snapshot)
+            .expect("successor adopts the PTY");
+        let _ = successor
+            .service
+            .terminal_service
+            .pump_adopted_output(id.clone(), output);
+        predecessor
+            .service
+            .terminal_service
+            .pty_manager()
+            .relinquish_transferred_session(&id)
+            .await
+            .expect("predecessor relinquishes");
+
+        successor
+            .service
+            .record_adopted_panes_for_handover(
+                successor.service.terminal_service.take_adopted_ends(),
+                &std::collections::HashSet::new(),
+            )
+            .await;
+
+        assert_eq!(successor.on_disk(&id), None, "no pane record on disk");
+        assert_eq!(
+            successor.service.pane_records.get(&id),
+            None,
+            "no pane record in memory"
+        );
+        assert!(
+            successor.service.layout("project").tabs.is_empty(),
+            "no tab added to the project layout"
+        );
+
+        let listed = successor
+            .service
+            .machine_sessions_routed(Epoch(successor._server.epoch()))
+            .await
+            .unwrap();
+        assert!(
+            listed.sessions.iter().all(|s| s.target.session_id != id),
+            "ownerless shell is not listed under the project"
+        );
+        assert!(
+            !successor.service.session_metadata.read().contains_key(&id),
+            "reconcile does not attach metadata to the ownerless shell"
+        );
+
+        // A session really adopted from the retired keeper during a handover still gets recorded.
+        let (_output, ended) = tokio::sync::watch::channel(());
+        successor
+            .service
+            .record_adopted_panes_for_handover(
+                vec![(id.clone(), ended)],
+                &std::collections::HashSet::from([id.clone()]),
+            )
+            .await;
+        let keeper_record = successor
+            .on_disk(&id)
+            .expect("retired keeper session is still recorded");
+        assert_eq!(
+            (keeper_record.workspace_id.as_str(), keeper_record.state),
+            ("project", PaneState::Running)
+        );
+
+        successor
+            .service
+            .terminal_service
+            .close_session(&id)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn a_saved_shell_pane_is_owned_and_an_unsaved_one_is_not() {
         let daemon = daemon_running("exec sleep 60");
         let saved = spawn(&daemon).await;

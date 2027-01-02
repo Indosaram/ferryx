@@ -232,9 +232,13 @@ impl DaemonSessionService {
                     let Some(pty) = self.terminal_service.get_session(&session_id) else {
                         continue;
                     };
-                    let path = pty
-                        .worktree_path()
-                        .or_else(|| pty.pid().and_then(ferryx_foundation::util::process_cwd));
+                    let path = pty.worktree_path().or_else(|| {
+                        self.pane_records
+                            .get(&session_id)
+                            .is_some()
+                            .then(|| pty.pid().and_then(ferryx_foundation::util::process_cwd))
+                            .flatten()
+                    });
                     let Some(path) = path else {
                         continue;
                     };

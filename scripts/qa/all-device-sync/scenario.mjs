@@ -174,11 +174,12 @@ export async function scenario({ cluster, plan, options, report }) {
     delete env.FERRYX_QA_RUN_ID;
     // The machine's daemon runs already, and the app is not to hand it over by itself.
     delete env.FERRYX_DAEMON_SUPERVISOR_NAME;
+    if (options['new-app']) env.ADS_BIN = path.dirname(plan.binaries.ferryx);
     const port = reserveFreePort();
     const driver = start(`driver-${name}-${generation}`, [plan.tools.tauriDriver,
       '--port', String(port), '--native-port', String(reserveFreePort()), '--native-driver', plan.tools.webKitWebDriver], { env, cwd: machine.project });
     const desktop = await Desktop.launch(name, port, path.join(path.dirname(cluster.binaries.ferryx), 'ferryx'), evidence);
-    Object.assign(desktop, { machine, driver, generation, firstRun, profile, env, sessionDir: env.FERRYX_SESSION_DIR, old: options['old-machine'] === machine.role });
+    Object.assign(desktop, { machine, driver, generation, firstRun, profile, env, sessionDir: env.FERRYX_SESSION_DIR, old: options['old-machine'] === machine.role && !options['new-app'] });
     clients.push(desktop);
     await desktop.settle({ firstRun }).catch(async (error) => {
       if (!desktop.old) throw error;
@@ -659,16 +660,20 @@ export async function scenario({ cluster, plan, options, report }) {
       const before = await sessionsOf();
       // A daemon refuses to hand over to the generation it runs, which is the hash of its program:
       // each round is an upgrade to a program that has one byte more, which no one reads.
-      const directory = path.join(plan.runDir, 'successor');
-      cpSync(path.dirname(plan.machines.a.cli), directory, { recursive: true, filter: (source) => !source.endsWith('/phone') });
-      const successor = path.join(directory, path.basename(plan.machines.a.cli));
+      const programs = new Map(plan.successors.map(({ name, cli }) => {
+        const directory = path.join(plan.runDir, 'successor', name);
+        cpSync(path.dirname(cli), directory, { recursive: true, filter: (source) => !source.endsWith('/phone') });
+        return [name, path.join(directory, path.basename(cli))];
+      }));
       for (let round = 1; round <= Number(options.rounds); round += 1) {
         await print(`seq -f 'start${round}-%g-line' 50; for i in $(seq 600); do echo handover${round}-$i-line; sleep 0.02; done`);
+        const { name: build } = plan.successors[(round - 1) % plan.successors.length];
+        const successor = programs.get(build);
         appendFileSync(successor, '\n');
         const since = Date.now();
         const restart = Bun.spawn([successor, 'service', 'restart'], { env: a.env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });
         const [out, error, code] = await Promise.all([new Response(restart.stdout).text(), new Response(restart.stderr).text(), restart.exited]);
-        const row = { round, code, ms: Date.now() - since, out: out.trim(), error: error.trim() };
+        const row = { round, build, code, ms: Date.now() - since, out: out.trim(), error: error.trim() };
         (report.handovers ??= []).push(row);
         // What grows from round to round, if anything does.
         row.memory = (await command(['ps', '-eo', 'rss=,comm=', '--sort=-rss'])).split('\n').slice(0, 8).map((line) => line.trim());

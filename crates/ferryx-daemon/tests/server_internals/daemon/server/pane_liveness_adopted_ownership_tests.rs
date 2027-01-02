@@ -171,6 +171,21 @@ fn pane_liveness_adoption_refuses_a_declaration_without_a_workspace_owner() {
     assert!(metadata.read().is_empty());
 }
 
+/// The remote gateway starts a shell of no project on a daemon without sessions. Refusing it would
+/// keep that daemon from ever being updated.
+#[test]
+fn pane_liveness_adoption_takes_a_session_that_belongs_to_no_project() {
+    let metadata = metadata();
+    adopt_transferred_ownership(
+        &metadata,
+        "session-owned",
+        &declared(None, None, Some("incarnation-a")),
+        None,
+    )
+    .expect("a session without an owner on either side is adopted as it is");
+    assert!(metadata.read().is_empty());
+}
+
 /// Relinquishing a session hands it back to the predecessor; keeping the installed record would
 /// leave this daemon claiming a workspace it does not own.
 #[test]

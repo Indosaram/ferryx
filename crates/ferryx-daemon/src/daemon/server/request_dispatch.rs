@@ -3479,18 +3479,18 @@ impl DaemonServer {
                                                 self.handover_manager.note_transferred_local(&session_id);
                                                 // The successor can only take ownership of a session
                                                 // with the record that proves who owns it, so the
-                                                // owner's own record travels with the export. A
-                                                // session exported without one is refused by the
-                                                // successor, which keeps it here instead of losing it.
+                                                // owner's own record travels with the export. The
+                                                // successor takes a session without one only if it
+                                                // belongs to no project.
                                                 let owner = {
                                                     let metadata = self.session_metadata.read();
                                                     metadata.get(&session_id)
                                                         .and_then(|meta| serde_json::to_value(meta).ok())
                                                 };
                                                 if owner.is_none() {
-                                                    tracing::error!(
+                                                    tracing::warn!(
                                                         session_id = %session_id,
-                                                        "No authoritative owner record for this session; the successor will refuse it"
+                                                        "No authoritative owner record for this session; the successor takes it only if it belongs to no project"
                                                     );
                                                 }
                                                 match crate::daemon::handover_socket::send_session(&stream, &transfer_id, seq, export, owner) {
